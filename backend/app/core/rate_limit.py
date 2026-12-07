@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+import time
+from typing import Any, Optional
+
+
+class RateLimitExceeded(RuntimeError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("Too many requests")
+        self.retry_after_seconds = retry_after_seconds
+
+
+class RateLimiter:
+    """Sliding-window rate limiter backed by Redis with in-memory fallback for tests."""
+
+    def __init__(self, redis_client: Any = None) -> None:
+        self._redis = redis_client
+        self._mem_windows: dict[str, list[float]] = {}
+
+    async def hit(self, key: str, limit: int, window_seconds: int) -> None:
+        now = time.time()
+        window_start = now - window_seconds
+
+        if self._redis is not None:
+            redis_key = f"pp:rl:{key}"
+            pipe = self._redis.pipeline()
+            pipe.zremrangebyscore(redis_key, 0, window_start)
+            pipe.zcard(redis_key)
+            pipe.zadd(redis_key, {f"{now}:{time.monotonic_ns()}": now})
+            pipe.expire(redis_key, window_seconds + 5)
+            results = await pipe.execute()
+            current_count = int(results[1])
+            if current_count >= limit:
+                raise RateLimitExceeded(retry_after_seconds=window_seconds)
+            return
+
+        # In-memory fallback (unit/integration tests)
+        entries = [t for t in self._mem_windows.get(key, []) if t > window_start]
+        if len(entries) >= limit:
+            oldest = entries[0]
+            retry_after = max(1, int(window_seconds - (now - oldest)))
+            raise RateLimitExceeded(retry_after_seconds=retry_after)
+        entries.append(now)
+        self._mem_windows[key] = entries
+
+    async def set_nonce(self, nonce: str, ttl_seconds: int = 300) -> None:
+        if self._redis is not None:
+            await self._redis.setex(f"pp:nonce:{nonce}", ttl_seconds, "1")
+        else:
+            self._mem_windows[f"nonce:{nonce}"] = [time.time() + ttl_seconds]
+
+    async def consume_nonce(self, nonce: str) -> bool:
+        if self._redis is not None:
+            deleted = await self._redis.delete(f"pp:nonce:{nonce}")
+            return bool(deleted)
+        exp = self._mem_windows.pop(f"nonce:{nonce}", None)
+        return bool(exp and exp[0] > time.time())
+
+    def reset_memory(self) -> None:
+        self._mem_windows.clear()

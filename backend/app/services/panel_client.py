@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+import httpx
+
+from app.core.config import Settings
+from app.services.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
+from app.services.normalizer import RawProbeServer, extract_proxy_entries
+
+logger = logging.getLogger(__name__)
+
+
+class PanelClientError(RuntimeError):
+    """Raised when an upstream panel API request fails."""
+
+
+class PanelClient:
+    """
+    Backend-only upstream panel v5.6.0 integration client.
+    - Uses X-Api-Key with optional secondary rotation key fallback.
+    - Never calls GET /api/hosts (403 for reseller key).
+    - Inspects GET /openapi.json to verify optional endpoints and unlimited data_limit behavior.
+    - Uses GET {subscription_url}/sing_box (underscore, never hyphen).
+    - Wraps calls with timeouts, exponential backoff retries, circuit breaker, and 60s cache.
+    """
+
+    PROBE_GROUP_MAP = (1, 6, 7)
+
+    def __init__(self, settings: Settings, redis_client: Any = None) -> None:
+        self._settings = settings
+        self._redis = redis_client
+        self._breaker = CircuitBreaker(failure_threshold=5, recovery_timeout_seconds=30.0)
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=5.0),
+            follow_redirects=False,
+        )
+        self._spec_cache: Optional[dict[str, Any]] = None
+        self._unlimited_uses_zero: bool = True  # Verified dynamically via openapi.json
+        self._last_good_probe_servers: list[RawProbeServer] = []
+        self._last_good_probe_at: Optional[str] = None
+        self._mem_sub_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    @property
+    def circuit_state(self) -> str:
+        return self._breaker.state.value
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    def _auth_headers(self, use_secondary: bool = False) -> dict[str, str]:
+        key = (
+            self._settings.PANEL_API_KEY_SECONDARY
+            if use_secondary and self._settings.PANEL_API_KEY_SECONDARY
+            else self._settings.PANEL_API_KEY
+        )
+        return {
+            "X-Api-Key": key,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    async def _request(
+        self,
+        method: str,
+        path_or_url: str,
+        *,
+        is_absolute_url: bool = False,
+        json_body: Optional[dict[str, Any]] = None,
+        params: Optional[dict[str, Any]] = None,
+        authenticated: bool = True,
+        max_attempts: int = 3,
+    ) -> httpx.Response:
+        if not is_absolute_url and not self._settings.PANEL_BASE_URL:
+            raise PanelClientError("PANEL_BASE_URL is not configured")
+
+        url = path_or_url if is_absolute_url else f"{self._settings.PANEL_BASE_URL}{path_or_url}"
+        self._breaker.before_call()
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                headers = self._auth_headers(use_secondary=False) if authenticated else {"Accept": "application/json"}
+                resp = await self._client.request(method, url, headers=headers, json=json_body, params=params)
+
+                # Seamless key-rotation fallback on 401/403 if secondary key is configured
+                if (
+                    authenticated
+                    and resp.status_code in (401, 403)
+                    and self._settings.PANEL_API_KEY_SECONDARY
+                ):
+                    headers = self._auth_headers(use_secondary=True)
+                    resp = await self._client.request(method, url, headers=headers, json=json_body, params=params)
+
+                if resp.status_code >= 500:
+                    raise PanelClientError(f"Upstream panel returned HTTP {resp.status_code}")
+
+                self._breaker.record_success()
+                return resp
+            except (httpx.TimeoutException, httpx.TransportError, PanelClientError) as exc:
+                last_exc = exc
+                self._breaker.record_failure()
+                if attempt < max_attempts and self._breaker.allow_request():
+                    await asyncio.sleep(0.35 * (2 ** (attempt - 1)))
+                else:
+                    break
+
+        raise PanelClientError("Upstream panel unavailable") from last_exc
+
+    async def verify_openapi_spec(self) -> dict[str, Any]:
+        """
+        Inspect GET {PANEL_BASE_URL}/openapi.json before calling modify/revoke endpoints.
+        Confirms exact paths, HTTP methods, and unlimited data_limit representation.
+        """
+        if self._spec_cache is not None:
+            return self._spec_cache
+
+        resp = await self._request("GET", "/openapi.json", authenticated=True)
+        resp.raise_for_status()
+        spec = resp.json()
+        paths = spec.get("paths", {})
+        schemas = spec.get("components", {}).get("schemas", {})
+
+        # Inspect whether data_limit accepts null or expects 0 for unlimited
+        user_create_schema = schemas.get("UserCreate", {}).get("properties", {}).get("data_limit", {})
+        any_of = user_create_schema.get("anyOf", [])
+        accepts_null = any(item.get("type") == "null" for item in any_of if isinstance(item, dict))
+        self._unlimited_uses_zero = not accepts_null
+
+        summary = {
+            "has_put_user": "put" in paths.get("/api/user/{username}", {}),
+            "has_revoke_sub": "post" in paths.get("/api/user/{username}/revoke_sub", {}),
+            "has_groups_simple": "get" in paths.get("/api/groups/simple", {}),
+            "unlimited_uses_zero": self._unlimited_uses_zero,
+        }
+        self._spec_cache = summary
+        return summary
+
+    def _encode_data_limit(self, data_limit_bytes: Optional[int]) -> Optional[int]:
+        if data_limit_bytes is None:
+            return 0 if self._unlimited_uses_zero else None
+        return int(data_limit_bytes)
+
+    async def get_system_status(self) -> dict[str, Any]:
+        resp = await self._request("GET", "/api/system")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_groups_simple(self) -> list[dict[str, Any]]:
+        resp = await self._request("GET", "/api/groups/simple", params={"all": "true"})
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_user(self, username: str) -> Optional[dict[str, Any]]:
+        resp = await self._request("GET", f"/api/user/{username}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_user(
+        self,
+        *,
+        username: str,
+        data_limit_bytes: Optional[int],
+        expire: datetime,
+        group_ids: list[int],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "username": username,
+            "status": "active",
+            "data_limit": self._encode_data_limit(data_limit_bytes),
+            "expire": expire.astimezone(timezone.utc).isoformat(),
+            "group_ids": [int(g) for g in group_ids],
+        }
+        resp = await self._request("POST", "/api/user", json_body=payload)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def modify_user(
+        self,
+        *,
+        username: str,
+        data_limit_bytes: Optional[int],
+        expire: datetime,
+        group_ids: list[int],
+        status: str = "active",
+    ) -> dict[str, Any]:
+        await self.verify_openapi_spec()
+        payload: dict[str, Any] = {
+            "status": status,
+            "data_limit": self._encode_data_limit(data_limit_bytes),
+            "expire": expire.astimezone(timezone.utc).isoformat(),
+            "group_ids": [int(g) for g in group_ids],
+        }
+        resp = await self._request("PUT", f"/api/user/{username}", json_body=payload)
+        resp.raise_for_status()
+        return resp.json()
+
+    async def revoke_user_subscription(self, username: str) -> dict[str, Any]:
+        spec = await self.verify_openapi_spec()
+        if not spec.get("has_revoke_sub"):
+            raise PanelClientError("Panel OpenAPI spec does not expose /api/user/{username}/revoke_sub")
+        resp = await self._request("POST", f"/api/user/{username}/revoke_sub")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def delete_user(self, username: str) -> None:
+        resp = await self._request("DELETE", f"/api/user/{username}")
+        if resp.status_code not in (200, 204, 404):
+            resp.raise_for_status()
+
+    async def fetch_singbox_subscription(self, subscription_url: str, cache_key: str) -> dict[str, Any]:
+        """
+        Fetch sing-box JSON from GET {subscription_url}/sing_box (underscore!) with 60s cache.
+        """
+        ttl = max(10, self._settings.PANEL_SUB_CACHE_SECONDS)
+        redis_key = f"pp:sub:{cache_key}"
+
+        if self._redis is not None:
+            cached = await self._redis.get(redis_key)
+            if cached:
+                return json.loads(cached)
+        else:
+            now = asyncio.get_running_loop().time()
+            mem = self._mem_sub_cache.get(cache_key)
+            if mem and mem[0] > now:
+                return mem[1]
+
+        base_sub = subscription_url.rstrip("/")
+        # Resolve relative subscription_url against PANEL_BASE_URL if needed
+        if base_sub.startswith("/"):
+            base_sub = f"{self._settings.PANEL_BASE_URL}{base_sub}"
+        singbox_url = f"{base_sub}/sing_box"
+
+        resp = await self._request("GET", singbox_url, is_absolute_url=True, authenticated=False)
+        resp.raise_for_status()
+        data = resp.json()
+
+        if self._redis is not None:
+            await self._redis.setex(redis_key, ttl, json.dumps(data))
+        else:
+            self._mem_sub_cache[cache_key] = (asyncio.get_running_loop().time() + ttl, data)
+
+        return data
+
+    def _probe_users(self) -> list[tuple[int, str]]:
+        return [
+            (1, self._settings.PANEL_PROBE_USER_GROUP_1),
+            (6, self._settings.PANEL_PROBE_USER_GROUP_6),
+            (7, self._settings.PANEL_PROBE_USER_GROUP_7),
+        ]
+
+    async def refresh_probe_catalog(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
+        """
+        Refresh the 3 hidden probe users (groups 1, 6, 7) to map outbound tags -> group_id -> category.
+        If the panel is down or circuit breaker is open, return the last good catalog marked stale=True.
+        """
+        collected: list[RawProbeServer] = []
+        try:
+            for group_id, probe_username in self._probe_users():
+                if not probe_username:
+                    continue
+                user_info = await self.get_user(probe_username)
+                if not user_info or not user_info.get("subscription_url"):
+                    continue
+                sub_json = await self.fetch_singbox_subscription(
+                    user_info["subscription_url"],
+                    cache_key=f"probe_g{group_id}",
+                )
+                for section, entry in extract_proxy_entries(sub_json):
+                    collected.append(RawProbeServer(group_id=group_id, section=section, raw_entry=entry))
+
+            if collected:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                self._last_good_probe_servers = collected
+                self._last_good_probe_at = now_iso
+                if self._redis is not None:
+                    serializable = [
+                        {"group_id": s.group_id, "section": s.section, "raw_entry": s.raw_entry}
+                        for s in collected
+                    ]
+                    await self._redis.set(
+                        "pp:catalog:last_good",
+                        json.dumps({"updated_at": now_iso, "servers": serializable}),
+                    )
+                return collected, False, now_iso
+        except (PanelClientError, CircuitBreakerOpenError, httpx.HTTPError) as exc:
+            logger.warning("Probe catalog refresh failed; serving stale fallback (%s)", type(exc).__name__)
+
+        # Serve last known good catalog marked stale=True
+        if self._last_good_probe_servers:
+            return self._last_good_probe_servers, True, self._last_good_probe_at
+
+        if self._redis is not None:
+            saved = await self._redis.get("pp:catalog:last_good")
+            if saved:
+                parsed = json.loads(saved)
+                restored = [
+                    RawProbeServer(
+                        group_id=item["group_id"],
+                        section=item["section"],
+                        raw_entry=item["raw_entry"],
+                    )
+                    for item in parsed.get("servers", [])
+                ]
+                return restored, True, parsed.get("updated_at")
+
+        return [], True, None

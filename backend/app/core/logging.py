@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any
+
+# Patterns that must NEVER appear in application logs (tokens, UUIDs, sub URLs, OTPs, API keys)
+_REDACT_PATTERNS = [
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-~+/]+=*", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(X-Api-Key[\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(whsec_)[A-Za-z0-9_\-]+"), r"\1[REDACTED]"),
+    (re.compile(r"https?://[^\s\"']+/sub/[^\s\"']+"), "[REDACTED_SUB_URL]"),
+    (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "[REDACTED_UUID]"),
+    (re.compile(r"(otp|code|token|password|secret)([\"']?\s*[:=]\s*[\"']?)[^\s\"',}]+", re.IGNORECASE), r"\1\2[REDACTED]"),
+]
+
+
+def redact_sensitive_text(message: str) -> str:
+    """Scrub tokens, UUIDs, subscription URLs, OTPs, and secrets from log text."""
+    result = message
+    for pattern, replacement in _REDACT_PATTERNS:
+        result = pattern.sub(replacement, result)
+    return result
+
+
+class SensitiveDataFilter(logging.Filter):
+    """Logging filter that guarantees secrets and user tokens never reach stdout/stderr."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_sensitive_text(record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: redact_sensitive_text(str(v)) if isinstance(v, str) else v
+                    for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(
+                    redact_sensitive_text(a) if isinstance(a, str) else a
+                    for a in record.args
+                )
+        return True
+
+
+def configure_logging(level: str = "INFO") -> None:
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, level.upper(), logging.INFO))
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        formatter = logging.Formatter(
+            fmt="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%SZ",
+        )
+        handler.setFormatter(formatter)
+        handler.addFilter(SensitiveDataFilter())
+        root.addHandler(handler)
+    else:
+        for h in root.handlers:
+            h.addFilter(SensitiveDataFilter())
+
+    # Silence noisy third-party request loggers that may print full URLs/headers
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.access").disabled = True
+
+
+def safe_log_extra(**kwargs: Any) -> dict[str, Any]:
+    return {
+        k: redact_sensitive_text(str(v)) if isinstance(v, str) else v
+        for k, v in kwargs.items()
+    }

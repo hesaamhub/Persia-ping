@@ -1,0 +1,6 @@
+{
+  "name": "Persia Ping",
+  "description": "Persia Ping VPN backend, admin console with 2FA, and Android VPN platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

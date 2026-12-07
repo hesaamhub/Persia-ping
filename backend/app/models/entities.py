@@ -14,11 +14,33 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
+
+
+class TZDateTime(TypeDecorator):
+    """Stores timezone-aware UTC timestamps in PostgreSQL and ensures UTC tzinfo on SQLite."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: Optional[datetime], dialect: Any) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def process_result_value(self, value: Optional[datetime], dialect: Any) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
 
 def utcnow() -> datetime:
@@ -38,9 +60,9 @@ class User(Base):
     google_sub: Mapped[Optional[str]] = mapped_column(String(255), unique=True, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active, blocked, deleted
     risk_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
-    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
 
     devices: Mapped[list["Device"]] = relationship(back_populates="user", cascade="all, delete-orphan")
     subscriptions: Mapped[list["Subscription"]] = relationship(back_populates="user", cascade="all, delete-orphan")
@@ -62,11 +84,11 @@ class Device(Base):
     last_integrity_verdict: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     risk_signals: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     slot_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    slot_bound_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_slot_unbound_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    slot_bound_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+    last_slot_unbound_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
     is_revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="devices")
 
@@ -85,7 +107,7 @@ class Plan(Base):
     price_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
 
 class Subscription(Base):
@@ -99,10 +121,10 @@ class Subscription(Base):
     max_devices: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     data_limit_bytes: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     group_ids: Mapped[list[int]] = mapped_column(JSON, nullable=False)
-    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    starts_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="subscriptions")
 
@@ -122,11 +144,11 @@ class PanelAccount(Base):
     encrypted_sub_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     group_ids: Mapped[list[int]] = mapped_column(JSON, nullable=False)
     data_limit_bytes: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    last_rebound_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    last_rebound_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)  # active | disabled | deleted
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="panel_accounts")
 
@@ -145,10 +167,10 @@ class Order(Base):
     gateway_provider: Mapped[str] = mapped_column(String(32), default="tetra98", nullable=False)
     gateway_token: Mapped[Optional[str]] = mapped_column(String(128), unique=True, nullable=True)
     payment_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
 
 class Payment(Base):
@@ -168,8 +190,8 @@ class Payment(Base):
     masked_card: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False)  # created | pending | paid | underpaid | expired | failed
     is_sandbox: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    verified_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
 
 
 class TrialClaim(Base):
@@ -179,7 +201,7 @@ class TrialClaim(Base):
     email_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     device_id_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     user_id: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
-    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
 
 
 class EmailCode(Base):
@@ -191,9 +213,9 @@ class EmailCode(Base):
     device_id_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     ip_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
 
 
 class RefreshToken(Base):
@@ -204,10 +226,10 @@ class RefreshToken(Base):
     device_id: Mapped[str] = mapped_column(ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True)
     family_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
     token_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    rotated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    rotated_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
 
 
 class CategoryRule(Base):
@@ -224,7 +246,7 @@ class CategoryRule(Base):
     priority: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
 
 class AppSetting(Base):
@@ -232,7 +254,7 @@ class AppSetting(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
 
 class AdminUser(Base):
@@ -244,8 +266,8 @@ class AdminUser(Base):
     totp_secret_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-    last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
 
 
 class AuditLog(Base):
@@ -258,4 +280,4 @@ class AuditLog(Base):
     target_type: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     target_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, index=True, nullable=False)

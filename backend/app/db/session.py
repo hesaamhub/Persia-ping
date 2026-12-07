@@ -8,13 +8,15 @@ from app.core.config import get_settings
 
 settings = get_settings()
 
-engine = create_async_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=15,
-    max_overflow=15,
-    echo=False,
-)
+_engine_kwargs: dict[str, object] = {
+    "pool_pre_ping": True,
+    "echo": False,
+}
+if not settings.DATABASE_URL.startswith("sqlite"):
+    _engine_kwargs["pool_size"] = 15
+    _engine_kwargs["max_overflow"] = 15
+
+engine = create_async_engine(settings.DATABASE_URL, **_engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,

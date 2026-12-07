@@ -13,6 +13,8 @@ from app.models.entities import (
     Subscription,
     TrialClaim,
     User,
+    new_uuid,
+    utcnow,
 )
 
 __all__ = [
@@ -30,4 +32,6 @@ __all__ = [
     "Subscription",
     "TrialClaim",
     "User",
+    "new_uuid",
+    "utcnow",
 ]

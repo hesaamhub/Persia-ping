@@ -120,6 +120,9 @@ def create_app(
         logger.error("Unhandled API exception: %s", type(exc).__name__)
         return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
+    if settings_override is not None:
+        app.dependency_overrides[get_settings] = lambda: settings
+
     app.include_router(v1_router)
     app.include_router(admin_router)
     return app

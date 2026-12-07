@@ -35,6 +35,7 @@ from app.core.security_primitives import (
 )
 from app.db.session import get_db
 from app.models import (
+    AppSetting,
     AuditLog,
     CategoryRule,
     Device,
@@ -455,7 +456,7 @@ async def auth_refresh(
     )
 
 
-@router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
 async def auth_logout(
     body: LogoutRequest,
     auth: AuthContext = Depends(get_current_auth),
@@ -614,7 +615,7 @@ async def list_devices(
     ]
 
 
-@router.delete("/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
 async def delete_device(
     device_id: str,
     auth: AuthContext = Depends(get_current_auth),

@@ -609,7 +609,11 @@ async def admin_update_category_rule(
     return {"id": rule.id, **body.model_dump()}
 
 
-@router.delete("/category-rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/category-rules/{rule_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+)
 async def admin_delete_category_rule(
     rule_id: str,
     admin: AdminUser = Depends(get_current_admin),

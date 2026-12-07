@@ -216,6 +216,7 @@ async def test_ctx(monkeypatch):
                 "panel": panel,
                 "gateway": gateway,
                 "settings": settings,
+                "session_factory": session_factory,
             }
 
     await engine.dispose()
@@ -386,3 +387,94 @@ async def test_tetra98_payment_webhook_idempotency(test_ctx):
 
     me2 = (await client.get("/v1/me", headers=headers)).json()
     assert me2["subscription"]["expires_at"] == first_expires_at
+
+
+@pytest.mark.asyncio
+async def test_health_logout_and_device_delete_204_routes(test_ctx):
+    client: AsyncClient = test_ctx["client"]
+
+    health = await client.get("/v1/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+    assert health.json()["database"] == "ok"
+
+    tokens = await _login_via_email(test_ctx, "devices@gmail.com", "device-del-0001")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    devices = (await client.get("/v1/devices", headers=headers)).json()
+    assert len(devices) == 1
+    device_id = devices[0]["id"]
+
+    # DELETE /v1/devices/{id} returns 204 with empty body
+    del_dev = await client.delete(f"/v1/devices/{device_id}", headers=headers)
+    assert del_dev.status_code == 204
+    assert del_dev.content == b""
+
+    # Re-login on second device and verify POST /v1/auth/logout returns 204 with empty body
+    tokens2 = await _login_via_email(test_ctx, "logout@gmail.com", "device-logout-0002")
+    logout_resp = await client.post(
+        "/v1/auth/logout",
+        headers={"Authorization": f"Bearer {tokens2['access_token']}"},
+        json={"refresh_token": tokens2["refresh_token"]},
+    )
+    assert logout_resp.status_code == 204
+    assert logout_resp.content == b""
+
+
+@pytest.mark.asyncio
+async def test_admin_totp_flow_and_204_category_rule_delete(test_ctx):
+    from urllib.parse import parse_qs, urlparse
+    from app.core.security_primitives import compute_totp_code, hash_password
+    from app.models import AdminUser
+
+    client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
+
+    async with session_factory() as db:
+        db.add(
+            AdminUser(
+                username="opsadmin",
+                password_hash=hash_password("SuperSecret!2026", iterations=10_000),
+                totp_enabled=False,
+                is_active=True,
+            )
+        )
+        await db.commit()
+
+    # Step 1: First login initiates TOTP enrollment
+    r1 = await client.post("/admin/api/auth/login", json={"username": "opsadmin", "password": "SuperSecret!2026"})
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert body1["totp_setup_required"] is True
+    totp_secret = parse_qs(urlparse(body1["totp_uri"]).query)["secret"][0]
+    code = compute_totp_code(totp_secret)
+
+    # Step 2: Confirm TOTP enrollment and receive admin bearer token
+    r2 = await client.post(
+        "/admin/api/auth/totp/confirm",
+        json={"username": "opsadmin", "password": "SuperSecret!2026", "totp_code": code},
+    )
+    assert r2.status_code == 200
+    admin_headers = {"Authorization": f"Bearer {r2.json()['access_token']}"}
+
+    # Step 3: Create and delete a category rule (verifies 204 No Content route works end-to-end)
+    created = await client.post(
+        "/admin/api/category-rules",
+        headers=admin_headers,
+        json={
+            "category_slug": "work",
+            "name_fa": "کاری",
+            "name_en": "Work",
+            "match_type": "regex",
+            "match_value": "(?i)zurich",
+            "priority": 50,
+            "sort_order": 6,
+            "is_active": True,
+        },
+    )
+    assert created.status_code == 201
+    rule_id = created.json()["id"]
+
+    deleted = await client.delete(f"/admin/api/category-rules/{rule_id}", headers=admin_headers)
+    assert deleted.status_code == 204
+    assert deleted.content == b""

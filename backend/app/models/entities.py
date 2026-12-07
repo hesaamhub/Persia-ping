@@ -262,12 +262,48 @@ class AdminUser(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    email: Mapped[Optional[str]] = mapped_column(String(254), nullable=True)
+    role: Mapped[str] = mapped_column(String(24), default="super_admin", nullable=False)  # super_admin | operations | finance | support
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     totp_secret_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+
+
+class PromoCode(Base):
+    __tablename__ = "promo_codes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)  # percent | bonus_days
+    value: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_uses: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    used_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class ServerNode(Base):
+    __tablename__ = "server_nodes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    country_code: Mapped[str] = mapped_column(String(8), nullable=False)
+    country_en: Mapped[str] = mapped_column(String(64), nullable=False)
+    city_en: Mapped[str] = mapped_column(String(64), nullable=False)
+    group_id: Mapped[int] = mapped_column(Integer, default=1, nullable=False)  # 1 | 6 | 7
+    protocol: Mapped[str] = mapped_column(String(32), default="VLESS Reality", nullable=False)
+    host: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    ping_ms: Mapped[int] = mapped_column(Integer, default=40, nullable=False)
+    load_pct: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    active_tunnels: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_tunnels: Mapped[int] = mapped_column(Integer, default=800, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="online", nullable=False)  # online | maintenance | degraded
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
 
 class AuditLog(Base):

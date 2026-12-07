@@ -18,6 +18,8 @@ from app.core.rate_limit import RateLimitExceeded, RateLimiter
 from app.core.security_primitives import (
     build_totp_uri,
     generate_totp_secret,
+    hash_password,
+    normalize_email,
     verify_password,
     verify_totp_code,
 )
@@ -32,7 +34,9 @@ from app.models import (
     PanelAccount,
     Payment,
     Plan,
+    PromoCode,
     RefreshToken,
+    ServerNode,
     Subscription,
     User,
 )
@@ -40,9 +44,19 @@ from app.schemas.api import (
     AdminBlockUserRequest,
     AdminCategoryRuleRequest,
     AdminConfirmTotpRequest,
+    AdminCreateUserRequest,
     AdminExtendUserRequest,
     AdminLoginRequest,
+    AdminOperatorCreateRequest,
+    AdminOperatorUpdateRequest,
+    AdminPlanCreateRequest,
     AdminPlanUpdateRequest,
+    AdminPromoCreateRequest,
+    AdminPromoUpdateRequest,
+    AdminRemoteConfigUpdate,
+    AdminSecurityPolicyUpdate,
+    AdminServerNodeCreateRequest,
+    AdminServerNodeUpdateRequest,
     AdminSupportSettingsUpdate,
     AdminTrialSettingsUpdate,
 )
@@ -56,6 +70,54 @@ from app.services.panel_client import PanelClient
 from app.services.provisioning import _ensure_panel_slots, get_trial_settings
 
 router = APIRouter(prefix="/admin/api", tags=["admin"])
+
+DEFAULT_REMOTE_CONFIG: dict[str, Any] = {
+    "min_supported_version": "1.0.0",
+    "latest_version": "1.0.0",
+    "force_update": False,
+    "maintenance_mode": False,
+    "maintenance_message": "",
+    "broadcast_banner_enabled": False,
+    "broadcast_banner_fa": "",
+    "broadcast_banner_en": "",
+}
+
+
+def _default_security_policy(settings: Settings) -> dict[str, Any]:
+    return {
+        "enforce_admin_2fa": True,
+        "play_integrity_enforce": bool(settings.PLAY_INTEGRITY_ENFORCE),
+        "max_devices_per_account": 2,
+        "admin_session_ttl_minutes": int(settings.JWT_ACCESS_TTL_MINUTES),
+        "rate_limit_login_per_5m": 10,
+        "block_disposable_emails": True,
+        "allowed_admin_cidrs": "",
+    }
+
+
+def _require_roles(admin: AdminUser, *allowed_roles: str) -> None:
+    role = getattr(admin, "role", "super_admin") or "super_admin"
+    if role == "super_admin":
+        return
+    if role not in allowed_roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{role}' is not permitted to perform this action",
+        )
+
+
+def _serialize_admin(admin: AdminUser) -> dict[str, Any]:
+    role = getattr(admin, "role", "super_admin") or "super_admin"
+    return {
+        "id": admin.id,
+        "username": admin.username,
+        "email": admin.email,
+        "role": role,
+        "totp_enabled": admin.totp_enabled,
+        "is_active": admin.is_active,
+        "created_at": admin.created_at.isoformat() if admin.created_at else None,
+        "last_login_at": admin.last_login_at.isoformat() if admin.last_login_at else None,
+    }
 
 
 # -------------------- Admin Auth with Mandatory TOTP 2FA --------------------
@@ -125,6 +187,7 @@ async def admin_login(
         "access_token": token,
         "token_type": "bearer",
         "expires_in_seconds": settings.JWT_ACCESS_TTL_MINUTES * 60,
+        "admin": _serialize_admin(admin),
     }
 
 
@@ -169,6 +232,193 @@ async def admin_confirm_totp(
         "access_token": token,
         "token_type": "bearer",
         "expires_in_seconds": settings.JWT_ACCESS_TTL_MINUTES * 60,
+        "admin": _serialize_admin(admin),
+    }
+
+
+@router.get("/me")
+async def admin_me(admin: AdminUser = Depends(get_current_admin)) -> dict[str, Any]:
+    return _serialize_admin(admin)
+
+
+# -------------------- Overview & Launch Readiness --------------------
+
+@router.get("/overview")
+async def admin_overview(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _ = admin
+    now = datetime.now(timezone.utc)
+
+    users = (await db.scalars(select(User).where(User.status != "deleted"))).all()
+    subs = (await db.scalars(select(Subscription))).all()
+    orders = (await db.scalars(select(Order))).all()
+    plans = (await db.scalars(select(Plan))).all()
+    rules = (await db.scalars(select(CategoryRule))).all()
+    promos = (await db.scalars(select(PromoCode))).all()
+    nodes = (await db.scalars(select(ServerNode))).all()
+    admins = (await db.scalars(select(AdminUser).where(AdminUser.is_active.is_(True)))).all()
+    recent_logs = (
+        await db.scalars(select(AuditLog).order_by(desc(AuditLog.created_at)).limit(8))
+    ).all()
+
+    trial_cfg = await get_trial_settings(db, settings)
+    support_row = await db.get(AppSetting, "support")
+    support_url = (
+        str(support_row.value_json.get("support_telegram_url", ""))
+        if support_row and isinstance(support_row.value_json, dict)
+        else settings.SUPPORT_TELEGRAM_URL
+    )
+    remote_row = await db.get(AppSetting, "remote_config")
+    remote_cfg = (
+        {**DEFAULT_REMOTE_CONFIG, **remote_row.value_json}
+        if remote_row and isinstance(remote_row.value_json, dict)
+        else dict(DEFAULT_REMOTE_CONFIG)
+    )
+
+    latest_sub_by_user: dict[str, Subscription] = {}
+    for s in subs:
+        prev = latest_sub_by_user.get(s.user_id)
+        if prev is None or s.expires_at > prev.expires_at:
+            latest_sub_by_user[s.user_id] = s
+
+    active_users = sum(1 for u in users if u.status == "active")
+    blocked_users = sum(1 for u in users if u.status == "blocked")
+    paid_users = sum(
+        1
+        for u in users
+        if u.status == "active"
+        and (sub := latest_sub_by_user.get(u.id)) is not None
+        and sub.status == "active"
+        and sub.kind == "paid"
+        and sub.expires_at > now
+    )
+    trial_users = sum(
+        1
+        for u in users
+        if u.status == "active"
+        and (sub := latest_sub_by_user.get(u.id)) is not None
+        and sub.status == "active"
+        and sub.kind == "trial"
+        and sub.expires_at > now
+    )
+    conversion_pct = round((paid_users / max(1, paid_users + trial_users)) * 100) if (paid_users + trial_users) else 0
+
+    paid_orders = [o for o in orders if o.status == "paid"]
+    pending_orders = sum(1 for o in orders if o.status == "pending")
+    failed_orders = sum(1 for o in orders if o.status in ("failed", "expired", "cancelled"))
+    total_paid_revenue_toman = sum(int(o.amount_toman) for o in paid_orders)
+
+    active_plans = [p for p in plans if p.is_active]
+    active_rules = [r for r in rules if r.is_active]
+    active_promos = [
+        p for p in promos if p.is_active and (p.expires_at is None or p.expires_at > now) and p.used_count < p.max_uses
+    ]
+    online_nodes = [n for n in nodes if n.status == "online"]
+    total_tunnels = sum(int(n.active_tunnels) for n in nodes)
+    avg_load = round(sum(int(n.load_pct) for n in online_nodes) / len(online_nodes)) if online_nodes else 0
+    totp_enrolled = sum(1 for a in admins if a.totp_enabled)
+
+    trial_groups = trial_cfg.get("trial_group_ids", [1, 6])
+    trial_gaming_excluded = 7 not in trial_groups
+
+    checks = [
+        {
+            "id": "plans_active",
+            "title": "Active subscription plans configured",
+            "detail": f"{len(active_plans)} active plan(s) available for purchase",
+            "passed": len(active_plans) >= 1,
+            "target_tab": "plans",
+        },
+        {
+            "id": "trial_gaming_guard",
+            "title": "Trial strictly excludes Gaming Group 7",
+            "detail": f"Trial groups: {trial_groups} ({trial_cfg.get('trial_days', 3)}d / {trial_cfg.get('trial_data_gb', 3)} GB)",
+            "passed": trial_gaming_excluded,
+            "target_tab": "plans",
+        },
+        {
+            "id": "support_link",
+            "title": "Telegram support link configured",
+            "detail": support_url or "Missing support Telegram URL",
+            "passed": support_url.startswith("https://t.me/") or support_url.startswith("https://telegram.me/"),
+            "target_tab": "plans",
+        },
+        {
+            "id": "category_rules",
+            "title": "Server normalization category rules active",
+            "detail": f"{len(active_rules)} active normalization rule(s)",
+            "passed": len(active_rules) >= 1,
+            "target_tab": "rules",
+        },
+        {
+            "id": "fleet_or_panel",
+            "title": "Upstream panel or fleet nodes ready",
+            "detail": (
+                f"{len(online_nodes)}/{len(nodes)} fleet node(s) online · circuit {panel_client.circuit_state}"
+                if nodes
+                else f"Panel URL {'configured' if settings.PANEL_BASE_URL else 'not configured'} · circuit {panel_client.circuit_state}"
+            ),
+            "passed": len(online_nodes) >= 1 or bool(settings.PANEL_BASE_URL),
+            "target_tab": "servers",
+        },
+        {
+            "id": "admin_2fa",
+            "title": "All active operators enrolled in TOTP 2FA",
+            "detail": f"{totp_enrolled}/{len(admins)} active operator(s) have 2FA enabled",
+            "passed": len(admins) > 0 and totp_enrolled == len(admins),
+            "target_tab": "security",
+        },
+        {
+            "id": "maintenance_off",
+            "title": "App maintenance kill-switch disabled",
+            "detail": "Maintenance mode is OFF (live traffic allowed)" if not remote_cfg.get("maintenance_mode") else "Maintenance mode is currently ON",
+            "passed": not bool(remote_cfg.get("maintenance_mode")),
+            "target_tab": "growth",
+        },
+    ]
+
+    return {
+        "metrics": {
+            "total_paid_revenue_toman": total_paid_revenue_toman,
+            "paid_orders": len(paid_orders),
+            "pending_orders": pending_orders,
+            "failed_orders": failed_orders,
+            "total_users": len(users),
+            "active_users": active_users,
+            "paid_users": paid_users,
+            "trial_users": trial_users,
+            "blocked_users": blocked_users,
+            "conversion_rate_pct": conversion_pct,
+            "online_nodes": len(online_nodes),
+            "total_nodes": len(nodes),
+            "total_active_tunnels": total_tunnels,
+            "avg_fleet_load_pct": avg_load,
+            "active_promos": len(active_promos),
+            "active_plans": len(active_plans),
+            "active_rules": len(active_rules),
+            "upstream_circuit": panel_client.circuit_state,
+        },
+        "readiness": {
+            "score": sum(1 for c in checks if c["passed"]),
+            "total": len(checks),
+            "checks": checks,
+        },
+        "recent_logs": [
+            {
+                "id": l.id,
+                "actor_type": l.actor_type,
+                "actor_id": l.actor_id,
+                "action": l.action,
+                "target_type": l.target_type,
+                "target_id": l.target_id,
+                "created_at": l.created_at.isoformat(),
+            }
+            for l in recent_logs
+        ],
     }
 
 
@@ -230,6 +480,7 @@ async def admin_extend_user(
     panel_client: PanelClient = Depends(get_panel_client),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    _require_roles(admin, "operations", "support")
     user = await db.get(User, user_id)
     if not user or user.status == "deleted":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -295,6 +546,7 @@ async def admin_block_user(
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
 ) -> dict[str, Any]:
+    _require_roles(admin, "operations", "support")
     user = await db.get(User, user_id)
     if not user or user.status == "deleted":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -419,6 +671,7 @@ async def admin_update_plan(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    _require_roles(admin, "finance")
     plan = await db.get(Plan, plan_id)
     if not plan:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
@@ -464,6 +717,7 @@ async def admin_update_trial_settings(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    _require_roles(admin, "finance", "operations")
     payload = {
         "trial_enabled": body.trial_enabled,
         "trial_days": body.trial_days,
@@ -510,6 +764,7 @@ async def admin_update_support_settings(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    _require_roles(admin, "operations", "support")
     payload = {"support_telegram_url": body.support_telegram_url.strip()}
     row = await db.get(AppSetting, "support")
     if row:
@@ -566,6 +821,7 @@ async def admin_create_category_rule(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    _require_roles(admin, "operations")
     rule = CategoryRule(**body.model_dump())
     db.add(rule)
     await db.flush()
@@ -590,6 +846,7 @@ async def admin_update_category_rule(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    _require_roles(admin, "operations")
     rule = await db.get(CategoryRule, rule_id)
     if not rule:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category rule not found")
@@ -619,6 +876,7 @@ async def admin_delete_category_rule(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> None:
+    _require_roles(admin, "operations")
     rule = await db.get(CategoryRule, rule_id)
     if not rule:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category rule not found")
@@ -673,12 +931,16 @@ async def admin_preview_normalizer(
 
 @router.get("/audit-logs")
 async def admin_audit_logs(
+    q: Optional[str] = Query(default=None, max_length=120),
     limit: int = Query(default=100, ge=1, le=500),
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     _ = admin
-    rows = (await db.scalars(select(AuditLog).order_by(desc(AuditLog.created_at)).limit(limit))).all()
+    stmt = select(AuditLog).order_by(desc(AuditLog.created_at)).limit(limit)
+    if q:
+        stmt = stmt.where(AuditLog.action.ilike(f"%{q.strip()}%"))
+    rows = (await db.scalars(stmt)).all()
     return [
         {
             "id": r.id,
@@ -692,3 +954,662 @@ async def admin_audit_logs(
         }
         for r in rows
     ]
+
+
+# -------------------- Manual User Provisioning & Device Revocation --------------------
+
+@router.post("/users", status_code=status.HTTP_201_CREATED)
+async def admin_create_user(
+    body: AdminCreateUserRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _require_roles(admin, "operations", "support")
+    email = normalize_email(body.email)
+    existing = await db.scalar(select(User).where(User.email == email))
+    if existing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="User with this email already exists")
+
+    user = User(email=email, email_verified=True, status="active", risk_score=0)
+    db.add(user)
+    await db.flush()
+
+    sub_payload = None
+    if body.days > 0:
+        now = datetime.now(timezone.utc)
+        groups = [1, 6, 7] if body.include_gaming else [1, 6]
+        sub = Subscription(
+            user_id=user.id,
+            plan_id=None,
+            kind="paid",
+            status="active",
+            max_devices=body.max_devices,
+            data_limit_bytes=None,
+            group_ids=groups,
+            starts_at=now,
+            expires_at=now + timedelta(days=body.days),
+        )
+        db.add(sub)
+        await db.flush()
+        try:
+            await _ensure_panel_slots(
+                db=db,
+                user=user,
+                sub=sub,
+                bind_device=None,
+                panel_client=panel_client,
+                settings=settings,
+            )
+        except Exception:
+            pass
+        sub_payload = {
+            "kind": sub.kind,
+            "status": sub.status,
+            "max_devices": sub.max_devices,
+            "group_ids": sub.group_ids,
+            "expires_at": sub.expires_at.isoformat(),
+        }
+
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.user_created",
+            target_type="user",
+            target_id=user.id,
+            metadata_json={"email": user.email, "days": body.days, "max_devices": body.max_devices},
+        )
+    )
+    await db.commit()
+    return {
+        "id": user.id,
+        "email": user.email,
+        "status": user.status,
+        "risk_score": user.risk_score,
+        "devices_count": 0,
+        "subscription": sub_payload,
+        "created_at": user.created_at.isoformat(),
+    }
+
+
+@router.get("/users/{user_id}/devices")
+async def admin_list_user_devices(
+    user_id: str,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    _ = admin
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    devices = (
+        await db.scalars(select(Device).where(Device.user_id == user_id).order_by(desc(Device.last_seen_at)))
+    ).all()
+    return [
+        {
+            "id": d.id,
+            "device_label": d.device_label,
+            "platform": d.platform,
+            "slot_index": d.slot_index,
+            "is_revoked": d.is_revoked,
+            "last_integrity_verdict": d.last_integrity_verdict,
+            "last_seen_at": d.last_seen_at.isoformat(),
+        }
+        for d in devices
+    ]
+
+
+@router.delete(
+    "/users/{user_id}/devices/{device_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+)
+async def admin_revoke_user_device(
+    user_id: str,
+    device_id: str,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    _require_roles(admin, "operations", "support")
+    dev = await db.scalar(select(Device).where(Device.id == device_id, Device.user_id == user_id))
+    if not dev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found")
+    now = datetime.now(timezone.utc)
+    dev.is_revoked = True
+    dev.slot_index = None
+    dev.last_slot_unbound_at = now
+    tokens = (
+        await db.scalars(
+            select(RefreshToken).where(RefreshToken.device_id == device_id, RefreshToken.revoked_at.is_(None))
+        )
+    ).all()
+    for tok in tokens:
+        tok.revoked_at = now
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.device_revoked",
+            target_type="device",
+            target_id=device_id,
+            metadata_json={"user_id": user_id},
+        )
+    )
+    await db.commit()
+
+
+# -------------------- Plan Creation --------------------
+
+@router.post("/plans", status_code=status.HTTP_201_CREATED)
+async def admin_create_plan(
+    body: AdminPlanCreateRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin, "finance")
+    existing = await db.scalar(select(Plan).where(Plan.code == body.code))
+    if existing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Plan code already exists")
+    existing_plans = (await db.scalars(select(Plan))).all()
+    plan = Plan(
+        code=body.code,
+        name_fa=body.name_fa,
+        name_en=body.name_en,
+        duration_days=body.duration_days,
+        max_devices=body.max_devices,
+        data_limit_bytes=None,
+        group_ids=body.group_ids or [1, 6, 7],
+        price_toman=body.price_toman,
+        is_active=body.is_active,
+        sort_order=len(existing_plans) + 1,
+    )
+    db.add(plan)
+    await db.flush()
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.plan_created",
+            target_type="plan",
+            target_id=plan.id,
+            metadata_json={"code": plan.code, "price_toman": plan.price_toman},
+        )
+    )
+    await db.commit()
+    return {
+        "id": plan.id,
+        "code": plan.code,
+        "name_fa": plan.name_fa,
+        "name_en": plan.name_en,
+        "duration_days": plan.duration_days,
+        "max_devices": plan.max_devices,
+        "group_ids": plan.group_ids,
+        "price_toman": plan.price_toman,
+        "is_active": plan.is_active,
+    }
+
+
+# -------------------- Server Fleet & Upstream Probe --------------------
+
+def _serialize_node(n: ServerNode) -> dict[str, Any]:
+    return {
+        "id": n.id,
+        "country_code": n.country_code,
+        "country_en": n.country_en,
+        "city_en": n.city_en,
+        "group_id": n.group_id,
+        "protocol": n.protocol,
+        "host": n.host,
+        "ping_ms": n.ping_ms,
+        "load_pct": n.load_pct,
+        "active_tunnels": n.active_tunnels,
+        "max_tunnels": n.max_tunnels,
+        "status": n.status,
+        "updated_at": n.updated_at.isoformat(),
+    }
+
+
+@router.get("/servers")
+async def admin_list_servers(
+    group_id: Optional[int] = Query(default=None),
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    _ = admin
+    stmt = select(ServerNode).order_by(ServerNode.group_id.asc(), ServerNode.country_en.asc())
+    if group_id is not None:
+        stmt = stmt.where(ServerNode.group_id == group_id)
+    nodes = (await db.scalars(stmt)).all()
+    return [_serialize_node(n) for n in nodes]
+
+
+@router.post("/servers", status_code=status.HTTP_201_CREATED)
+async def admin_create_server(
+    body: AdminServerNodeCreateRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin, "operations")
+    if body.group_id not in (1, 6, 7):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="group_id must be 1, 6, or 7")
+    host = body.host.strip().lower()
+    existing = await db.scalar(select(ServerNode).where(ServerNode.host == host))
+    if existing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Server node with this host already exists")
+    node = ServerNode(
+        country_code=body.country_code.upper(),
+        country_en=body.country_en.strip(),
+        city_en=body.city_en.strip(),
+        group_id=body.group_id,
+        protocol=body.protocol.strip(),
+        host=host,
+        ping_ms=body.ping_ms,
+        load_pct=0,
+        active_tunnels=0,
+        max_tunnels=body.max_tunnels,
+        status="online",
+    )
+    db.add(node)
+    await db.flush()
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.server_node_added",
+            target_type="server_node",
+            target_id=node.id,
+            metadata_json={"host": node.host, "group_id": node.group_id},
+        )
+    )
+    await db.commit()
+    return _serialize_node(node)
+
+
+@router.patch("/servers/{node_id}")
+async def admin_update_server(
+    node_id: str,
+    body: AdminServerNodeUpdateRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin, "operations")
+    node = await db.get(ServerNode, node_id)
+    if not node:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Server node not found")
+    if body.status is not None:
+        node.status = body.status
+    if body.ping_ms is not None:
+        node.ping_ms = body.ping_ms
+    if body.load_pct is not None:
+        node.load_pct = body.load_pct
+    if body.active_tunnels is not None:
+        node.active_tunnels = body.active_tunnels
+    if body.max_tunnels is not None:
+        node.max_tunnels = body.max_tunnels
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.server_node_updated",
+            target_type="server_node",
+            target_id=node.id,
+            metadata_json={"host": node.host, "status": node.status},
+        )
+    )
+    await db.commit()
+    return _serialize_node(node)
+
+
+@router.delete(
+    "/servers/{node_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+)
+async def admin_delete_server(
+    node_id: str,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    _require_roles(admin, "operations")
+    node = await db.get(ServerNode, node_id)
+    if not node:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Server node not found")
+    host = node.host
+    await db.delete(node)
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.server_node_deleted",
+            target_type="server_node",
+            target_id=node_id,
+            metadata_json={"host": host},
+        )
+    )
+    await db.commit()
+
+
+@router.post("/servers/probe")
+async def admin_probe_upstream(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _require_roles(admin, "operations")
+    probed_count = 0
+    probe_status = "skipped_no_panel_url"
+    if settings.PANEL_BASE_URL:
+        try:
+            catalog = await panel_client.refresh_probe_catalog()
+            probed_count = len(catalog) if isinstance(catalog, list) else 0
+            probe_status = "ok"
+        except Exception as exc:
+            probe_status = f"error:{type(exc).__name__}"
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.upstream_probed",
+            target_type="panel",
+            target_id="probe",
+            metadata_json={"status": probe_status, "count": probed_count},
+        )
+    )
+    await db.commit()
+    return {
+        "status": probe_status,
+        "probed_servers": probed_count,
+        "circuit": panel_client.circuit_state,
+        "probed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# -------------------- Promo Codes --------------------
+
+def _serialize_promo(p: PromoCode) -> dict[str, Any]:
+    return {
+        "id": p.id,
+        "code": p.code,
+        "kind": p.kind,
+        "value": p.value,
+        "max_uses": p.max_uses,
+        "used_count": p.used_count,
+        "expires_at": p.expires_at.isoformat() if p.expires_at else None,
+        "is_active": p.is_active,
+        "created_at": p.created_at.isoformat(),
+    }
+
+
+@router.get("/promos")
+async def admin_list_promos(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    _ = admin
+    rows = (await db.scalars(select(PromoCode).order_by(desc(PromoCode.created_at)))).all()
+    return [_serialize_promo(p) for p in rows]
+
+
+@router.post("/promos", status_code=status.HTTP_201_CREATED)
+async def admin_create_promo(
+    body: AdminPromoCreateRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin, "finance", "operations")
+    code = body.code.strip().upper()
+    existing = await db.scalar(select(PromoCode).where(PromoCode.code == code))
+    if existing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Promo code already exists")
+    promo = PromoCode(
+        code=code,
+        kind=body.kind,
+        value=body.value,
+        max_uses=body.max_uses,
+        used_count=0,
+        expires_at=body.expires_at,
+        is_active=body.is_active,
+    )
+    db.add(promo)
+    await db.flush()
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.promo_created",
+            target_type="promo_code",
+            target_id=promo.id,
+            metadata_json={"code": promo.code, "kind": promo.kind, "value": promo.value},
+        )
+    )
+    await db.commit()
+    return _serialize_promo(promo)
+
+
+@router.patch("/promos/{promo_id}")
+async def admin_update_promo(
+    promo_id: str,
+    body: AdminPromoUpdateRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin, "finance", "operations")
+    promo = await db.get(PromoCode, promo_id)
+    if not promo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Promo code not found")
+    if body.is_active is not None:
+        promo.is_active = body.is_active
+    if body.max_uses is not None:
+        promo.max_uses = body.max_uses
+    if body.expires_at is not None:
+        promo.expires_at = body.expires_at
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.promo_updated",
+            target_type="promo_code",
+            target_id=promo.id,
+            metadata_json={"code": promo.code, "is_active": promo.is_active},
+        )
+    )
+    await db.commit()
+    return _serialize_promo(promo)
+
+
+@router.delete(
+    "/promos/{promo_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+)
+async def admin_delete_promo(
+    promo_id: str,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    _require_roles(admin, "finance", "operations")
+    promo = await db.get(PromoCode, promo_id)
+    if not promo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Promo code not found")
+    code = promo.code
+    await db.delete(promo)
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.promo_deleted",
+            target_type="promo_code",
+            target_id=promo_id,
+            metadata_json={"code": code},
+        )
+    )
+    await db.commit()
+
+
+# -------------------- Remote Config & Security Policy --------------------
+
+@router.get("/settings/remote-config")
+async def admin_get_remote_config(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _ = admin
+    row = await db.get(AppSetting, "remote_config")
+    if row and isinstance(row.value_json, dict):
+        return {**DEFAULT_REMOTE_CONFIG, **row.value_json}
+    return dict(DEFAULT_REMOTE_CONFIG)
+
+
+@router.put("/settings/remote-config")
+async def admin_update_remote_config(
+    body: AdminRemoteConfigUpdate,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin, "operations")
+    payload = body.model_dump()
+    row = await db.get(AppSetting, "remote_config")
+    if row:
+        row.value_json = payload
+    else:
+        db.add(AppSetting(key="remote_config", value_json=payload))
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.remote_config_updated",
+            target_type="settings",
+            target_id="remote_config",
+            metadata_json={"maintenance_mode": payload["maintenance_mode"], "force_update": payload["force_update"]},
+        )
+    )
+    await db.commit()
+    return payload
+
+
+@router.get("/settings/security")
+async def admin_get_security_policy(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _ = admin
+    base = _default_security_policy(settings)
+    row = await db.get(AppSetting, "security_policy")
+    if row and isinstance(row.value_json, dict):
+        return {**base, **row.value_json}
+    return base
+
+
+@router.put("/settings/security")
+async def admin_update_security_policy(
+    body: AdminSecurityPolicyUpdate,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin)  # super_admin only
+    payload = body.model_dump()
+    row = await db.get(AppSetting, "security_policy")
+    if row:
+        row.value_json = payload
+    else:
+        db.add(AppSetting(key="security_policy", value_json=payload))
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.security_policy_updated",
+            target_type="settings",
+            target_id="security_policy",
+            metadata_json={"play_integrity_enforce": payload["play_integrity_enforce"]},
+        )
+    )
+    await db.commit()
+    return payload
+
+
+# -------------------- Admin Operators (RBAC) --------------------
+
+@router.get("/operators")
+async def admin_list_operators(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    _ = admin
+    ops = (await db.scalars(select(AdminUser).order_by(AdminUser.created_at.asc()))).all()
+    return [_serialize_admin(op) for op in ops]
+
+
+@router.post("/operators", status_code=status.HTTP_201_CREATED)
+async def admin_create_operator(
+    body: AdminOperatorCreateRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin)  # super_admin only
+    uname = body.username.strip()
+    existing = await db.scalar(select(AdminUser).where(AdminUser.username == uname))
+    if existing:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Operator username already exists")
+    op = AdminUser(
+        username=uname,
+        email=normalize_email(body.email) if body.email else None,
+        role=body.role,
+        password_hash=hash_password(body.password),
+        totp_enabled=False,
+        is_active=True,
+    )
+    db.add(op)
+    await db.flush()
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.operator_created",
+            target_type="admin",
+            target_id=op.id,
+            metadata_json={"username": op.username, "role": op.role},
+        )
+    )
+    await db.commit()
+    return _serialize_admin(op)
+
+
+@router.patch("/operators/{operator_id}")
+async def admin_update_operator(
+    operator_id: str,
+    body: AdminOperatorUpdateRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin)  # super_admin only
+    op = await db.get(AdminUser, operator_id)
+    if not op:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Operator not found")
+    if op.id == admin.id and body.is_active is False:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot deactivate your own account")
+    if op.id == admin.id and body.role is not None and body.role != "super_admin":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot demote your own super_admin role")
+
+    if body.role is not None:
+        op.role = body.role
+    if body.is_active is not None:
+        op.is_active = body.is_active
+    if body.email is not None:
+        op.email = normalize_email(body.email)
+
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.operator_updated",
+            target_type="admin",
+            target_id=op.id,
+            metadata_json={"username": op.username, "role": op.role, "is_active": op.is_active},
+        )
+    )
+    await db.commit()
+    return _serialize_admin(op)

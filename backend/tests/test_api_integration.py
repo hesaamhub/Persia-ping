@@ -478,3 +478,186 @@ async def test_admin_totp_flow_and_204_category_rule_delete(test_ctx):
     deleted = await client.delete(f"/admin/api/category-rules/{rule_id}", headers=admin_headers)
     assert deleted.status_code == 204
     assert deleted.content == b""
+
+
+@pytest.mark.asyncio
+async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
+    from urllib.parse import parse_qs, urlparse
+    from app.core.security_primitives import compute_totp_code, hash_password
+    from app.models import AdminUser
+
+    client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
+
+    async with session_factory() as db:
+        db.add(
+            AdminUser(
+                username="superops",
+                email="super@persiaping.app",
+                role="super_admin",
+                password_hash=hash_password("SuperSecret!2026", iterations=10_000),
+                totp_enabled=False,
+                is_active=True,
+            )
+        )
+        await db.commit()
+
+    # Enroll & sign in as super_admin
+    r1 = await client.post("/admin/api/auth/login", json={"username": "superops", "password": "SuperSecret!2026"})
+    secret = parse_qs(urlparse(r1.json()["totp_uri"]).query)["secret"][0]
+    r2 = await client.post(
+        "/admin/api/auth/totp/confirm",
+        json={"username": "superops", "password": "SuperSecret!2026", "totp_code": compute_totp_code(secret)},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["admin"]["role"] == "super_admin"
+    super_headers = {"Authorization": f"Bearer {r2.json()['access_token']}"}
+
+    # /me and /overview
+    me = await client.get("/admin/api/me", headers=super_headers)
+    assert me.status_code == 200
+    assert me.json()["username"] == "superops"
+
+    ov = await client.get("/admin/api/overview", headers=super_headers)
+    assert ov.status_code == 200
+    assert "metrics" in ov.json() and "readiness" in ov.json()
+
+    # Manual user provisioning + device list
+    created_user = await client.post(
+        "/admin/api/users",
+        headers=super_headers,
+        json={"email": "vip@example.com", "days": 30, "max_devices": 2, "include_gaming": True},
+    )
+    assert created_user.status_code == 201
+    uid = created_user.json()["id"]
+    devs = await client.get(f"/admin/api/users/{uid}/devices", headers=super_headers)
+    assert devs.status_code == 200
+    assert devs.json() == []
+
+    # Plan creation
+    new_plan = await client.post(
+        "/admin/api/plans",
+        headers=super_headers,
+        json={
+            "code": "quarterly_2u",
+            "name_fa": "سه‌ماهه ۲ کاربره",
+            "name_en": "Quarterly 2 Users",
+            "duration_days": 90,
+            "max_devices": 2,
+            "price_toman": 850000,
+        },
+    )
+    assert new_plan.status_code == 201
+
+    # Server node CRUD + probe
+    node = await client.post(
+        "/admin/api/servers",
+        headers=super_headers,
+        json={
+            "country_code": "DE",
+            "country_en": "Germany",
+            "city_en": "Frankfurt",
+            "group_id": 1,
+            "protocol": "VLESS Reality",
+            "host": "de-fra-01.edge.persiaping.net",
+            "ping_ms": 41,
+            "max_tunnels": 800,
+        },
+    )
+    assert node.status_code == 201
+    node_id = node.json()["id"]
+    patched_node = await client.patch(
+        f"/admin/api/servers/{node_id}",
+        headers=super_headers,
+        json={"status": "maintenance"},
+    )
+    assert patched_node.status_code == 200
+    assert patched_node.json()["status"] == "maintenance"
+    probe = await client.post("/admin/api/servers/probe", headers=super_headers)
+    assert probe.status_code == 200
+    del_node = await client.delete(f"/admin/api/servers/{node_id}", headers=super_headers)
+    assert del_node.status_code == 204
+
+    # Promo code CRUD
+    promo = await client.post(
+        "/admin/api/promos",
+        headers=super_headers,
+        json={"code": "LAUNCH25", "kind": "percent", "value": 25, "max_uses": 100},
+    )
+    assert promo.status_code == 201
+    promo_id = promo.json()["id"]
+    p_upd = await client.patch(f"/admin/api/promos/{promo_id}", headers=super_headers, json={"is_active": False})
+    assert p_upd.status_code == 200 and p_upd.json()["is_active"] is False
+    p_del = await client.delete(f"/admin/api/promos/{promo_id}", headers=super_headers)
+    assert p_del.status_code == 204
+
+    # Remote config & security policy
+    rc = await client.put(
+        "/admin/api/settings/remote-config",
+        headers=super_headers,
+        json={
+            "min_supported_version": "1.0.2",
+            "latest_version": "1.1.0",
+            "force_update": False,
+            "maintenance_mode": False,
+            "maintenance_message": "",
+            "broadcast_banner_enabled": True,
+            "broadcast_banner_fa": "خوش آمدید",
+            "broadcast_banner_en": "Welcome",
+        },
+    )
+    assert rc.status_code == 200 and rc.json()["latest_version"] == "1.1.0"
+
+    sp = await client.put(
+        "/admin/api/settings/security",
+        headers=super_headers,
+        json={
+            "enforce_admin_2fa": True,
+            "play_integrity_enforce": True,
+            "max_devices_per_account": 2,
+            "admin_session_ttl_minutes": 45,
+            "rate_limit_login_per_5m": 8,
+            "block_disposable_emails": True,
+            "allowed_admin_cidrs": "",
+        },
+    )
+    assert sp.status_code == 200 and sp.json()["admin_session_ttl_minutes"] == 45
+
+    # Create a scoped 'support' operator and verify server-side RBAC blocks security policy mutation!
+    op = await client.post(
+        "/admin/api/operators",
+        headers=super_headers,
+        json={
+            "username": "support_ali",
+            "email": "ali@persiaping.app",
+            "role": "support",
+            "password": "SupportPass!2026",
+        },
+    )
+    assert op.status_code == 201
+
+    s1 = await client.post("/admin/api/auth/login", json={"username": "support_ali", "password": "SupportPass!2026"})
+    s_sec = parse_qs(urlparse(s1.json()["totp_uri"]).query)["secret"][0]
+    s2 = await client.post(
+        "/admin/api/auth/totp/confirm",
+        json={"username": "support_ali", "password": "SupportPass!2026", "totp_code": compute_totp_code(s_sec)},
+    )
+    assert s2.status_code == 200
+    support_headers = {"Authorization": f"Bearer {s2.json()['access_token']}"}
+
+    # Support operator MUST get 403 on super_admin-only /settings/security
+    forbidden = await client.put(
+        "/admin/api/settings/security",
+        headers=support_headers,
+        json={
+            "enforce_admin_2fa": False,
+            "play_integrity_enforce": False,
+            "max_devices_per_account": 5,
+            "admin_session_ttl_minutes": 120,
+            "rate_limit_login_per_5m": 50,
+            "block_disposable_emails": False,
+            "allowed_admin_cidrs": "",
+        },
+    )
+    assert forbidden.status_code == 403
+

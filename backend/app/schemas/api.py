@@ -204,3 +204,109 @@ class AdminCategoryRuleRequest(BaseModel):
     priority: int = Field(default=50, ge=0, le=1000)
     sort_order: int = Field(default=10, ge=1, le=100)
     is_active: bool = True
+
+
+class AdminCreateUserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr
+    days: int = Field(default=30, ge=0, le=365)
+    max_devices: int = Field(default=1, ge=1, le=5)
+    include_gaming: bool = True
+
+
+class AdminPlanCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(pattern=r"^[a-z0-9_-]{3,64}$")
+    name_fa: str = Field(min_length=2, max_length=120)
+    name_en: str = Field(min_length=2, max_length=120)
+    duration_days: int = Field(default=30, ge=1, le=365)
+    max_devices: int = Field(default=1, ge=1, le=5)
+    price_toman: int = Field(ge=1000, le=50_000_000)
+    group_ids: list[int] = Field(default_factory=lambda: [1, 6, 7])
+    is_active: bool = True
+
+
+class AdminServerNodeCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    country_code: str = Field(pattern=r"^[A-Za-z]{2,4}$")
+    country_en: str = Field(min_length=2, max_length=64)
+    city_en: str = Field(min_length=2, max_length=64)
+    group_id: int = Field(default=1)
+    protocol: str = Field(default="VLESS Reality", min_length=2, max_length=32)
+    host: str = Field(min_length=3, max_length=255)
+    ping_ms: int = Field(default=40, ge=1, le=2000)
+    max_tunnels: int = Field(default=800, ge=10, le=50000)
+
+
+class AdminServerNodeUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Optional[str] = Field(default=None, pattern=r"^(online|maintenance|degraded)$")
+    ping_ms: Optional[int] = Field(default=None, ge=1, le=2000)
+    load_pct: Optional[int] = Field(default=None, ge=0, le=100)
+    active_tunnels: Optional[int] = Field(default=None, ge=0, le=50000)
+    max_tunnels: Optional[int] = Field(default=None, ge=10, le=50000)
+
+
+class AdminPromoCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(pattern=r"^[A-Za-z0-9_-]{3,32}$")
+    kind: str = Field(pattern=r"^(percent|bonus_days)$")
+    value: int = Field(ge=1, le=90)
+    max_uses: int = Field(default=200, ge=1, le=1_000_000)
+    expires_at: Optional[datetime] = None
+    is_active: bool = True
+
+
+class AdminPromoUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_active: Optional[bool] = None
+    max_uses: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    expires_at: Optional[datetime] = None
+
+
+class AdminRemoteConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    min_supported_version: str = Field(min_length=3, max_length=24)
+    latest_version: str = Field(min_length=3, max_length=24)
+    force_update: bool = False
+    maintenance_mode: bool = False
+    maintenance_message: str = Field(default="", max_length=300)
+    broadcast_banner_enabled: bool = False
+    broadcast_banner_fa: str = Field(default="", max_length=300)
+    broadcast_banner_en: str = Field(default="", max_length=300)
+
+
+class AdminSecurityPolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enforce_admin_2fa: bool = True
+    play_integrity_enforce: bool = True
+    max_devices_per_account: int = Field(default=2, ge=1, le=5)
+    admin_session_ttl_minutes: int = Field(default=30, ge=5, le=240)
+    rate_limit_login_per_5m: int = Field(default=10, ge=3, le=100)
+    block_disposable_emails: bool = True
+    allowed_admin_cidrs: str = Field(default="", max_length=500)
+
+
+class AdminOperatorCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(pattern=r"^[a-zA-Z0-9._-]{3,64}$")
+    email: Optional[EmailStr] = None
+    role: str = Field(default="support", pattern=r"^(super_admin|operations|finance|support)$")
+    password: str = Field(min_length=10, max_length=128)
+
+
+class AdminOperatorUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Optional[str] = Field(default=None, pattern=r"^(super_admin|operations|finance|support)$")
+    is_active: Optional[bool] = None
+    email: Optional[EmailStr] = None

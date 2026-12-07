@@ -118,6 +118,7 @@ async def seed_initial_data(session: AsyncSession) -> None:
             session.add(
                 AdminUser(
                     username=settings.ADMIN_BOOTSTRAP_USERNAME,
+                    role="super_admin",
                     password_hash=hash_password(settings.ADMIN_BOOTSTRAP_PASSWORD),
                     totp_enabled=False,
                     is_active=True,

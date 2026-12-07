@@ -1,4 +1,5 @@
 [
+  "tests/test_api_integration.py::test_admin_launch_ops_endpoints_and_rbac",
   "tests/test_api_integration.py::test_admin_totp_flow_and_204_category_rule_delete",
   "tests/test_api_integration.py::test_auth_disposable_block_and_refresh_reuse_detection",
   "tests/test_api_integration.py::test_health_logout_and_device_delete_204_routes",

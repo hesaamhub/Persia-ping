@@ -152,7 +152,7 @@ async def verify_play_integrity(
     if not settings.PLAY_INTEGRITY_ENFORCE:
         return {
             "verified": True,
-            "verdict": "DEV_BYPASS",
+            "verdict": "SOFT_TOKEN_RECEIVED" if integrity_token else "DEV_BYPASS",
             "basic_only": False,
         }
 

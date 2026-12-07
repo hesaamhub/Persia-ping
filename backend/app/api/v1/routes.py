@@ -50,6 +50,7 @@ from app.models import (
     new_uuid,
 )
 from app.schemas.api import (
+    AppConfigResponse,
     AttestNonceResponse,
     AuthTokenResponse,
     CreateOrderRequest,
@@ -186,6 +187,61 @@ async def _check_attestation(
         )
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+
+
+# -------------------- Public Remote App Config --------------------
+
+@router.get("/config", response_model=AppConfigResponse)
+async def get_app_config(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    limiter: RateLimiter = Depends(get_rate_limiter),
+    settings: Settings = Depends(get_settings),
+) -> AppConfigResponse:
+    """Public remote feature flags consumed by the Android app at startup (before auth)."""
+    ip = get_client_ip(request)
+    try:
+        await limiter.hit(f"app_config:{ip}", limit=60, window_seconds=60)
+    except RateLimitExceeded as exc:
+        raise _handle_rate_limit(exc)
+
+    remote_row = await db.get(AppSetting, "remote_config")
+    remote = remote_row.value_json if remote_row and isinstance(remote_row.value_json, dict) else {}
+
+    trial_cfg = await get_trial_settings(db, settings)
+
+    support_row = await db.get(AppSetting, "support")
+    support_url = (
+        str(support_row.value_json.get("support_telegram_url"))
+        if support_row
+        and isinstance(support_row.value_json, dict)
+        and support_row.value_json.get("support_telegram_url")
+        else settings.SUPPORT_TELEGRAM_URL
+    )
+
+    sec_row = await db.get(AppSetting, "security_policy")
+    sec_cfg = sec_row.value_json if sec_row and isinstance(sec_row.value_json, dict) else {}
+
+    email_otp_enabled = bool(remote.get("email_otp_enabled", settings.EMAIL_OTP_ENABLED))
+    play_integrity_enforce = bool(sec_cfg.get("play_integrity_enforce", settings.PLAY_INTEGRITY_ENFORCE))
+
+    response.headers["Cache-Control"] = "public, max-age=60"
+    return AppConfigResponse(
+        email_otp_enabled=email_otp_enabled,
+        play_integrity_enforce=play_integrity_enforce,
+        show_no_logs_claim=bool(trial_cfg.get("show_no_logs_claim", settings.SHOW_NO_LOGS_CLAIM)),
+        min_supported_version=str(remote.get("min_supported_version", "1.0.0")),
+        latest_version=str(remote.get("latest_version", "1.0.0")),
+        force_update=bool(remote.get("force_update", False)),
+        maintenance_mode=bool(remote.get("maintenance_mode", False)),
+        maintenance_message=str(remote.get("maintenance_message", "")),
+        broadcast_banner_enabled=bool(remote.get("broadcast_banner_enabled", False)),
+        broadcast_banner_fa=str(remote.get("broadcast_banner_fa", "")),
+        broadcast_banner_en=str(remote.get("broadcast_banner_en", "")),
+        support_handle=settings.SUPPORT_HANDLE,
+        support_telegram_url=support_url,
+    )
 
 
 # -------------------- Attestation --------------------

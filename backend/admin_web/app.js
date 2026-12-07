@@ -1230,9 +1230,11 @@ async function renderGrowth(box) {
   vGrid.appendChild(makeField('Latest Version', latVerInp));
   cForm.appendChild(vGrid);
 
+  const emailOtpCb = makeCheckbox('Enable Email OTP Login in Android App (requires SMTP)', Boolean(cfg.email_otp_enabled), !canRemote);
   const forceCb = makeCheckbox('Force update below minimum version', cfg.force_update, !canRemote);
   const maintCb = makeCheckbox('Enable Maintenance Mode (Kill-Switch)', cfg.maintenance_mode, !canRemote);
   const bannerCb = makeCheckbox('Show Broadcast Banner in App', cfg.broadcast_banner_enabled, !canRemote);
+  cForm.appendChild(emailOtpCb.wrapper);
   cForm.appendChild(forceCb.wrapper);
   cForm.appendChild(maintCb.wrapper);
 
@@ -1259,6 +1261,7 @@ async function renderGrowth(box) {
       await api('/settings/remote-config', {
         method: 'PUT',
         body: JSON.stringify({
+          email_otp_enabled: emailOtpCb.input.checked,
           min_supported_version: minVerInp.value.trim(),
           latest_version: latVerInp.value.trim(),
           force_update: forceCb.input.checked,

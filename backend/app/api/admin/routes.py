@@ -72,6 +72,7 @@ from app.services.provisioning import _ensure_panel_slots, get_trial_settings
 router = APIRouter(prefix="/admin/api", tags=["admin"])
 
 DEFAULT_REMOTE_CONFIG: dict[str, Any] = {
+    "email_otp_enabled": False,
     "min_supported_version": "1.0.0",
     "latest_version": "1.0.0",
     "force_update": False,
@@ -1455,12 +1456,14 @@ async def admin_delete_promo(
 async def admin_get_remote_config(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     _ = admin
+    base = {**DEFAULT_REMOTE_CONFIG, "email_otp_enabled": bool(settings.EMAIL_OTP_ENABLED)}
     row = await db.get(AppSetting, "remote_config")
     if row and isinstance(row.value_json, dict):
-        return {**DEFAULT_REMOTE_CONFIG, **row.value_json}
-    return dict(DEFAULT_REMOTE_CONFIG)
+        return {**base, **row.value_json}
+    return base
 
 
 @router.put("/settings/remote-config")
@@ -1483,7 +1486,11 @@ async def admin_update_remote_config(
             action="admin.remote_config_updated",
             target_type="settings",
             target_id="remote_config",
-            metadata_json={"maintenance_mode": payload["maintenance_mode"], "force_update": payload["force_update"]},
+            metadata_json={
+                "email_otp_enabled": payload["email_otp_enabled"],
+                "maintenance_mode": payload["maintenance_mode"],
+                "force_update": payload["force_update"],
+            },
         )
     )
     await db.commit()

@@ -661,3 +661,67 @@ async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
     )
     assert forbidden.status_code == 403
 
+
+@pytest.mark.asyncio
+async def test_public_app_config_and_email_otp_flag(test_ctx: dict[str, Any]) -> None:
+    from urllib.parse import parse_qs, urlparse
+    from app.core.security_primitives import compute_totp_code, hash_password
+    from app.models import AdminUser
+
+    client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
+
+    async with session_factory() as db:
+        db.add(
+            AdminUser(
+                username="superops",
+                email="super@persiaping.app",
+                role="super_admin",
+                password_hash=hash_password("SuperSecret!2026", iterations=10_000),
+                totp_enabled=False,
+                is_active=True,
+            )
+        )
+        await db.commit()
+
+    # Default /v1/config MUST hide Email OTP until SMTP is configured & enabled
+    cfg_resp = await client.get("/v1/config")
+    assert cfg_resp.status_code == 200
+    cfg = cfg_resp.json()
+    assert cfg["email_otp_enabled"] is False
+    assert cfg["play_integrity_enforce"] is False
+    assert cfg["min_supported_version"] == "1.0.0"
+
+    # Admin enables email_otp_enabled via Remote Config
+    a1 = await client.post("/admin/api/auth/login", json={"username": "superops", "password": "SuperSecret!2026"})
+    secret = parse_qs(urlparse(a1.json()["totp_uri"]).query)["secret"][0]
+    a2 = await client.post(
+        "/admin/api/auth/totp/confirm",
+        json={"username": "superops", "password": "SuperSecret!2026", "totp_code": compute_totp_code(secret)},
+    )
+    assert a2.status_code == 200
+    admin_headers = {"Authorization": f"Bearer {a2.json()['access_token']}"}
+
+    upd = await client.put(
+        "/admin/api/settings/remote-config",
+        headers=admin_headers,
+        json={
+            "email_otp_enabled": True,
+            "min_supported_version": "1.0.0",
+            "latest_version": "1.1.0",
+            "force_update": False,
+            "maintenance_mode": False,
+            "maintenance_message": "",
+            "broadcast_banner_enabled": True,
+            "broadcast_banner_fa": "اطلاعیه",
+            "broadcast_banner_en": "Notice",
+        },
+    )
+    assert upd.status_code == 200 and upd.json()["email_otp_enabled"] is True
+
+    cfg_after = (await client.get("/v1/config")).json()
+    assert cfg_after["email_otp_enabled"] is True
+    assert cfg_after["broadcast_banner_enabled"] is True
+    assert cfg_after["latest_version"] == "1.1.0"
+
+

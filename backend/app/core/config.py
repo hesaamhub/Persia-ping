@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     GOOGLE_PLAY_INTEGRITY_CREDENTIALS_JSON: str = ""
 
     # SMTP Email OTP
+    EMAIL_OTP_ENABLED: bool = False
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587
     SMTP_USERNAME: str = ""

@@ -129,6 +129,22 @@ class MeResponse(BaseModel):
     support_telegram_url: str
 
 
+class AppConfigResponse(BaseModel):
+    email_otp_enabled: bool = False
+    play_integrity_enforce: bool = False
+    show_no_logs_claim: bool = True
+    min_supported_version: str = "1.0.0"
+    latest_version: str = "1.0.0"
+    force_update: bool = False
+    maintenance_mode: bool = False
+    maintenance_message: str = ""
+    broadcast_banner_enabled: bool = False
+    broadcast_banner_fa: str = ""
+    broadcast_banner_en: str = ""
+    support_handle: str = "@Echclub_Admin"
+    support_telegram_url: str = "https://t.me/Echclub_Admin"
+
+
 # --- Admin Schemas ---
 
 class AdminLoginRequest(BaseModel):
@@ -273,6 +289,7 @@ class AdminPromoUpdateRequest(BaseModel):
 class AdminRemoteConfigUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    email_otp_enabled: bool = False
     min_supported_version: str = Field(min_length=3, max_length=24)
     latest_version: str = Field(min_length=3, max_length=24)
     force_update: bool = False

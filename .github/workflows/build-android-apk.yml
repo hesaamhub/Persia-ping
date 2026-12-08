@@ -198,10 +198,26 @@ jobs:
         run: flutter pub get
 
       - name: Run Flutter static analysis
-        run: flutter analyze --no-fatal-infos
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter analyze --no-fatal-infos 2>&1 | tee analyze.out || {
+            while IFS= read -r line; do
+              echo "::error::analyze: $line"
+            done < <(tail -n 30 analyze.out)
+            exit 1
+          }
 
       - name: Run Flutter unit & widget tests
-        run: flutter test -r expanded
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter test -r expanded 2>&1 | tee test.out || {
+            while IFS= read -r line; do
+              echo "::error::test: $line"
+            done < <(tail -n 40 test.out)
+            exit 1
+          }
 
       - name: Build signed APK(s)
         shell: bash

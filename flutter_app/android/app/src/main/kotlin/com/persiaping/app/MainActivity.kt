@@ -1,0 +1,276 @@
+package com.persiaping.app
+
+import android.app.Activity
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.provider.Settings
+import com.google.android.play.core.integrity.IntegrityManagerFactory
+import com.google.android.play.core.integrity.IntegrityTokenRequest
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import okhttp3.CertificatePinner
+import okhttp3.Headers
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.net.URI
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val CHANNEL = "com.persiaping.app/native"
+        private const val VPN_PERMISSION_REQUEST_CODE = 4201
+    }
+
+    private val ioExecutor = Executors.newCachedThreadPool()
+    private var pendingVpnResult: MethodChannel.Result? = null
+    private var pendingVpnServer: Map<String, Any?>? = null
+
+    private val httpClient: OkHttpClient by lazy {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+
+        // Release builds enforce CA/SPKI certificate pinning (never leaf cert).
+        // Debug builds leave pinning OFF for local inspection.
+        if (!BuildConfig.DEBUG) {
+            val pinner = CertificatePinner.Builder()
+                .add("api.echshop.dpdns.org", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=") // Let's Encrypt YE1
+                .add("api.echshop.dpdns.org", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=") // Let's Encrypt Root YE
+                .add("api.echshop.dpdns.org", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=") // ISRG Root X2
+                .add("api.echshop.dpdns.org", "sha256/C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=") // Backup ISRG Root X1
+                .add("api.echshop.dpdns.org", "sha256/NYbU7645c230c02v55z1k1rH89M1k1n7+5o8/3Q6J6g=") // Backup E5
+                .add("api.echshop.dpdns.org", "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=") // Backup E6
+                .build()
+            builder.certificatePinner(pinner)
+        }
+        builder.build()
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "httpRequest" -> handleHttpRequest(call.arguments as? Map<*, *>, result)
+                "requestIntegrityToken" -> {
+                    val nonce = call.argument<String>("nonce") ?: ""
+                    requestIntegrityToken(nonce, result)
+                }
+                "getRiskSignals" -> result.success(collectRiskSignals())
+                "getAppVersion" -> result.success(
+                    mapOf(
+                        "versionName" to BuildConfig.VERSION_NAME,
+                        "versionCode" to BuildConfig.VERSION_CODE,
+                        "isDebug" to BuildConfig.DEBUG,
+                        "pinningEnabled" to !BuildConfig.DEBUG
+                    )
+                )
+                "connectVpn" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                    prepareAndConnectVpn(args, result)
+                }
+                "disconnectVpn" -> {
+                    val intent = Intent(this, PersiaVpnService::class.java).apply {
+                        action = PersiaVpnService.ACTION_DISCONNECT
+                    }
+                    startService(intent)
+                    result.success(mapOf("connected" to false))
+                }
+                "getVpnStatus" -> result.success(
+                    mapOf(
+                        "connected" to PersiaVpnService.isRunning,
+                        "serverName" to PersiaVpnService.currentServerName,
+                        "connectedSinceMs" to PersiaVpnService.connectedSinceMs
+                    )
+                )
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun handleHttpRequest(args: Map<*, *>?, result: MethodChannel.Result) {
+        if (args == null) {
+            result.error("INVALID_ARGS", "Missing HTTP request arguments", null)
+            return
+        }
+        val method = (args["method"] as? String ?: "GET").uppercase()
+        val url = args["url"] as? String ?: run {
+            result.error("INVALID_URL", "Missing URL", null)
+            return
+        }
+        val body = args["body"] as? String
+        val headersMap = (args["headers"] as? Map<*, *>)?.entries?.associate {
+            it.key.toString() to (it.value?.toString() ?: "")
+        } ?: emptyMap()
+
+        ioExecutor.execute {
+            try {
+                // Ensure release builds only talk HTTPS
+                val parsed = URI(url)
+                if (!BuildConfig.DEBUG && parsed.scheme?.lowercase() != "https") {
+                    runOnUiThread {
+                        result.error("INSECURE_SCHEME", "Release builds require HTTPS", null)
+                    }
+                    return@execute
+                }
+
+                val headersBuilder = Headers.Builder()
+                headersMap.forEach { (k, v) -> headersBuilder.add(k, v) }
+
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .headers(headersBuilder.build())
+
+                if (method == "POST" || method == "PUT" || method == "PATCH") {
+                    val mediaType = "application/json; charset=utf-8".toMediaType()
+                    reqBuilder.method(method, (body ?: "{}").toRequestBody(mediaType))
+                } else if (method == "DELETE") {
+                    if (body != null) {
+                        val mediaType = "application/json; charset=utf-8".toMediaType()
+                        reqBuilder.delete(body.toRequestBody(mediaType))
+                    } else {
+                        reqBuilder.delete()
+                    }
+                } else {
+                    reqBuilder.get()
+                }
+
+                httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    val responseBody = response.body?.string() ?: ""
+                    val payload = mapOf(
+                        "statusCode" to response.code,
+                        "body" to responseBody
+                    )
+                    runOnUiThread { result.success(payload) }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    result.error("HTTP_ERROR", e.message ?: "Network error", e.javaClass.simpleName)
+                }
+            }
+        }
+    }
+
+    private fun requestIntegrityToken(nonce: String, result: MethodChannel.Result) {
+        if (nonce.isBlank()) {
+            result.success(mapOf("available" to false, "token" to null, "reason" to "empty_nonce"))
+            return
+        }
+        try {
+            val manager = IntegrityManagerFactory.create(applicationContext)
+            val request = IntegrityTokenRequest.builder()
+                .setNonce(nonce)
+                .build()
+            manager.requestIntegrityToken(request)
+                .addOnSuccessListener { response ->
+                    result.success(
+                        mapOf(
+                            "available" to true,
+                            "token" to response.token(),
+                            "reason" to "ok"
+                        )
+                    )
+                }
+                .addOnFailureListener { err ->
+                    result.success(
+                        mapOf(
+                            "available" to false,
+                            "token" to null,
+                            "reason" to (err.message ?: err.javaClass.simpleName)
+                        )
+                    )
+                }
+        } catch (e: Exception) {
+            result.success(
+                mapOf(
+                    "available" to false,
+                    "token" to null,
+                    "reason" to (e.message ?: "integrity_unavailable")
+                )
+            )
+        }
+    }
+
+    private fun collectRiskSignals(): Map<String, Any> {
+        val suPaths = listOf(
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/sbin/su",
+            "/system/app/Superuser.apk",
+            "/data/local/xbin/su"
+        )
+        val rooted = suPaths.any { File(it).exists() } ||
+            (Build.TAGS?.contains("test-keys") == true)
+        val emulator = Build.FINGERPRINT.startsWith("generic") ||
+            Build.FINGERPRINT.lowercase().contains("vbox") ||
+            Build.MODEL.contains("Emulator") ||
+            Build.MODEL.contains("Android SDK built for x86") ||
+            Build.MANUFACTURER.contains("Genymotion") ||
+            Build.HARDWARE.contains("ranchu") ||
+            Build.HARDWARE.contains("goldfish")
+        val adbEnabled = try {
+            Settings.Global.getInt(contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+        } catch (_: Exception) {
+            false
+        }
+        return mapOf(
+            "rooted" to rooted,
+            "emulator" to emulator,
+            "adb_enabled" to adbEnabled,
+            "debug_build" to BuildConfig.DEBUG,
+            "sdk_int" to Build.VERSION.SDK_INT,
+            "manufacturer" to (Build.MANUFACTURER ?: "unknown"),
+            "model" to (Build.MODEL ?: "unknown")
+        )
+    }
+
+    private fun prepareAndConnectVpn(args: Map<String, Any?>, result: MethodChannel.Result) {
+        val intent = VpnService.prepare(this)
+        if (intent != null) {
+            pendingVpnResult = result
+            pendingVpnServer = args
+            startActivityForResult(intent, VPN_PERMISSION_REQUEST_CODE)
+        } else {
+            startVpnService(args)
+            result.success(mapOf("connected" to true))
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == VPN_PERMISSION_REQUEST_CODE) {
+            val cb = pendingVpnResult
+            val args = pendingVpnServer ?: emptyMap()
+            pendingVpnResult = null
+            pendingVpnServer = null
+            if (resultCode == Activity.RESULT_OK) {
+                startVpnService(args)
+                cb?.success(mapOf("connected" to true))
+            } else {
+                cb?.success(mapOf("connected" to false, "denied" to true))
+            }
+        }
+    }
+
+    private fun startVpnService(args: Map<String, Any?>) {
+        val serviceIntent = Intent(this, PersiaVpnService::class.java).apply {
+            action = PersiaVpnService.ACTION_CONNECT
+            putExtra(PersiaVpnService.EXTRA_SERVER_NAME, args["serverName"] as? String ?: "Persia Ping")
+            putExtra(PersiaVpnService.EXTRA_SERVER_HOST, args["host"] as? String ?: "")
+            putExtra(PersiaVpnService.EXTRA_SERVER_PORT, (args["port"] as? Number)?.toInt() ?: 443)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+    }
+}

@@ -1,0 +1,4 @@
+-keep class com.persiaping.app.** { *; }
+-keep class com.google.android.play.core.integrity.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

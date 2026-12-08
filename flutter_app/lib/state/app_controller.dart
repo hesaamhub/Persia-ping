@@ -260,23 +260,45 @@ class AppController extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
 
-    final ok = await nativeBridge.connectVpn(
+    final result = await nativeBridge.connectVpn(
       serverName: isPersian ? selectedServer.countryNameFa : selectedServer.countryName,
       host: selectedServer.host,
       port: selectedServer.port,
     );
 
-    if (ok) {
+    if (result.connected) {
       vpnPhase = VpnConnectionPhase.connected;
       connectedSince = DateTime.now();
     } else {
       vpnPhase = VpnConnectionPhase.disconnected;
       connectedSince = null;
-      errorMessage = isPersian
-          ? 'اجازه دسترسی VPN صادر نشد.'
-          : 'VPN permission was not granted.';
+      // Never leave the user guessing: distinguish "you said no" from "this build
+      // has no forwarding core", which is the difference between a fixable
+      // permission problem and a broken build.
+      errorMessage = _vpnErrorFor(result.reason);
     }
     notifyListeners();
+  }
+
+  String _vpnErrorFor(String? reason) {
+    switch (reason) {
+      case 'VPN_CORE_UNAVAILABLE':
+        return isPersian
+            ? 'هسته اتصال در این نسخه از برنامه موجود نیست؛ اتصال برقرار نشد.'
+            : 'The tunnel core is missing in this build, so no connection was made.';
+      case 'PERMISSION_DENIED':
+        return isPersian
+            ? 'اجازه دسترسی VPN داده نشد.'
+            : 'VPN permission was denied.';
+      case 'ESTABLISH_FAILED':
+        return isPersian
+            ? 'ساخت رابط VPN ناموفق بود. دوباره تلاش کنید.'
+            : 'Could not create the VPN interface. Please try again.';
+      default:
+        return isPersian
+            ? 'اتصال برقرار نشد.'
+            : 'Could not establish the connection.';
+    }
   }
 
   Future<void> runSpeedTest() async {

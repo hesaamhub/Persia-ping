@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Optional
 
@@ -8,6 +6,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.client_ip import resolve_client_ip
 from app.core.config import Settings, get_settings
 from app.core.rate_limit import RateLimiter
 from app.db.session import get_db
@@ -38,10 +37,8 @@ def get_payment_provider(request: Request) -> PaymentProvider:
 
 
 def get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
+    """Resolve the real client IP; see app.core.client_ip.resolve_client_ip."""
+    return resolve_client_ip(request)
 
 
 async def get_current_auth(

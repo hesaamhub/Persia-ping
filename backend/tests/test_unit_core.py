@@ -11,6 +11,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from app.core.client_ip import resolve_client_ip
 from app.core.logging import redact_sensitive_text
 from app.core.security_primitives import (
     compute_risk_score,
@@ -303,6 +304,47 @@ class TestSecurityPrimitivesAndCircuitBreaker(unittest.TestCase):
         self.assertEqual(cb.state, CircuitState.HALF_OPEN)
         cb.record_success()
         self.assertEqual(cb.state, CircuitState.CLOSED)
+
+
+class _FakeClientInfo:
+    def __init__(self, host: str) -> None:
+        self.host = host
+
+
+class _FakeRequest:
+    """Minimal stand-in for ``starlette.requests.Request`` used by resolve_client_ip."""
+
+    def __init__(self, headers: dict[str, str], peer: str = "10.0.0.9") -> None:
+        self.headers = {k.lower(): v for k, v in headers.items()}
+        self.client = _FakeClientInfo(peer)
+
+
+class TestClientIpResolution(unittest.TestCase):
+    """
+    Regression guard: ``X-Forwarded-For`` is client-controlled, so the left-most
+    entry must never be trusted for rate limiting (it lets an attacker mint a new
+    limiter bucket per request).
+    """
+
+    def test_prefers_x_real_ip_set_by_nginx(self) -> None:
+        req = _FakeRequest({"X-Real-IP": "203.0.113.7", "X-Forwarded-For": "6.6.6.6, 198.51.100.4"})
+        self.assertEqual(resolve_client_ip(req), "203.0.113.7")  # type: ignore[arg-type]
+
+    def test_ignores_spoofed_leftmost_forwarded_entry(self) -> None:
+        req = _FakeRequest({"X-Forwarded-For": "1.2.3.4, 203.0.113.7"})
+        self.assertEqual(resolve_client_ip(req), "203.0.113.7")  # type: ignore[arg-type]
+
+    def test_falls_back_to_peer_when_headers_absent(self) -> None:
+        req = _FakeRequest({}, peer="198.51.100.9")
+        self.assertEqual(resolve_client_ip(req), "198.51.100.9")  # type: ignore[arg-type]
+
+    def test_rejects_garbage_and_unknown_headers(self) -> None:
+        req = _FakeRequest({"X-Real-IP": "not-an-ip", "X-Forwarded-For": "unknown"}, peer="203.0.113.9")
+        self.assertEqual(resolve_client_ip(req), "203.0.113.9")  # type: ignore[arg-type]
+
+    def test_accepts_ipv6_and_strips_port(self) -> None:
+        self.assertEqual(resolve_client_ip(_FakeRequest({"X-Real-IP": "[2001:db8::1]:443"})), "2001:db8::1")  # type: ignore[arg-type]
+        self.assertEqual(resolve_client_ip(_FakeRequest({"X-Real-IP": "203.0.113.5:51234"})), "203.0.113.5")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

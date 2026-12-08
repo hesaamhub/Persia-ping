@@ -8,6 +8,16 @@ Persia Ping is a full-stack Android VPN platform (RTL-first Persian + English, s
 
 ---
 
+## Which client ships?
+
+**`flutter_app/` is the only supported Android artifact** — it is what CI builds,
+signs and publishes, and what `deploy/scripts/build_release_apk.sh` now targets.
+`app/` is retained as porting source only (it has no Gradle wrapper, no
+`settings.gradle.kts`, and previously lived inside the Next.js App Router tree).
+See [`CLIENTS.md`](./CLIENTS.md) for the migration checklist before deleting it.
+
+---
+
 ## Repository Layout
 
 ```text
@@ -19,7 +29,7 @@ Persia Ping is a full-stack Android VPN platform (RTL-first Persian + English, s
   ├── app/
   │   ├── main.py                  # FastAPI app, locked CORS, security headers, 10m probe loop
   │   ├── core/                    # Typed env settings, secret-redacting logs, Redis rate limiter, TOTP/OTP/PBKDF2
-  │   ├── db/ & models/            # Async SQLAlchemy engine, 14 ORM tables, idempotent seeder
+  │   ├── db/ & models/            # Async SQLAlchemy engine, 16 ORM tables, idempotent seeder
   │   ├── services/                # Circuit breaker, server normalizer, panel client, Tetra98 HMAC-SHA256, auth, provisioning
   │   └── api/
   │       ├── v1/routes.py         # /v1/* client API (including support_telegram_url on /v1/me)
@@ -27,7 +37,12 @@ Persia Ping is a full-stack Android VPN platform (RTL-first Persian + English, s
   └── tests/
       ├── test_unit_core.py        # Pure Python unittest suite
       └── test_api_integration.py  # Full async pytest integration suite
-/app                               # Flutter Android Client
+/flutter_app                       # Flutter Android Client — THE SHIPPED ARTIFACT
+  ├── pubspec.yaml
+  ├── assets/fonts/                # Bundled Vazirmatn + Inter (no runtime downloads)
+  └── android/                     # R8, release network_security_config.xml, OkHttp SPKI pins
+
+/app                               # reference/port-only Flutter source (NOT built; see CLIENTS.md)
   ├── pubspec.yaml
   ├── android/app/
   │   ├── build.gradle.kts         # minSdk 24, targetSdk 35, R8 minification & resource shrinking
@@ -110,5 +125,6 @@ Persia Ping is a full-stack Android VPN platform (RTL-first Persian + English, s
 4. **Verify all automated test suites:**
    - **Backend pure-Python unit tests:** `python3 -m unittest discover -s backend/tests -p "test_unit_*.py" -v`
    - **Backend async integration tests:** `cd backend && pytest -v tests/ && pip-audit -r requirements.txt`
-   - **Web / Preview unit tests:** `npx --yes tsx --test lib/world-map-math.test.ts lib/normalizer.test.ts`
-   - **Flutter client tests:** `cd app && flutter analyze --fatal-infos && flutter test`
+   - **Web / Preview unit tests:** `npm ci && npm run check` (typecheck + lint + all `lib/*.test.ts`)
+   - **Web production build:** `npm run build`
+   - **Flutter client tests:** `cd flutter_app && flutter analyze --fatal-warnings && flutter test`

@@ -19,6 +19,15 @@ class NativeIntegrityResult {
   });
 }
 
+class VpnConnectResult {
+  const VpnConnectResult({required this.connected, this.reason});
+
+  final bool connected;
+
+  /// Native failure code, or null when connected / not applicable.
+  final String? reason;
+}
+
 class NativeAppVersion {
   final String versionName;
   final int versionCode;
@@ -117,21 +126,30 @@ class NativeBridge {
     }
   }
 
-  Future<bool> connectVpn({
+  /// Result of a tunnel start attempt.
+  ///
+  /// [reason] is a machine-readable code from the native service, e.g.
+  /// `VPN_CORE_UNAVAILABLE`, `PERMISSION_DENIED`, `ESTABLISH_FAILED`.
+  Future<VpnConnectResult> connectVpn({
     required String serverName,
     required String host,
     required int port,
   }) async {
-    if (!_isAndroidNative) return true;
+    if (!_isAndroidNative) {
+      return const VpnConnectResult(connected: true, reason: null);
+    }
     try {
       final raw = await _channel.invokeMapMethod<String, dynamic>('connectVpn', {
         'serverName': serverName,
         'host': host,
         'port': port,
       });
-      return raw?['connected'] == true;
-    } catch (_) {
-      return false;
+      return VpnConnectResult(
+        connected: raw?['connected'] == true,
+        reason: raw?['reason']?.toString(),
+      );
+    } catch (e) {
+      return VpnConnectResult(connected: false, reason: e.toString());
     }
   }
 

@@ -2,8 +2,10 @@ import type {NextConfig} from 'next';
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  // Lint and type errors must fail the build. CI (see .github/workflows/web-ci.yml)
+  // runs `eslint .` and `tsc --noEmit` as separate, faster gates too.
   eslint: {
-    ignoreDuringBuilds: true,
+    ignoreDuringBuilds: false,
   },
   typescript: {
     ignoreBuildErrors: false,

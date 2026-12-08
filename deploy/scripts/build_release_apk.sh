@@ -18,8 +18,8 @@ set -euo pipefail
 # ==============================================================================
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-APP_DIR="${ROOT_DIR}/app"
-NSC_FILE="${APP_DIR}/android/app/src/main/res/xml/network_security_config.xml"
+APP_DIR="${ROOT_DIR}/flutter_app"
+NSC_FILE="${APP_DIR}/android/app/src/release/res/xml/network_security_config.xml"
 
 for var in API_DOMAIN SPKI_PIN_PRIMARY SPKI_PIN_BACKUP PP_KEYSTORE_PATH PP_KEYSTORE_PASSWORD PP_KEY_ALIAS PP_KEY_PASSWORD; do
   if [[ -z "${!var:-}" ]]; then
@@ -28,7 +28,7 @@ for var in API_DOMAIN SPKI_PIN_PRIMARY SPKI_PIN_BACKUP PP_KEYSTORE_PATH PP_KEYST
   fi
 done
 
-echo "[1/6] Verifying SPKI pins & Network Security Config..."
+echo "[1/6] Verifying SPKI pins & Network Security Config (release variant)..."
 if grep -qE "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=|api\.example\.com" "${NSC_FILE}"; then
   echo "ERROR: ${NSC_FILE} still contains placeholder domain or SPKI pins. Replace them before release." >&2
   exit 1
@@ -41,15 +41,29 @@ if ! ls "${APP_DIR}/android/app/libs/"*.aar >/dev/null 2>&1; then
 fi
 
 echo "[3/6] Static security & brand hygiene scan on Flutter client..."
-if grep -rnE "echVPN|X-Api-Key|TETRA98_|PANEL_API_KEY|\xF0\x9F\x87\xAE\xF0\x9F\x87\xB7" "${APP_DIR}/lib" >/dev/null 2>&1; then
-  echo "ERROR: Forbidden upstream string, secret, or flag detected inside app/lib!" >&2
+# Branded upstream names / secrets. NOTE: pass the emoji as a literal sequence
+# instead of \x escapes -- grep's ERE engine (and BSD grep) never decode \xF0..,
+# so the old pattern silently matched nothing and let the Iran flag slip through.
+BRAND_PATTERN="echVPN|echclub|marzban|pasarguard|hiddify|X-Api-Key|TETRA98_|PANEL_API_KEY"
+if grep -rnE "$BRAND_PATTERN" "${APP_DIR}/lib" >/dev/null 2>&1; then
+  echo "ERROR: Forbidden upstream string or secret detected inside ${APP_DIR}/lib!" >&2
+  grep -rnE "$BRAND_PATTERN" "${APP_DIR}/lib" >&2 || true
+  exit 1
+fi
+
+# Built from explicit UTF-8 bytes: bash's $'\\U0001F1EE...' form is not
+# portable (it produced a 20-byte string on bash 5.2 and never matched).
+IRAN_FLAG=$(printf '\360\237\207\256\360\237\207\267')
+if grep -rnF -- "$IRAN_FLAG" "${APP_DIR}/lib" >/dev/null 2>&1; then
+  echo "ERROR: Iran flag emoji detected inside ${APP_DIR}/lib (must never be shown)!" >&2
+  grep -rnF -- "$IRAN_FLAG" "${APP_DIR}/lib" >&2 || true
   exit 1
 fi
 
 echo "[4/6] Running Flutter analyzer and unit tests..."
 cd "${APP_DIR}"
 flutter pub get
-flutter analyze --fatal-infos
+flutter analyze --fatal-warnings
 flutter test
 
 DART_DEFINES=(

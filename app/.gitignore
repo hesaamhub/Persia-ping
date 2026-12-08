@@ -1,0 +1,13 @@
+# gradle-wrapper.jar is required to run `./gradlew` outside CI (the CI image brings
+# its own toolchain, but local builds and the release script need the wrapper).
+!gradle-wrapper.jar
+android/local.properties
+android/key.properties
+android/app/*.jks
+android/app/*.keystore
+android/app/libs/*.aar
+.gradle/
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies

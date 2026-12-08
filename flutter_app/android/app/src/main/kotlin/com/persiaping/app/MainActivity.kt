@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import com.google.android.play.core.integrity.IntegrityManagerFactory
 import com.google.android.play.core.integrity.IntegrityTokenRequest
 import io.flutter.embedding.android.FlutterActivity
@@ -25,6 +26,7 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "com.persiaping.app/native"
         private const val VPN_PERMISSION_REQUEST_CODE = 4201
+        private const val VPN_OUTCOME_TIMEOUT_MS = 8_000L
     }
 
     private val ioExecutor = Executors.newCachedThreadPool()
@@ -87,7 +89,8 @@ class MainActivity : FlutterActivity() {
                     mapOf(
                         "connected" to PersiaVpnService.isRunning,
                         "serverName" to PersiaVpnService.currentServerName,
-                        "connectedSinceMs" to PersiaVpnService.connectedSinceMs
+                        "connectedSinceMs" to PersiaVpnService.connectedSinceMs,
+                        "reason" to PersiaVpnService.lastError
                     )
                 )
                 else -> result.notImplemented()
@@ -238,8 +241,40 @@ class MainActivity : FlutterActivity() {
             pendingVpnServer = args
             startActivityForResult(intent, VPN_PERMISSION_REQUEST_CODE)
         } else {
-            startVpnService(args)
-            result.success(mapOf("connected" to true))
+            // Never answer "connected" optimistically: the service decides whether a
+            // forwarding core exists (see PersiaVpnService.StartOutcome).
+            connectAndReport(args, result)
+        }
+    }
+
+    /**
+     * Starts the service, waits (bounded) for it to publish an outcome, and reports
+     * the truth to Dart.
+     *
+     * `startForegroundService` is asynchronous, so answering immediately would
+     * report a false "not connected" for a healthy tunnel — and a hardcoded `true`
+     * (the previous behaviour) reports a false "connected" with no core at all.
+     */
+    private fun connectAndReport(args: Map<String, Any?>, result: MethodChannel.Result) {
+        PersiaVpnService.resetLastError()
+        val started = startVpnService(args)
+        if (!started) {
+            result.success(mapOf("connected" to false, "reason" to "VPN_SERVICE_NOT_STARTED"))
+            return
+        }
+        ioExecutor.execute {
+            // The service flips isRunning=true on success or sets lastError on refusal.
+            val deadline = System.currentTimeMillis() + VPN_OUTCOME_TIMEOUT_MS
+            while (System.currentTimeMillis() < deadline) {
+                if (PersiaVpnService.isRunning || PersiaVpnService.lastError.isNotEmpty()) break
+                Thread.sleep(50)
+            }
+            val payload = mapOf(
+                "connected" to PersiaVpnService.isRunning,
+                "reason" to PersiaVpnService.lastError,
+                "serverName" to PersiaVpnService.currentServerName
+            )
+            result.success(payload)
         }
     }
 
@@ -251,26 +286,31 @@ class MainActivity : FlutterActivity() {
             val args = pendingVpnServer ?: emptyMap()
             pendingVpnResult = null
             pendingVpnServer = null
-            if (resultCode == Activity.RESULT_OK) {
-                startVpnService(args)
-                cb?.success(mapOf("connected" to true))
-            } else {
-                cb?.success(mapOf("connected" to false, "denied" to true))
+            if (resultCode == Activity.RESULT_OK && cb != null) {
+                connectAndReport(args, cb)
+            } else if (cb != null) {
+                cb.success(mapOf("connected" to false, "denied" to true, "reason" to "PERMISSION_DENIED"))
             }
         }
     }
 
-    private fun startVpnService(args: Map<String, Any?>) {
+    private fun startVpnService(args: Map<String, Any?>): Boolean {
         val serviceIntent = Intent(this, PersiaVpnService::class.java).apply {
             action = PersiaVpnService.ACTION_CONNECT
             putExtra(PersiaVpnService.EXTRA_SERVER_NAME, args["serverName"] as? String ?: "Persia Ping")
             putExtra(PersiaVpnService.EXTRA_SERVER_HOST, args["host"] as? String ?: "")
             putExtra(PersiaVpnService.EXTRA_SERVER_PORT, (args["port"] as? Number)?.toInt() ?: 443)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+            true
+        } catch (t: Throwable) {
+            Log.e("PersiaPingVpn", "Unable to start VPN service", t)
+            false
         }
     }
 }

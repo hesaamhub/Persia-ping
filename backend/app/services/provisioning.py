@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -250,6 +250,25 @@ async def _ensure_panel_slots(
     return result
 
 
+def _supports_row_locking(session: AsyncSession) -> bool:
+    """``SELECT ... FOR UPDATE`` is unsupported by SQLite (used by the test suite)."""
+    bind = session.get_bind()
+    return bind is not None and bind.dialect.name != "sqlite"
+
+
+async def _lock_order_for_fulfilment(db: AsyncSession, order_id: str) -> Optional[Order]:
+    """
+    Re-read the order with a row lock where the dialect supports it.
+
+    This makes the common production path (PostgreSQL) block a second webhook or
+    poll instead of letting both race through the read-modify-write below.
+    """
+    stmt = select(Order).where(Order.id == order_id)
+    if _supports_row_locking(db):
+        stmt = stmt.with_for_update()
+    return await db.scalar(stmt)
+
+
 async def fulfill_paid_order_idempotently(
     *,
     db: AsyncSession,
@@ -263,7 +282,18 @@ async def fulfill_paid_order_idempotently(
     """
     Idempotently record Payment and provision/extend Subscription + PanelAccounts.
     Returns (was_newly_fulfilled, order).
-    Safe against duplicate verify calls and duplicate webhooks.
+
+    Safe against duplicate verify calls, duplicate webhooks, AND concurrent callers:
+    the webhook, the in-app order poll, and the browser return redirect can all
+    race on the same order. We therefore take a database row lock on the order
+    (``SELECT ... FOR UPDATE`` on PostgreSQL) and then claim it with a conditional
+    ``UPDATE orders SET status='paid' WHERE id=:id AND status='pending'``. The
+    conditional update is the authoritative guard: exactly one caller can flip
+    pending -> paid, and every loser returns ``(False, order)`` without ever
+    double-extending a subscription.
+
+    Note: the claim UPDATE is committed before provisioning starts, so upstream
+    panel side effects never run while holding the order row lock.
     """
     # Deduplicate by webhook_event_id if provided
     if webhook_event_id:
@@ -273,6 +303,11 @@ async def fulfill_paid_order_idempotently(
         if existing_event:
             return False, order
 
+    # Serialize concurrent fulfilment attempts for this order.
+    locked_order = await _lock_order_for_fulfilment(db, order.id)
+    if locked_order is not None:
+        order = locked_order
+
     # Already paid? Return idempotently without extending twice!
     if order.status == "paid":
         return False, order
@@ -280,7 +315,23 @@ async def fulfill_paid_order_idempotently(
     # Check unique gateway_ref constraint
     existing_payment = await db.scalar(select(Payment).where(Payment.gateway_ref == gateway_ref))
     if existing_payment and existing_payment.status == "paid":
+        if order.status == "pending":
+            order.status = "paid"
+            await db.commit()
         return False, order
+
+    # Claim the order atomically. Only one concurrent caller can move it out of
+    # 'pending'; everybody else sees rowcount == 0 and bails out.
+    claimed_at = datetime.now(timezone.utc)
+    claim = await db.execute(
+        update(Order)
+        .where(Order.id == order.id, Order.status == "pending")
+        .values(status="paid", paid_at=claimed_at, updated_at=claimed_at)
+    )
+    if claim.rowcount != 1:
+        await db.rollback()
+        return False, order
+    await db.commit()
 
     plan = await db.get(Plan, order.plan_id)
     user = await db.get(User, order.user_id)
@@ -318,7 +369,8 @@ async def fulfill_paid_order_idempotently(
         db.add(payment)
 
     order.status = "paid"
-    order.paid_at = now
+    if order.paid_at is None:
+        order.paid_at = claimed_at
 
     # Extend existing active paid subscription or create/upgrade from trial
     active_sub = await db.scalar(

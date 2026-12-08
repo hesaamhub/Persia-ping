@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 
 class PersiaColors {
   PersiaColors._();
@@ -23,13 +22,12 @@ class PersiaTheme {
     required bool isPersian,
   }) {
     final isDark = brightness == Brightness.dark;
-    final baseTextTheme = isPersian
-        ? GoogleFonts.vazirmatnTextTheme(
-            isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme,
-          )
-        : GoogleFonts.plusJakartaSansTextTheme(
-            isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme,
-          );
+    // Fonts ship inside the APK (assets/fonts/*.ttf, declared in pubspec.yaml).
+    // Never use google_fonts here: it downloads at runtime, which breaks on the
+    // censored/flaky networks this app exists for and silently shows fallback UI.
+    final baseTextTheme = (isDark ? ThemeData.dark() : ThemeData.light()).textTheme.apply(
+          fontFamily: isPersian ? 'Vazirmatn' : 'Inter',
+        );
 
     final colorScheme = ColorScheme.fromSeed(
       seedColor: PersiaColors.primaryBlue,

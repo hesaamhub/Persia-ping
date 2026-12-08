@@ -5,3 +5,23 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Python / FastAPI
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# TypeScript incremental build info
+*.tsbuildinfo
+
+# Flutter / Dart build + local Android config
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+**/android/local.properties
+**/android/key.properties
+**/android/app/*.jks
+**/android/app/*.keystore
+**/android/app/libs/*.aar
+**/android/.gradle/

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import datetime, timezone
@@ -387,6 +388,60 @@ async def test_tetra98_payment_webhook_idempotency(test_ctx):
 
     me2 = (await client.get("/v1/me", headers=headers)).json()
     assert me2["subscription"]["expires_at"] == first_expires_at
+
+
+@pytest.mark.asyncio
+async def test_concurrent_fulfilment_claims_order_exactly_once(test_ctx):
+    """
+    Webhook, in-app poll, and browser-return redirect can all fulfil the same order.
+
+    Two independent sessions race on the same pending order; exactly one must win
+    and the subscription must be extended only once. This is the regression guard
+    for the missing row lock / non-atomic pending -> paid transition.
+    """
+    from app.models import Order as OrderModel, Subscription as SubscriptionModel
+    from app.services.provisioning import fulfill_paid_order_idempotently
+
+    client: AsyncClient = test_ctx["client"]
+    panel = test_ctx["panel"]
+    settings: Settings = test_ctx["settings"]
+    session_factory = test_ctx["session_factory"]
+
+    tokens = await _login_via_email(test_ctx, "racer@gmail.com", "device-racer-0001")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    plan = (await client.get("/v1/plans")).json()[0]
+    order_id = (await client.post("/v1/orders", headers=headers, json={"plan_id": plan["id"]})).json()["id"]
+
+    async def attempt() -> bool:
+        # Each attempt mimics a separate HTTP request: its own DB session.
+        async with session_factory() as db:
+            order = await db.get(OrderModel, order_id)
+            assert order is not None
+            fulfilled, _ = await fulfill_paid_order_idempotently(
+                db=db,
+                order=order,
+                gateway_ref=f"tok-{order.order_code}",
+                gateway_payload={"status": "paid"},
+                webhook_event_id=None,
+                panel_client=panel,
+                settings=settings,
+            )
+            return fulfilled
+
+    results = await asyncio.gather(attempt(), attempt(), return_exceptions=True)
+    fulfilled_flags = [r for r in results if isinstance(r, bool)]
+
+    assert fulfilled_flags.count(True) == 1, f"exactly one caller must win, got {results}"
+    assert len([r for r in results if isinstance(r, BaseException)]) == 0, results
+
+    async with session_factory() as db:
+        subs = (
+            await db.scalars(
+                SubscriptionModel.__table__.select().where(SubscriptionModel.status == "active")
+            )
+        ).all()
+    assert len(subs) == 1, "a paid subscription must never be created twice"
 
 
 @pytest.mark.asyncio

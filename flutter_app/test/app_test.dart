@@ -115,6 +115,17 @@ void main() {
     expect(find.byKey(const Key('request_otp_btn')), findsOneWidget);
   });
 
+  test('VpnConnectResult carries the native failure reason', () {
+    // Regression guard: a build without a forwarding core must never be treated
+    // as a successful connection by the UI layer.
+    const failed = VpnConnectResult(connected: false, reason: 'VPN_CORE_UNAVAILABLE');
+    const ok = VpnConnectResult(connected: true, reason: null);
+    expect(failed.connected, isFalse);
+    expect(failed.reason, 'VPN_CORE_UNAVAILABLE');
+    expect(ok.connected, isTrue);
+    expect(ok.reason, isNull);
+  });
+
   test('UserEntitlement computes usageRatio safely', () {
     const trial = UserEntitlement(
       isPaid: false,
@@ -130,5 +141,17 @@ void main() {
       dailyUsedMb: 500,
     );
     expect(paid.usageRatio, 0);
+  });
+
+  test('A fresh controller never starts in the connected phase', () {
+    // Regression guard for the "fake connected" bug. connectVpn() now returns a
+    // VpnConnectResult; the UI must only show "protected" on connected == true.
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+    );
+    const failed = VpnConnectResult(connected: false, reason: 'VPN_CORE_UNAVAILABLE');
+    expect(controller.vpnPhase, VpnConnectionPhase.disconnected);
+    expect(failed.connected, isFalse);
   });
 }

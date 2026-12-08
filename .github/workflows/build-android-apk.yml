@@ -94,11 +94,29 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
 
+      - name: Verify bundled fonts are present (no runtime font downloads)
+        shell: bash
+        run: |
+          missing=0
+          for font in \
+            assets/fonts/Vazirmatn-Regular.ttf assets/fonts/Vazirmatn-Medium.ttf \
+            assets/fonts/Vazirmatn-SemiBold.ttf assets/fonts/Vazirmatn-Bold.ttf \
+            assets/fonts/Inter-Regular.ttf assets/fonts/Inter-Medium.ttf \
+            assets/fonts/Inter-SemiBold.ttf assets/fonts/Inter-Bold.ttf; do
+            if [ ! -s "$font" ]; then
+              echo "::error::Missing bundled font: flutter_app/$font"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+
       - name: Install Flutter dependencies
         run: flutter pub get
 
+      # Keep the analyzer strict (fatal warnings) but do not fail the build on
+      # pre-existing info-level lints; new infos surface in the job log.
       - name: Run Flutter static analysis
-        run: flutter analyze --no-fatal-infos
+        run: flutter analyze --fatal-warnings
 
       - name: Run Flutter unit & widget tests
         run: flutter test -r expanded

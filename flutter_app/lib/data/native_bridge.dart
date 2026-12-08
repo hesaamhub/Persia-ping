@@ -6,7 +6,12 @@ import 'models.dart';
 class NativeHttpResponse {
   final int statusCode;
   final String body;
-  const NativeHttpResponse({required this.statusCode, required this.body});
+  final Map<String, String> headers;
+  const NativeHttpResponse({
+    required this.statusCode,
+    required this.body,
+    this.headers = const {},
+  });
 }
 
 class NativeIntegrityResult {
@@ -61,9 +66,17 @@ class NativeBridge {
         'body': body,
       });
       if (raw == null) return null;
+      final rawHeaders = raw['headers'];
+      final parsedHeaders = <String, String>{};
+      if (rawHeaders is Map) {
+        rawHeaders.forEach((k, v) {
+          parsedHeaders[k.toString().toLowerCase()] = (v ?? '').toString();
+        });
+      }
       return NativeHttpResponse(
         statusCode: (raw['statusCode'] as num?)?.toInt() ?? 500,
         body: (raw['body'] ?? '').toString(),
+        headers: parsedHeaders,
       );
     } on MissingPluginException {
       return null;
@@ -97,16 +110,30 @@ class NativeBridge {
     }
   }
 
-  Future<Map<String, dynamic>> getRiskSignals() async {
+  /// Collects device risk signals sanitized strictly to `RiskSignalsPayload`
+  /// (`is_rooted`, `is_emulator`, `is_debugger_attached`, `is_hooking_detected`).
+  Future<RiskSignalsPayload> getRiskSignals() async {
     if (!_isAndroidNative) {
-      return {'platform': 'non_android', 'debug_build': kDebugMode};
+      return const RiskSignalsPayload();
     }
     try {
       final raw =
           await _channel.invokeMapMethod<String, dynamic>('getRiskSignals');
-      return raw ?? {'debug_build': kDebugMode};
+      if (raw == null) return const RiskSignalsPayload();
+      return RiskSignalsPayload.fromMap(raw);
     } catch (_) {
-      return {'debug_build': kDebugMode};
+      return const RiskSignalsPayload();
+    }
+  }
+
+  Future<String> getDeviceLabel() async {
+    if (!_isAndroidNative) return 'Android Device';
+    try {
+      final label = await _channel.invokeMethod<String>('getDeviceLabel');
+      final cleaned = (label ?? '').trim();
+      return cleaned.isNotEmpty ? cleaned : 'Android Device';
+    } catch (_) {
+      return 'Android Device';
     }
   }
 

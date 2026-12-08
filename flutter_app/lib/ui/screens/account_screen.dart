@@ -63,7 +63,7 @@ class AccountScreen extends StatelessWidget {
                   children: [
                     Text(s.activeSubscription),
                     Text(
-                      ent.planName,
+                      controller.isPersian ? ent.planNameFa : ent.planName,
                       style: const TextStyle(
                         color: PersiaColors.primaryBlue,
                         fontWeight: FontWeight.w700,
@@ -71,7 +71,7 @@ class AccountScreen extends StatelessWidget {
                     ),
                   ],
                 ),
-                if (!ent.isPaid && !ent.isTrial) ...[
+                if (!ent.isPaid && !ent.isTrial && ent.trialEligible) ...[
                   const SizedBox(height: 14),
                   ElevatedButton(
                     onPressed: controller.busy ? null : controller.claimTrial,
@@ -127,15 +127,18 @@ class AccountScreen extends StatelessWidget {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text(
-                          plan.name,
-                          style: Theme.of(context)
-                              .textTheme
-                              .titleMedium
-                              ?.copyWith(fontWeight: FontWeight.w700),
+                        Expanded(
+                          child: Text(
+                            plan.localizedName(controller.isPersian),
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
                         ),
+                        const SizedBox(width: 8),
                         Text(
-                          '${plan.priceAmount} ${plan.currency}',
+                          plan.localizedPrice(controller.isPersian),
                           style: const TextStyle(
                             color: PersiaColors.primaryBlue,
                             fontWeight: FontWeight.w700,
@@ -161,6 +164,84 @@ class AccountScreen extends StatelessWidget {
                 ),
               ),
             ),
+          if (controller.devices.isNotEmpty) ...[
+            const SizedBox(height: 20),
+            Text(
+              controller.isPersian ? 'دستگاه‌های متصل' : 'Registered Devices',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 10),
+            ...controller.devices.map(
+              (dev) => Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.06)
+                      : Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: isDark
+                        ? Colors.white.withValues(alpha: 0.10)
+                        : const Color(0xFFE2E8F0),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.smartphone_rounded,
+                      color: dev.isCurrent
+                          ? PersiaColors.primaryBlue
+                          : PersiaColors.syncSlate,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            dev.deviceLabel,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                          if (dev.isCurrent)
+                            Text(
+                              controller.isPersian
+                                  ? 'این دستگاه'
+                                  : 'Current device',
+                              style: const TextStyle(
+                                color: PersiaColors.primaryBlue,
+                                fontSize: 12,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (!dev.isCurrent)
+                      IconButton(
+                        tooltip:
+                            controller.isPersian ? 'حذف دستگاه' : 'Remove',
+                        onPressed: controller.busy
+                            ? null
+                            : () => controller.removeDevice(dev.id),
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          color: PersiaColors.dangerRed,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           OutlinedButton.icon(
             style: OutlinedButton.styleFrom(

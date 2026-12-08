@@ -218,7 +218,7 @@ class HomeScreen extends StatelessWidget {
                           '${ent.dailyUsedMb} MB / ${ent.dailyLimitMb} MB',
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
-                        if (!ent.isTrial)
+                        if (!ent.isTrial && ent.trialEligible)
                           TextButton(
                             onPressed: controller.busy ? null : controller.claimTrial,
                             style: TextButton.styleFrom(

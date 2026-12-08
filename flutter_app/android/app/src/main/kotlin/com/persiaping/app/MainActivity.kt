@@ -6,7 +6,6 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import com.google.android.play.core.integrity.IntegrityManagerFactory
 import com.google.android.play.core.integrity.IntegrityTokenRequest
 import io.flutter.embedding.android.FlutterActivity
@@ -94,6 +93,7 @@ class MainActivity : FlutterActivity() {
                         requestIntegrityToken(nonce, result)
                     }
                     "getRiskSignals" -> result.success(collectRiskSignals())
+                    "getDeviceLabel" -> result.success(collectDeviceLabel())
                     "getAppVersion" -> result.success(
                         mapOf(
                             "versionName" to BuildConfig.VERSION_NAME,
@@ -155,8 +155,12 @@ class MainActivity : FlutterActivity() {
                     .headers(headersBuilder.build())
 
                 if (method == "POST" || method == "PUT" || method == "PATCH") {
-                    val mediaType = "application/json; charset=utf-8".toMediaType()
-                    reqBuilder.method(method, (body ?: "{}").toRequestBody(mediaType))
+                    val reqBody = if (body != null) {
+                        body.toRequestBody("application/json; charset=utf-8".toMediaType())
+                    } else {
+                        "".toRequestBody(null)
+                    }
+                    reqBuilder.method(method, reqBody)
                 } else if (method == "DELETE") {
                     if (body != null) {
                         val mediaType = "application/json; charset=utf-8".toMediaType()
@@ -169,10 +173,17 @@ class MainActivity : FlutterActivity() {
                 }
 
                 httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    val respHeaders = mutableMapOf<String, String>()
+                    response.headers.names().forEach { name ->
+                        response.headers[name]?.let { value ->
+                            respHeaders[name.lowercase()] = value
+                        }
+                    }
                     val responseBody = response.body?.string() ?: ""
                     val payload = mapOf(
                         "statusCode" to response.code,
-                        "body" to responseBody
+                        "body" to responseBody,
+                        "headers" to respHeaders
                     )
                     runOnUiThread { result.success(payload) }
                 }
@@ -232,29 +243,56 @@ class MainActivity : FlutterActivity() {
             "/system/app/Superuser.apk",
             "/data/local/xbin/su"
         )
-        val rooted = suPaths.any { File(it).exists() } ||
+        val isRooted = suPaths.any { File(it).exists() } ||
             (Build.TAGS?.contains("test-keys") == true)
-        val emulator = Build.FINGERPRINT.startsWith("generic") ||
+        val isEmulator = Build.FINGERPRINT.startsWith("generic") ||
             Build.FINGERPRINT.lowercase().contains("vbox") ||
             Build.MODEL.contains("Emulator") ||
             Build.MODEL.contains("Android SDK built for x86") ||
             Build.MANUFACTURER.contains("Genymotion") ||
             Build.HARDWARE.contains("ranchu") ||
             Build.HARDWARE.contains("goldfish")
-        val adbEnabled = try {
-            Settings.Global.getInt(contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
-        } catch (_: Exception) {
-            false
-        }
+        val isDebuggerAttached = android.os.Debug.isDebuggerConnected() ||
+            android.os.Debug.waitingForDebugger()
+        val isHookingDetected = detectHookingSignals()
         return mapOf(
-            "rooted" to rooted,
-            "emulator" to emulator,
-            "adb_enabled" to adbEnabled,
-            "debug_build" to BuildConfig.DEBUG,
-            "sdk_int" to Build.VERSION.SDK_INT,
-            "manufacturer" to (Build.MANUFACTURER ?: "unknown"),
-            "model" to (Build.MODEL ?: "unknown")
+            "is_rooted" to isRooted,
+            "is_emulator" to isEmulator,
+            "is_debugger_attached" to isDebuggerAttached,
+            "is_hooking_detected" to isHookingDetected
         )
+    }
+
+    private fun detectHookingSignals(): Boolean {
+        val hookingMarkers = listOf("frida", "xposed", "lsposed", "substrate")
+        val mapsHit = runCatching {
+            File("/proc/self/maps").useLines { lines ->
+                lines.any { line ->
+                    val lower = line.lowercase()
+                    hookingMarkers.any { marker -> lower.contains(marker) }
+                }
+            }
+        }.getOrDefault(false)
+        if (mapsHit) return true
+
+        val xposedBridgeLoaded = runCatching {
+            Class.forName("de.robv.android.xposed.XposedBridge")
+            true
+        }.getOrDefault(false)
+        return xposedBridgeLoaded
+    }
+
+    private fun collectDeviceLabel(): String {
+        val manufacturer = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        val combined = when {
+            manufacturer.isEmpty() && model.isEmpty() -> "Android Device"
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            manufacturer.isEmpty() -> model
+            model.isEmpty() -> manufacturer
+            else -> "${manufacturer.replaceFirstChar { it.uppercase() }} $model"
+        }.trim()
+        return combined.ifEmpty { "Android Device" }.take(100)
     }
 
     private fun prepareAndConnectVpn(args: Map<String, Any?>, result: MethodChannel.Result) {

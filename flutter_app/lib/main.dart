@@ -39,7 +39,7 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
       final appLinks = AppLinks();
       _linkSub = appLinks.uriLinkStream.listen((uri) {
         if (uri.scheme == 'persiaping' && uri.host == 'payment') {
-          _controller.refreshUserData();
+          _controller.verifyReturnedOrder(uri.queryParameters['order_id']);
         }
       });
     } catch (_) {}

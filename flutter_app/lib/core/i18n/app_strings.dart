@@ -96,4 +96,8 @@ class AppStrings {
   String get pinningActive => fa ? 'پینینگ CA فعال (Release)' : 'CA Pinning Active (Release)';
   String get pinningOff => fa ? 'پینینگ خاموش (Debug)' : 'Pinning Off (Debug)';
   String get appVersionLabel => fa ? 'نسخه برنامه' : 'App Version';
+  String get vpnCoreLabel => fa ? 'هسته تونل VPN' : 'VPN Tunnel Core';
+  String get noServersAvailable => fa
+      ? 'هیچ سروری بارگذاری نشده است. برای دریافت سرورهای فعال روی به‌روزرسانی بزنید.'
+      : 'No servers loaded yet. Tap refresh to fetch active servers.';
 }

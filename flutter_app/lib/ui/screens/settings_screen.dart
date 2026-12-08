@@ -87,6 +87,12 @@ class SettingsScreen extends StatelessWidget {
               ),
               const Divider(height: 1),
               ListTile(
+                leading: const Icon(Icons.memory_rounded),
+                title: Text(s.vpnCoreLabel),
+                trailing: Text('${ver.coreEngine} ${ver.coreVersion}'),
+              ),
+              const Divider(height: 1),
+              ListTile(
                 leading: const Icon(Icons.info_outline_rounded),
                 title: Text(s.appVersionLabel),
                 trailing: Text('${ver.versionName} (${ver.versionCode})'),

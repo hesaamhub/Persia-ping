@@ -83,9 +83,8 @@ class UserEntitlement {
 
   factory UserEntitlement.fromJson(Map<String, dynamic> json) {
     final status = (json['status'] ?? 'free').toString().toLowerCase();
-    final isPaid = status == 'active' ||
-        status == 'paid' ||
-        json['is_paid'] == true;
+    final isPaid =
+        status == 'active' || status == 'paid' || json['is_paid'] == true;
     final isTrial = status == 'trial' || json['is_trial'] == true;
     return UserEntitlement(
       planName: (json['plan_name'] ??
@@ -111,17 +110,29 @@ class UserEntitlement {
 }
 
 class VpnServerNode {
+  static const Set<String> _nonProxyTypes = {
+    'direct',
+    'block',
+    'dns',
+    'selector',
+    'urltest',
+  };
+
   final String id;
   final String countryCode;
   final String countryName;
   final String countryNameFa;
   final String city;
   final String cityFa;
+  final String labelEn;
+  final String labelFa;
   final String host;
   final int port;
   final int latencyMs;
   final int loadPercent;
   final bool premiumOnly;
+  final String singboxSection;
+  final Map<String, dynamic> singboxConfig;
 
   const VpnServerNode({
     required this.id,
@@ -130,12 +141,26 @@ class VpnServerNode {
     required this.countryNameFa,
     required this.city,
     required this.cityFa,
+    this.labelEn = '',
+    this.labelFa = '',
     required this.host,
     required this.port,
     required this.latencyMs,
     required this.loadPercent,
     this.premiumOnly = false,
+    this.singboxSection = 'outbounds',
+    this.singboxConfig = const {},
   });
+
+  /// True only when this server node carries a real proxy outbound/endpoint
+  /// configuration that sing-box can actually forward traffic through.
+  bool get hasRealOutbound {
+    if (singboxConfig.isEmpty) return false;
+    final type = (singboxConfig['type'] ?? '').toString().trim().toLowerCase();
+    if (type.isEmpty) return false;
+    if (singboxSection == 'endpoints') return true;
+    return !_nonProxyTypes.contains(type);
+  }
 
   /// Returns a flag emoji for standard server locations.
   /// Guards against mislabeling Iran or invalid 2-letter codes.
@@ -150,21 +175,59 @@ class VpnServerNode {
   }
 
   factory VpnServerNode.fromJson(Map<String, dynamic> json) {
-    final code = (json['country_code'] ?? 'DE').toString().toUpperCase();
-    final country = (json['country'] ?? json['country_name'] ?? code).toString();
-    final city = (json['city'] ?? json['name'] ?? 'Node').toString();
+    final code = (json['country_code'] ?? '').toString().trim().toUpperCase();
+    final countryEn =
+        (json['country_en'] ?? json['country'] ?? json['country_name'] ?? code)
+            .toString();
+    final cityEn = (json['city_en'] ?? json['city'] ?? json['name'] ?? '')
+        .toString();
+    final rawSection = (json['singbox_section'] ?? 'outbounds').toString();
+    final section =
+        rawSection == 'endpoints' ? 'endpoints' : 'outbounds';
+
+    Map<String, dynamic> sbConfig = const {};
+    final candidate = json['singbox_config'] ?? json['outbound'];
+    if (candidate is Map) {
+      sbConfig = Map<String, dynamic>.from(
+        candidate.map((k, v) => MapEntry(k.toString(), v)),
+      );
+    }
+
+    String resolvedHost =
+        (json['host'] ?? json['endpoint'] ?? sbConfig['server'] ?? '')
+            .toString();
+    int resolvedPort =
+        (json['port'] as num?)?.toInt() ??
+        (sbConfig['server_port'] as num?)?.toInt() ??
+        443;
+
+    if (resolvedHost.isEmpty && sbConfig['peers'] is List) {
+      final peers = sbConfig['peers'] as List;
+      if (peers.isNotEmpty && peers.first is Map) {
+        final firstPeer = peers.first as Map;
+        resolvedHost = (firstPeer['address'] ?? '').toString();
+        resolvedPort =
+            (firstPeer['port'] as num?)?.toInt() ?? resolvedPort;
+      }
+    }
+
     return VpnServerNode(
-      id: (json['id'] ?? json['server_id'] ?? '$code-$city').toString(),
+      id: (json['id'] ?? json['server_id'] ?? '$code-$cityEn').toString(),
       countryCode: code,
-      countryName: country,
-      countryNameFa: (json['country_fa'] ?? _persianCountry(code, country)).toString(),
-      city: city,
-      cityFa: (json['city_fa'] ?? city).toString(),
-      host: (json['host'] ?? json['endpoint'] ?? '').toString(),
-      port: (json['port'] as num?)?.toInt() ?? 443,
-      latencyMs: (json['latency_ms'] as num?)?.toInt() ?? 58,
-      loadPercent: (json['load_percent'] as num?)?.toInt() ?? 28,
+      countryName: countryEn.isNotEmpty ? countryEn : code,
+      countryNameFa:
+          (json['country_fa'] ?? _persianCountry(code, countryEn)).toString(),
+      city: cityEn,
+      cityFa: (json['city_fa'] ?? cityEn).toString(),
+      labelEn: (json['label_en'] ?? '').toString(),
+      labelFa: (json['label_fa'] ?? '').toString(),
+      host: resolvedHost,
+      port: resolvedPort,
+      latencyMs: (json['latency_ms'] as num?)?.toInt() ?? 0,
+      loadPercent: (json['load_percent'] as num?)?.toInt() ?? 0,
       premiumOnly: json['premium_only'] == true || json['tier'] == 'paid',
+      singboxSection: section,
+      singboxConfig: sbConfig,
     );
   }
 
@@ -191,6 +254,51 @@ class VpnServerNode {
       default:
         return fallback;
     }
+  }
+}
+
+class VpnConnectResult {
+  final bool connected;
+  final String state;
+  final String? errorCode;
+  final String? errorMessage;
+  final String? coreVersion;
+  final String? serverName;
+  final int? connectedSinceMs;
+
+  const VpnConnectResult({
+    required this.connected,
+    required this.state,
+    this.errorCode,
+    this.errorMessage,
+    this.coreVersion,
+    this.serverName,
+    this.connectedSinceMs,
+  });
+
+  factory VpnConnectResult.fromMap(Map<String, dynamic> map) {
+    final state = (map['state'] ?? 'disconnected').toString();
+    final connected = map['connected'] == true && state == 'connected';
+    return VpnConnectResult(
+      connected: connected,
+      state: state,
+      errorCode: map['errorCode']?.toString(),
+      errorMessage: map['errorMessage']?.toString(),
+      coreVersion: map['coreVersion']?.toString(),
+      serverName: map['serverName']?.toString(),
+      connectedSinceMs: (map['connectedSinceMs'] as num?)?.toInt(),
+    );
+  }
+
+  String get displayError {
+    final code = errorCode?.trim();
+    final msg = errorMessage?.trim();
+    if (code != null && code.isNotEmpty && msg != null && msg.isNotEmpty) {
+      return '$code: $msg';
+    }
+    if (msg != null && msg.isNotEmpty) return msg;
+    if (code != null && code.isNotEmpty) return code;
+    return 'VPN tunnel failed to start.';
   }
 }
 

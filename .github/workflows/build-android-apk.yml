@@ -2,7 +2,7 @@ name: Build & Release Signed Android APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'fixes-*']
     paths:
       - 'flutter_app/**'
       - '.github/workflows/build-android-apk.yml'
@@ -25,8 +25,92 @@ on:
 permissions:
   contents: write
 
+env:
+  SINGBOX_VERSION: 'v1.11.15'
+  GOMOBILE_VERSION: 'v0.1.4'
+  GO_VERSION: '1.24.2'
+  ANDROID_NDK_VERSION: '28.0.13004108'
+
 jobs:
+  build-libbox:
+    name: Build official sing-box libbox.aar (v1.11.15)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Restore cached libbox.aar
+        id: cache-libbox
+        uses: actions/cache@v4
+        with:
+          path: libbox-out/libbox.aar
+          key: libbox-${{ env.SINGBOX_VERSION }}-go${{ env.GO_VERSION }}-ndk${{ env.ANDROID_NDK_VERSION }}-gomobile-${{ env.GOMOBILE_VERSION }}
+
+      - name: Checkout official SagerNet/sing-box (${{ env.SINGBOX_VERSION }})
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ env.SINGBOX_VERSION }}
+          path: sing-box-src
+
+      - name: Set up Go (${{ env.GO_VERSION }})
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Set up OpenJDK 17 (required by sing-box v1.11.15 build_libbox)
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android NDK (${{ env.ANDROID_NDK_VERSION }}) & Platform 35
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Install SagerNet gomobile/gobind & compile libbox.aar
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          go install -v "github.com/sagernet/gomobile/cmd/gomobile@${GOMOBILE_VERSION}"
+          go install -v "github.com/sagernet/gomobile/cmd/gobind@${GOMOBILE_VERSION}"
+          gomobile init
+
+          pushd sing-box-src
+          go run ./cmd/internal/build_libbox -target android
+          popd
+
+          mkdir -p libbox-out
+          cp sing-box-src/libbox.aar libbox-out/libbox.aar
+
+      - name: Verify libbox.aar artifact
+        shell: bash
+        run: |
+          test -s libbox-out/libbox.aar
+          ls -lh libbox-out/libbox.aar
+          sha256sum libbox-out/libbox.aar
+
+      - name: Upload libbox.aar for Android APK job
+        uses: actions/upload-artifact@v4
+        with:
+          name: libbox-aar-${{ env.SINGBOX_VERSION }}
+          path: libbox-out/libbox.aar
+          retention-days: 7
+
   build-android-apk:
+    name: Build & Sign Flutter Android APK (flutter_app)
+    needs: build-libbox
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -55,17 +139,33 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
 
+      - name: Download built libbox.aar into flutter_app/android/app/libs
+        uses: actions/download-artifact@v4
+        with:
+          name: libbox-aar-${{ env.SINGBOX_VERSION }}
+          path: flutter_app/android/app/libs
+
+      - name: Verify bundled libbox.aar exists
+        shell: bash
+        run: |
+          test -s android/app/libs/libbox.aar
+          ls -lh android/app/libs/libbox.aar
+
       - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Flutter (stable)
+      - name: Set up Flutter (3.50.2)
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.50.2'
           channel: 'stable'
           cache: true
+
+      - name: Verify pinned Flutter & Dart versions
+        run: flutter --version
 
       - name: Install Android SDK 36 and Build Tools 36.0.0
         shell: bash
@@ -152,14 +252,23 @@ jobs:
           TAG="android-v1.0.0-b${{ github.run_number }}"
           TITLE="Persia Ping Android Build #${{ github.run_number }}"
           NOTES="Direct-download signed Android APK (signed with keystore alias \`${ANDROID_KEY_ALIAS}\`).
+          sing-box core: \`${SINGBOX_VERSION}\` (official libbox.aar)
           API Base URL: \`${{ inputs.api_base_url || 'https://api.echshop.dpdns.org' }}\`
           Variant: \`${{ inputs.build_variant || 'release' }}\`
+          Branch: \`${{ github.ref_name }}\`
           Commit: \`${{ github.sha }}\`"
 
-          gh release create "$TAG" dist-apks/*.apk \
-            --title "$TITLE" \
-            --notes "$NOTES" \
-            --latest
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            gh release create "$TAG" dist-apks/*.apk \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --latest
+          else
+            gh release create "$TAG" dist-apks/*.apk \
+              --title "$TITLE (${{ github.ref_name }})" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
 
       - name: Clean up sensitive keystore files
         if: always()

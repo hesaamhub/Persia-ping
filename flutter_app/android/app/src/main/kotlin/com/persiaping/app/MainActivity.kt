@@ -4,11 +4,14 @@ import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import com.google.android.play.core.integrity.IntegrityManagerFactory
 import com.google.android.play.core.integrity.IntegrityTokenRequest
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import okhttp3.CertificatePinner
 import okhttp3.Headers
@@ -20,16 +23,23 @@ import java.io.File
 import java.net.URI
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "com.persiaping.app/native"
+        private const val VPN_EVENTS_CHANNEL = "com.persiaping.app/vpn_events"
         private const val VPN_PERMISSION_REQUEST_CODE = 4201
+        private const val CONNECT_TIMEOUT_MS = 15_000L
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newCachedThreadPool()
+
     private var pendingVpnResult: MethodChannel.Result? = null
-    private var pendingVpnServer: Map<String, Any?>? = null
+    private var pendingVpnArgs: Map<String, Any?>? = null
+    private var vpnEventSink: EventChannel.EventSink? = null
+    private var streamListener: ((Map<String, Any?>) -> Unit)? = null
 
     private val httpClient: OkHttpClient by lazy {
         val builder = OkHttpClient.Builder()
@@ -55,44 +65,61 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "httpRequest" -> handleHttpRequest(call.arguments as? Map<*, *>, result)
-                "requestIntegrityToken" -> {
-                    val nonce = call.argument<String>("nonce") ?: ""
-                    requestIntegrityToken(nonce, result)
-                }
-                "getRiskSignals" -> result.success(collectRiskSignals())
-                "getAppVersion" -> result.success(
-                    mapOf(
-                        "versionName" to BuildConfig.VERSION_NAME,
-                        "versionCode" to BuildConfig.VERSION_CODE,
-                        "isDebug" to BuildConfig.DEBUG,
-                        "pinningEnabled" to !BuildConfig.DEBUG
-                    )
-                )
-                "connectVpn" -> {
-                    @Suppress("UNCHECKED_CAST")
-                    val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
-                    prepareAndConnectVpn(args, result)
-                }
-                "disconnectVpn" -> {
-                    val intent = Intent(this, PersiaVpnService::class.java).apply {
-                        action = PersiaVpnService.ACTION_DISCONNECT
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, VPN_EVENTS_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    vpnEventSink = events
+                    val listener: (Map<String, Any?>) -> Unit = { payload ->
+                        mainHandler.post { vpnEventSink?.success(payload) }
                     }
-                    startService(intent)
-                    result.success(mapOf("connected" to false))
+                    streamListener = listener
+                    PersiaVpnService.addStateListener(listener)
+                    mainHandler.post { events?.success(PersiaVpnService.currentSnapshot()) }
                 }
-                "getVpnStatus" -> result.success(
-                    mapOf(
-                        "connected" to PersiaVpnService.isRunning,
-                        "serverName" to PersiaVpnService.currentServerName,
-                        "connectedSinceMs" to PersiaVpnService.connectedSinceMs
+
+                override fun onCancel(arguments: Any?) {
+                    streamListener?.let { PersiaVpnService.removeStateListener(it) }
+                    streamListener = null
+                    vpnEventSink = null
+                }
+            })
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "httpRequest" -> handleHttpRequest(call.arguments as? Map<*, *>, result)
+                    "requestIntegrityToken" -> {
+                        val nonce = call.argument<String>("nonce") ?: ""
+                        requestIntegrityToken(nonce, result)
+                    }
+                    "getRiskSignals" -> result.success(collectRiskSignals())
+                    "getAppVersion" -> result.success(
+                        mapOf(
+                            "versionName" to BuildConfig.VERSION_NAME,
+                            "versionCode" to BuildConfig.VERSION_CODE,
+                            "isDebug" to BuildConfig.DEBUG,
+                            "pinningEnabled" to !BuildConfig.DEBUG,
+                            "coreEngine" to "sing-box",
+                            "coreVersion" to PersiaVpnService.getCoreVersion()
+                        )
                     )
-                )
-                else -> result.notImplemented()
+                    "connectVpn" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                        prepareAndConnectVpn(args, result)
+                    }
+                    "disconnectVpn" -> {
+                        val intent = Intent(this, PersiaVpnService::class.java).apply {
+                            action = PersiaVpnService.ACTION_DISCONNECT
+                        }
+                        startService(intent)
+                        result.success(mapOf("connected" to false, "state" to "disconnected"))
+                    }
+                    "getVpnStatus" -> result.success(PersiaVpnService.currentSnapshot())
+                    else -> result.notImplemented()
+                }
             }
-        }
     }
 
     private fun handleHttpRequest(args: Map<*, *>?, result: MethodChannel.Result) {
@@ -112,7 +139,6 @@ class MainActivity : FlutterActivity() {
 
         ioExecutor.execute {
             try {
-                // Ensure release builds only talk HTTPS
                 val parsed = URI(url)
                 if (!BuildConfig.DEBUG && parsed.scheme?.lowercase() != "https") {
                     runOnUiThread {
@@ -232,14 +258,27 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun prepareAndConnectVpn(args: Map<String, Any?>, result: MethodChannel.Result) {
+        val configJson = args["configJson"] as? String
+        if (configJson.isNullOrBlank()) {
+            result.success(
+                mapOf(
+                    "connected" to false,
+                    "state" to "error",
+                    "errorCode" to "EMPTY_CONFIG",
+                    "errorMessage" to "No sing-box tunnel configuration was provided."
+                )
+            )
+            return
+        }
+
         val intent = VpnService.prepare(this)
         if (intent != null) {
             pendingVpnResult = result
-            pendingVpnServer = args
+            pendingVpnArgs = args
+            @Suppress("DEPRECATION")
             startActivityForResult(intent, VPN_PERMISSION_REQUEST_CODE)
         } else {
-            startVpnService(args)
-            result.success(mapOf("connected" to true))
+            startVpnAndAwaitRealOutcome(args, result)
         }
     }
 
@@ -248,29 +287,98 @@ class MainActivity : FlutterActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == VPN_PERMISSION_REQUEST_CODE) {
             val cb = pendingVpnResult
-            val args = pendingVpnServer ?: emptyMap()
+            val args = pendingVpnArgs ?: emptyMap()
             pendingVpnResult = null
-            pendingVpnServer = null
-            if (resultCode == Activity.RESULT_OK) {
-                startVpnService(args)
-                cb?.success(mapOf("connected" to true))
+            pendingVpnArgs = null
+            if (resultCode == Activity.RESULT_OK && cb != null) {
+                startVpnAndAwaitRealOutcome(args, cb)
             } else {
-                cb?.success(mapOf("connected" to false, "denied" to true))
+                cb?.success(
+                    mapOf(
+                        "connected" to false,
+                        "state" to "error",
+                        "denied" to true,
+                        "errorCode" to "VPN_PERMISSION_DENIED",
+                        "errorMessage" to "VPN permission was declined by the user."
+                    )
+                )
             }
         }
     }
 
-    private fun startVpnService(args: Map<String, Any?>) {
+    /**
+     * Dispatches ACTION_CONNECT to PersiaVpnService and resolves `result` ONLY after
+     * PersiaVpnService confirms either `connected` (sing-box + TUN live) or `error`.
+     */
+    private fun startVpnAndAwaitRealOutcome(
+        args: Map<String, Any?>,
+        result: MethodChannel.Result
+    ) {
+        val completed = AtomicBoolean(false)
+        lateinit var oneShotListener: (Map<String, Any?>) -> Unit
+
+        val timeoutRunnable = Runnable {
+            if (completed.compareAndSet(false, true)) {
+                PersiaVpnService.removeStateListener(oneShotListener)
+                val stopIntent = Intent(this, PersiaVpnService::class.java).apply {
+                    action = PersiaVpnService.ACTION_DISCONNECT
+                }
+                runCatching { startService(stopIntent) }
+                result.success(
+                    mapOf(
+                        "connected" to false,
+                        "state" to "error",
+                        "errorCode" to "CONNECT_TIMEOUT",
+                        "errorMessage" to "Timed out waiting for sing-box tunnel startup."
+                    )
+                )
+            }
+        }
+
+        oneShotListener = { payload ->
+            val state = payload["state"] as? String
+            if (state == "connected" || state == "error") {
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    PersiaVpnService.removeStateListener(oneShotListener)
+                    mainHandler.post { result.success(payload) }
+                }
+            }
+        }
+
+        PersiaVpnService.addStateListener(oneShotListener)
+        mainHandler.postDelayed(timeoutRunnable, CONNECT_TIMEOUT_MS)
+
         val serviceIntent = Intent(this, PersiaVpnService::class.java).apply {
             action = PersiaVpnService.ACTION_CONNECT
             putExtra(PersiaVpnService.EXTRA_SERVER_NAME, args["serverName"] as? String ?: "Persia Ping")
-            putExtra(PersiaVpnService.EXTRA_SERVER_HOST, args["host"] as? String ?: "")
-            putExtra(PersiaVpnService.EXTRA_SERVER_PORT, (args["port"] as? Number)?.toInt() ?: 443)
+            putExtra(PersiaVpnService.EXTRA_CONFIG_JSON, args["configJson"] as? String ?: "")
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+        } catch (e: Exception) {
+            if (completed.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                PersiaVpnService.removeStateListener(oneShotListener)
+                result.success(
+                    mapOf(
+                        "connected" to false,
+                        "state" to "error",
+                        "errorCode" to "SERVICE_START_FAILED",
+                        "errorMessage" to (e.message ?: "Failed to start foreground VPN service")
+                    )
+                )
+            }
         }
+    }
+
+    override fun onDestroy() {
+        streamListener?.let { PersiaVpnService.removeStateListener(it) }
+        streamListener = null
+        super.onDestroy()
     }
 }

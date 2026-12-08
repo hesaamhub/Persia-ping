@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'models.dart';
 
 class NativeHttpResponse {
   final int statusCode;
@@ -24,17 +25,24 @@ class NativeAppVersion {
   final int versionCode;
   final bool isDebug;
   final bool pinningEnabled;
+  final String coreEngine;
+  final String coreVersion;
 
   const NativeAppVersion({
     this.versionName = '1.0.0',
     this.versionCode = 1,
     this.isDebug = kDebugMode,
     this.pinningEnabled = !kDebugMode,
+    this.coreEngine = 'sing-box',
+    this.coreVersion = 'unavailable',
   });
 }
 
 class NativeBridge {
-  static const MethodChannel _channel = MethodChannel('com.persiaping.app/native');
+  static const MethodChannel _channel =
+      MethodChannel('com.persiaping.app/native');
+  static const EventChannel _vpnEventsChannel =
+      EventChannel('com.persiaping.app/vpn_events');
 
   bool get _isAndroidNative => !kIsWeb && Platform.isAndroid;
 
@@ -94,7 +102,8 @@ class NativeBridge {
       return {'platform': 'non_android', 'debug_build': kDebugMode};
     }
     try {
-      final raw = await _channel.invokeMapMethod<String, dynamic>('getRiskSignals');
+      final raw =
+          await _channel.invokeMapMethod<String, dynamic>('getRiskSignals');
       return raw ?? {'debug_build': kDebugMode};
     } catch (_) {
       return {'debug_build': kDebugMode};
@@ -104,35 +113,110 @@ class NativeBridge {
   Future<NativeAppVersion> getAppVersion() async {
     if (!_isAndroidNative) return const NativeAppVersion();
     try {
-      final raw = await _channel.invokeMapMethod<String, dynamic>('getAppVersion');
+      final raw =
+          await _channel.invokeMapMethod<String, dynamic>('getAppVersion');
       if (raw == null) return const NativeAppVersion();
       return NativeAppVersion(
         versionName: (raw['versionName'] ?? '1.0.0').toString(),
         versionCode: (raw['versionCode'] as num?)?.toInt() ?? 1,
         isDebug: raw['isDebug'] == true,
         pinningEnabled: raw['pinningEnabled'] == true,
+        coreEngine: (raw['coreEngine'] ?? 'sing-box').toString(),
+        coreVersion: (raw['coreVersion'] ?? 'unavailable').toString(),
       );
     } catch (_) {
       return const NativeAppVersion();
     }
   }
 
-  Future<bool> connectVpn({
+  /// Starts the native sing-box Android VPN tunnel.
+  /// Always fails closed if the platform is unsupported or native core fails.
+  Future<VpnConnectResult> connectVpn({
     required String serverName,
-    required String host,
-    required int port,
+    required String configJson,
   }) async {
-    if (!_isAndroidNative) return true;
+    if (!_isAndroidNative) {
+      return const VpnConnectResult(
+        connected: false,
+        state: 'error',
+        errorCode: 'UNSUPPORTED_PLATFORM',
+        errorMessage:
+            'Android VpnService with sing-box core is required to establish a tunnel.',
+      );
+    }
     try {
       final raw = await _channel.invokeMapMethod<String, dynamic>('connectVpn', {
         'serverName': serverName,
-        'host': host,
-        'port': port,
+        'configJson': configJson,
       });
-      return raw?['connected'] == true;
-    } catch (_) {
-      return false;
+      if (raw == null) {
+        return const VpnConnectResult(
+          connected: false,
+          state: 'error',
+          errorCode: 'EMPTY_NATIVE_RESPONSE',
+          errorMessage: 'Native VPN service returned an empty response.',
+        );
+      }
+      return VpnConnectResult.fromMap(raw);
+    } on PlatformException catch (e) {
+      return VpnConnectResult(
+        connected: false,
+        state: 'error',
+        errorCode: e.code,
+        errorMessage: e.message ?? 'Native VPN bridge error.',
+      );
+    } catch (e) {
+      return VpnConnectResult(
+        connected: false,
+        state: 'error',
+        errorCode: 'NATIVE_BRIDGE_ERROR',
+        errorMessage: e.toString(),
+      );
     }
+  }
+
+  Future<VpnConnectResult> getVpnStatus() async {
+    if (!_isAndroidNative) {
+      return const VpnConnectResult(
+        connected: false,
+        state: 'disconnected',
+      );
+    }
+    try {
+      final raw =
+          await _channel.invokeMapMethod<String, dynamic>('getVpnStatus');
+      if (raw == null) {
+        return const VpnConnectResult(
+          connected: false,
+          state: 'disconnected',
+        );
+      }
+      return VpnConnectResult.fromMap(raw);
+    } catch (_) {
+      return const VpnConnectResult(
+        connected: false,
+        state: 'disconnected',
+      );
+    }
+  }
+
+  Stream<VpnConnectResult> vpnEvents() {
+    if (!_isAndroidNative) {
+      return const Stream<VpnConnectResult>.empty();
+    }
+    return _vpnEventsChannel.receiveBroadcastStream().map((event) {
+      if (event is Map) {
+        return VpnConnectResult.fromMap(
+          Map<String, dynamic>.from(
+            event.map((k, v) => MapEntry(k.toString(), v)),
+          ),
+        );
+      }
+      return const VpnConnectResult(
+        connected: false,
+        state: 'disconnected',
+      );
+    });
   }
 
   Future<void> disconnectVpn() async {

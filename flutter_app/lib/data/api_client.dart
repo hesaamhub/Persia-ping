@@ -227,22 +227,18 @@ class ApiClient {
         .toList();
   }
 
+  /// Fetches real VPN server nodes (with sing-box outbound/endpoint configs) from backend.
+  /// Never substitutes fake servers without real proxy credentials.
   Future<List<VpnServerNode>> fetchServers(String accessToken) async {
-    try {
-      final data = await _request('GET', '/v1/servers', accessToken: accessToken);
-      final list = (data['servers'] as List?) ??
-          (data['items'] as List?) ??
-          (data['data'] as List?) ??
-          const [];
-      final nodes = list
-          .whereType<Map<String, dynamic>>()
-          .map(VpnServerNode.fromJson)
-          .toList();
-      if (nodes.isNotEmpty) return nodes;
-    } catch (_) {
-      // Fallback to curated defaults if /v1/servers is not yet populated on backend
-    }
-    return defaultServerNodes;
+    final data = await _request('GET', '/v1/servers', accessToken: accessToken);
+    final list = (data['servers'] as List?) ??
+        (data['items'] as List?) ??
+        (data['data'] as List?) ??
+        const [];
+    return list
+        .whereType<Map<String, dynamic>>()
+        .map(VpnServerNode.fromJson)
+        .toList();
   }
 
   Future<String?> createCheckoutUrl({
@@ -260,67 +256,4 @@ class ApiClient {
     );
     return data['checkout_url']?.toString() ?? data['url']?.toString();
   }
-
-  static const List<VpnServerNode> defaultServerNodes = [
-    VpnServerNode(
-      id: 'de-fra-01',
-      countryCode: 'DE',
-      countryName: 'Germany',
-      countryNameFa: 'آلمان',
-      city: 'Frankfurt',
-      cityFa: 'فرانکفورت',
-      host: 'de-fra.persiaping.net',
-      port: 443,
-      latencyMs: 52,
-      loadPercent: 24,
-    ),
-    VpnServerNode(
-      id: 'nl-ams-01',
-      countryCode: 'NL',
-      countryName: 'Netherlands',
-      countryNameFa: 'هلند',
-      city: 'Amsterdam',
-      cityFa: 'آمستردام',
-      host: 'nl-ams.persiaping.net',
-      port: 443,
-      latencyMs: 59,
-      loadPercent: 31,
-    ),
-    VpnServerNode(
-      id: 'se-sto-01',
-      countryCode: 'SE',
-      countryName: 'Sweden',
-      countryNameFa: 'سوئد',
-      city: 'Stockholm',
-      cityFa: 'استکهلم',
-      host: 'se-sto.persiaping.net',
-      port: 443,
-      latencyMs: 68,
-      loadPercent: 19,
-    ),
-    VpnServerNode(
-      id: 'fr-par-01',
-      countryCode: 'FR',
-      countryName: 'France',
-      countryNameFa: 'فرانسه',
-      city: 'Paris',
-      cityFa: 'پاریس',
-      host: 'fr-par.persiaping.net',
-      port: 443,
-      latencyMs: 64,
-      loadPercent: 38,
-    ),
-    VpnServerNode(
-      id: 'tr-ist-01',
-      countryCode: 'TR',
-      countryName: 'Turkey',
-      countryNameFa: 'ترکیه',
-      city: 'Istanbul',
-      cityFa: 'استانبول',
-      host: 'tr-ist.persiaping.net',
-      port: 443,
-      latencyMs: 41,
-      loadPercent: 42,
-    ),
-  ];
 }

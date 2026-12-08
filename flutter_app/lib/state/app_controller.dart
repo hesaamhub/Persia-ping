@@ -7,11 +7,14 @@ import '../data/api_client.dart';
 import '../data/auth_storage.dart';
 import '../data/models.dart';
 import '../data/native_bridge.dart';
+import '../data/singbox_config_builder.dart';
 
 class AppController extends ChangeNotifier {
   final ApiClient api;
   final AuthStorage storage;
   final NativeBridge nativeBridge;
+
+  StreamSubscription<VpnConnectResult>? _vpnEventSub;
 
   AppController({
     ApiClient? api,
@@ -36,9 +39,9 @@ class AppController extends ChangeNotifier {
   NativeAppVersion appVersion = const NativeAppVersion();
   AuthSession? session;
   UserEntitlement entitlement = const UserEntitlement();
-  List<VpnServerNode> servers = ApiClient.defaultServerNodes;
+  List<VpnServerNode> servers = const [];
   List<SubscriptionPlan> plans = const [];
-  VpnServerNode selectedServer = ApiClient.defaultServerNodes.first;
+  VpnServerNode? selectedServer;
 
   VpnConnectionPhase vpnPhase = VpnConnectionPhase.disconnected;
   DateTime? connectedSince;
@@ -57,6 +60,12 @@ class AppController extends ChangeNotifier {
     session = await storage.readSession();
     remoteConfig = await api.fetchRemoteConfig();
 
+    _vpnEventSub?.cancel();
+    _vpnEventSub = nativeBridge.vpnEvents().listen(_handleNativeVpnEvent);
+
+    final initialVpn = await nativeBridge.getVpnStatus();
+    _handleNativeVpnEvent(initialVpn, notify: false);
+
     if (session != null) {
       await refreshUserData();
     } else {
@@ -65,6 +74,34 @@ class AppController extends ChangeNotifier {
 
     initialized = true;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _vpnEventSub?.cancel();
+    super.dispose();
+  }
+
+  void _handleNativeVpnEvent(VpnConnectResult event, {bool notify = true}) {
+    if (event.connected && event.state == 'connected') {
+      vpnPhase = VpnConnectionPhase.connected;
+      connectedSince = event.connectedSinceMs != null && event.connectedSinceMs! > 0
+          ? DateTime.fromMillisecondsSinceEpoch(event.connectedSinceMs!)
+          : (connectedSince ?? DateTime.now());
+      errorMessage = null;
+    } else if (event.state == 'connecting') {
+      vpnPhase = VpnConnectionPhase.connecting;
+    } else if (event.state == 'error') {
+      vpnPhase = VpnConnectionPhase.disconnected;
+      connectedSince = null;
+      errorMessage = event.displayError;
+    } else {
+      vpnPhase = VpnConnectionPhase.disconnected;
+      connectedSince = null;
+    }
+    if (notify) {
+      notifyListeners();
+    }
   }
 
   Future<void> completeOnboarding() async {
@@ -116,10 +153,20 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
     try {
       servers = await api.fetchServers(activeSession.accessToken);
-      if (servers.isNotEmpty && !servers.any((s) => s.id == selectedServer.id)) {
-        selectedServer = servers.first;
+      if (servers.isEmpty) {
+        selectedServer = null;
+      } else if (selectedServer == null ||
+          !servers.any((s) => s.id == selectedServer!.id)) {
+        selectedServer = servers.firstWhere(
+          (s) => s.hasRealOutbound,
+          orElse: () => servers.first,
+        );
       }
-    } catch (_) {}
+    } catch (e) {
+      errorMessage = isPersian
+          ? 'دریافت لیست سرورها ناموفق بود: $e'
+          : 'Failed to load servers: $e';
+    }
     try {
       plans = await api.fetchPlans();
     } catch (_) {}
@@ -256,25 +303,55 @@ class AppController extends ChangeNotifier {
       return;
     }
 
+    final target = selectedServer;
+    if (target == null) {
+      vpnPhase = VpnConnectionPhase.disconnected;
+      connectedSince = null;
+      errorMessage = isPersian
+          ? 'هیچ سروری انتخاب نشده است. لطفاً ابتدا لیست سرورها را به‌روزرسانی کنید.'
+          : 'No server selected. Please refresh the server list first.';
+      notifyListeners();
+      return;
+    }
+
+    String configJson;
+    try {
+      configJson = SingboxConfigBuilder.buildConfigJson(
+        target,
+        killSwitch: killSwitch,
+      );
+    } catch (e) {
+      vpnPhase = VpnConnectionPhase.disconnected;
+      connectedSince = null;
+      errorMessage = e.toString();
+      notifyListeners();
+      return;
+    }
+
     vpnPhase = VpnConnectionPhase.connecting;
     errorMessage = null;
     notifyListeners();
 
-    final ok = await nativeBridge.connectVpn(
-      serverName: isPersian ? selectedServer.countryNameFa : selectedServer.countryName,
-      host: selectedServer.host,
-      port: selectedServer.port,
+    final serverDisplayName = isPersian
+        ? (target.labelFa.isNotEmpty ? target.labelFa : target.countryNameFa)
+        : (target.labelEn.isNotEmpty ? target.labelEn : target.countryName);
+
+    final result = await nativeBridge.connectVpn(
+      serverName: serverDisplayName,
+      configJson: configJson,
     );
 
-    if (ok) {
+    if (result.connected && result.state == 'connected') {
       vpnPhase = VpnConnectionPhase.connected;
-      connectedSince = DateTime.now();
+      connectedSince =
+          result.connectedSinceMs != null && result.connectedSinceMs! > 0
+              ? DateTime.fromMillisecondsSinceEpoch(result.connectedSinceMs!)
+              : DateTime.now();
+      errorMessage = null;
     } else {
       vpnPhase = VpnConnectionPhase.disconnected;
       connectedSince = null;
-      errorMessage = isPersian
-          ? 'اجازه دسترسی VPN صادر نشد.'
-          : 'VPN permission was not granted.';
+      errorMessage = result.displayError;
     }
     notifyListeners();
   }
@@ -338,6 +415,8 @@ class AppController extends ChangeNotifier {
     vpnPhase = VpnConnectionPhase.disconnected;
     connectedSince = null;
     session = null;
+    servers = const [];
+    selectedServer = null;
     otpRequested = false;
     notifyListeners();
   }

@@ -1,11 +1,50 @@
 from __future__ import annotations
 
+import ipaddress
 import secrets
 from functools import lru_cache
-from typing import List
+from typing import List, Union
 
-from pydantic import Field, field_validator
+from cryptography.fernet import Fernet
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+
+_WEAK_SECRET_MARKERS = (
+    "change_me",
+    "change-me",
+    "changeme",
+    "replace_me",
+    "replace-me",
+    "example",
+    "default",
+    "dev-secret",
+    "test-secret",
+    "placeholder",
+)
+_WEAK_EXACT_VALUES = frozenset(
+    {
+        "secret",
+        "password",
+        "admin",
+        "admin123",
+        "123456",
+        "12345678",
+        "test",
+        "qwerty",
+    }
+)
+
+
+def _is_weak_secret(value: str, min_length: int = 32) -> bool:
+    stripped = value.strip()
+    if len(stripped) < min_length:
+        return True
+    lowered = stripped.lower()
+    if lowered in _WEAK_EXACT_VALUES:
+        return True
+    return any(marker in lowered for marker in _WEAK_SECRET_MARKERS)
 
 
 class Settings(BaseSettings):
@@ -24,6 +63,7 @@ class Settings(BaseSettings):
     ADMIN_DOMAIN: str = "admin.example.com"
     APP_DEEP_LINK_SCHEME: str = "persiaping://payment/return"
     ALLOWED_CORS_ORIGINS: str = ""
+    TRUSTED_PROXY_CIDRS: str = "127.0.0.1/32,::1/128"
     SHOW_NO_LOGS_CLAIM: bool = True
     SUPPORT_HANDLE: str = "@Echclub_Admin"
     SUPPORT_TELEGRAM_URL: str = "https://t.me/Echclub_Admin"
@@ -33,12 +73,12 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
 
     # Security & JWT
-    JWT_SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
+    JWT_SECRET_KEY: str = ""
     JWT_ACCESS_TTL_MINUTES: int = 15
     JWT_REFRESH_TTL_DAYS: int = 30
-    HASH_PEPPER: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
+    HASH_PEPPER: str = ""
     FIELD_ENCRYPTION_KEY: str = ""
-    ADMIN_JWT_SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
+    ADMIN_JWT_SECRET_KEY: str = ""
     ADMIN_BOOTSTRAP_USERNAME: str = "admin"
     ADMIN_BOOTSTRAP_PASSWORD: str = ""
 
@@ -80,11 +120,76 @@ class Settings(BaseSettings):
     def strip_trailing_slash(cls, v: str) -> str:
         return v.rstrip("/")
 
+    @model_validator(mode="after")
+    def populate_dev_ephemeral_secrets(self) -> "Settings":
+        # Only non-production environments may synthesize ephemeral runtime secrets.
+        # Production strictly enforces explicit secrets via validate_startup_secrets().
+        if not self.is_production:
+            if not self.JWT_SECRET_KEY.strip():
+                self.JWT_SECRET_KEY = secrets.token_urlsafe(48)
+            if not self.ADMIN_JWT_SECRET_KEY.strip():
+                self.ADMIN_JWT_SECRET_KEY = secrets.token_urlsafe(48)
+            if not self.HASH_PEPPER.strip():
+                self.HASH_PEPPER = secrets.token_urlsafe(32)
+        return self
+
+    def validate_startup_secrets(self) -> None:
+        """Fail fast at startup in production when critical secrets are missing or weak."""
+        if not self.is_production:
+            return
+
+        errors: list[str] = []
+
+        if _is_weak_secret(self.JWT_SECRET_KEY, min_length=32):
+            errors.append("JWT_SECRET_KEY must be set to a strong non-placeholder secret (>= 32 chars)")
+        if _is_weak_secret(self.ADMIN_JWT_SECRET_KEY, min_length=32):
+            errors.append("ADMIN_JWT_SECRET_KEY must be set to a strong non-placeholder secret (>= 32 chars)")
+        if (
+            self.JWT_SECRET_KEY.strip()
+            and self.ADMIN_JWT_SECRET_KEY.strip()
+            and self.JWT_SECRET_KEY.strip() == self.ADMIN_JWT_SECRET_KEY.strip()
+        ):
+            errors.append("ADMIN_JWT_SECRET_KEY must be distinct from JWT_SECRET_KEY")
+        if _is_weak_secret(self.HASH_PEPPER, min_length=32):
+            errors.append("HASH_PEPPER must be set to a strong non-placeholder secret (>= 32 chars)")
+
+        fernet_key = self.FIELD_ENCRYPTION_KEY.strip()
+        if not fernet_key or _is_weak_secret(fernet_key, min_length=32):
+            errors.append("FIELD_ENCRYPTION_KEY must be set to a valid Fernet key in production")
+        else:
+            try:
+                Fernet(fernet_key.encode("utf-8"))
+            except Exception:
+                errors.append("FIELD_ENCRYPTION_KEY is not a valid base64 Fernet key")
+
+        if self.TETRA98_API_KEY.strip() and _is_weak_secret(self.TETRA98_WEBHOOK_SECRET, min_length=24):
+            errors.append("TETRA98_WEBHOOK_SECRET must be set to a strong secret (>= 24 chars) when TETRA98_API_KEY is configured")
+
+        bootstrap_pw = self.ADMIN_BOOTSTRAP_PASSWORD.strip()
+        if bootstrap_pw and _is_weak_secret(bootstrap_pw, min_length=12):
+            errors.append("ADMIN_BOOTSTRAP_PASSWORD must be >= 12 chars and not a placeholder/weak password")
+
+        if errors:
+            raise RuntimeError("Invalid production startup secrets: " + "; ".join(errors))
+
     @property
     def cors_origins(self) -> List[str]:
         if not self.ALLOWED_CORS_ORIGINS.strip():
             return []
         return [o.strip() for o in self.ALLOWED_CORS_ORIGINS.split(",") if o.strip()]
+
+    @property
+    def trusted_proxy_networks(self) -> List[IPNetwork]:
+        networks: List[IPNetwork] = []
+        for raw in self.TRUSTED_PROXY_CIDRS.split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            try:
+                networks.append(ipaddress.ip_network(item, strict=False))
+            except ValueError:
+                continue
+        return networks
 
     @property
     def active_tetra98_base_url(self) -> str:

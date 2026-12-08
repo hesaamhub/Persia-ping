@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,7 +76,8 @@ async def claim_free_trial(
     settings: Settings,
 ) -> Subscription:
     """
-    Grant 7-day, 5 GB trial on groups [1, 6] (Global+ & Iran Gateway ONLY).
+    Grant 3-day, 1 GiB/day trial (3 GiB total, then 100 MiB/day free tier) on groups [1, 6]
+    (Global+ & Iran Gateway ONLY).
     Enforces once per verified email AND per device via unique DB constraints on hashed IDs.
     """
     if not user.email_verified:
@@ -263,31 +264,61 @@ async def fulfill_paid_order_idempotently(
     """
     Idempotently record Payment and provision/extend Subscription + PanelAccounts.
     Returns (was_newly_fulfilled, order).
-    Safe against duplicate verify calls and duplicate webhooks.
+
+    Concurrency safety:
+    1. Acquires an exclusive row lock (`SELECT ... FOR UPDATE`) on the Order row
+       (enforced on PostgreSQL; ignored harmlessly on SQLite).
+    2. Executes an atomic conditional status claim (`UPDATE orders SET status='paid'
+       WHERE id=:id AND status='pending'`), checking `rowcount == 1`.
+    3. Inserts and flushes the Payment row (unique `gateway_ref` / `webhook_event_id`)
+       BEFORE mutating Subscription expiry or calling upstream `panel_client`.
+    4. If upstream provisioning fails, rolls back so the Order returns to `pending`
+       for safe retry.
     """
+    # Capture plain scalar ID before any rollback expires ORM instances
+    order_id = str(order.id)
+
+    # Lock the order row to serialize concurrent callback + webhook + status-poll callers
+    locked_order = await db.scalar(
+        select(Order).where(Order.id == order_id).with_for_update()
+    )
+    if locked_order is None:
+        raise ProvisioningError("Order not found", status_code=404)
+
     # Deduplicate by webhook_event_id if provided
     if webhook_event_id:
         existing_event = await db.scalar(
             select(Payment).where(Payment.webhook_event_id == webhook_event_id)
         )
         if existing_event:
-            return False, order
+            return False, locked_order
 
     # Already paid? Return idempotently without extending twice!
-    if order.status == "paid":
-        return False, order
+    if locked_order.status == "paid":
+        return False, locked_order
 
     # Check unique gateway_ref constraint
     existing_payment = await db.scalar(select(Payment).where(Payment.gateway_ref == gateway_ref))
     if existing_payment and existing_payment.status == "paid":
-        return False, order
+        return False, locked_order
 
-    plan = await db.get(Plan, order.plan_id)
-    user = await db.get(User, order.user_id)
+    plan = await db.get(Plan, locked_order.plan_id)
+    user = await db.get(User, locked_order.user_id)
     if not plan or not user:
         raise ProvisioningError("Order references missing plan or user", status_code=404)
 
     now = datetime.now(timezone.utc)
+
+    # Atomic conditional state transition: only one concurrent caller can win pending -> paid
+    claim_result = await db.execute(
+        update(Order)
+        .where(Order.id == order_id, Order.status == "pending")
+        .values(status="paid", paid_at=now)
+    )
+    if (claim_result.rowcount or 0) != 1:
+        await db.rollback()
+        refreshed = await db.get(Order, order_id)
+        return False, refreshed or locked_order
 
     def _to_int(val: Any) -> Optional[int]:
         if val is None or val == "":
@@ -298,10 +329,10 @@ async def fulfill_paid_order_idempotently(
             return None
 
     payment = existing_payment or Payment(
-        order_id=order.id,
+        order_id=locked_order.id,
         gateway_provider="tetra98",
         gateway_ref=gateway_ref,
-        amount_rial=order.amount_rial,
+        amount_rial=locked_order.amount_rial,
         status="paid",
     )
     payment.webhook_event_id = webhook_event_id or payment.webhook_event_id
@@ -317,14 +348,21 @@ async def fulfill_paid_order_idempotently(
     if existing_payment is None:
         db.add(payment)
 
-    order.status = "paid"
-    order.paid_at = now
+    # Flush Payment BEFORE extending subscription or calling upstream panel_client so unique
+    # constraints (`gateway_ref`, `webhook_event_id`) abort duplicates before side effects.
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        refreshed = await db.get(Order, order_id)
+        return False, refreshed or locked_order
 
-    # Extend existing active paid subscription or create/upgrade from trial
+    # Lock & extend existing active paid subscription or create/upgrade from trial
     active_sub = await db.scalar(
         select(Subscription)
         .where(Subscription.user_id == user.id, Subscription.status == "active")
         .order_by(Subscription.expires_at.desc())
+        .with_for_update()
     )
 
     if active_sub and active_sub.kind == "paid" and active_sub.expires_at > now:
@@ -359,14 +397,18 @@ async def fulfill_paid_order_idempotently(
         .order_by(Device.last_seen_at.desc())
     )
 
-    await _ensure_panel_slots(
-        db=db,
-        user=user,
-        sub=sub,
-        bind_device=recent_device,
-        panel_client=panel_client,
-        settings=settings,
-    )
+    try:
+        await _ensure_panel_slots(
+            db=db,
+            user=user,
+            sub=sub,
+            bind_device=recent_device,
+            panel_client=panel_client,
+            settings=settings,
+        )
+    except Exception:
+        await db.rollback()
+        raise
 
     db.add(
         AuditLog(
@@ -374,11 +416,11 @@ async def fulfill_paid_order_idempotently(
             actor_id="payment_verifier",
             action="order.fulfilled",
             target_type="order",
-            target_id=order.id,
+            target_id=locked_order.id,
             metadata_json={
-                "order_code": order.order_code,
+                "order_code": locked_order.order_code,
                 "plan_code": plan.code,
-                "amount_toman": order.amount_toman,
+                "amount_toman": locked_order.amount_toman,
                 "method": payment.method,
             },
         )
@@ -388,10 +430,11 @@ async def fulfill_paid_order_idempotently(
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        return False, order
+        refreshed = await db.get(Order, order_id)
+        return False, refreshed or locked_order
 
-    await db.refresh(order)
-    return True, order
+    await db.refresh(locked_order)
+    return True, locked_order
 
 
 async def remove_device_slot(

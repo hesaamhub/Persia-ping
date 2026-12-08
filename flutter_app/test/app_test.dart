@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:persia_ping/core/theme/app_theme.dart';
 import 'package:persia_ping/data/api_client.dart';
 import 'package:persia_ping/data/auth_storage.dart';
 import 'package:persia_ping/data/models.dart';
@@ -392,5 +393,59 @@ void main() {
       dailyUsedMb: 500,
     );
     expect(paid.usageRatio, 0);
+  });
+
+  test('PersiaTheme uses bundled Vazirmatn and PlusJakartaSans font families', () {
+    final faTheme = PersiaTheme.buildTheme(
+      brightness: Brightness.light,
+      isPersian: true,
+    );
+    expect(faTheme.textTheme.bodyMedium?.fontFamily, PersiaTheme.persianFontFamily);
+    expect(faTheme.textTheme.bodyMedium?.fontFamily, 'Vazirmatn');
+    expect(
+      faTheme.textTheme.bodyMedium?.fontFamilyFallback,
+      contains('PlusJakartaSans'),
+    );
+
+    final enTheme = PersiaTheme.buildTheme(
+      brightness: Brightness.dark,
+      isPersian: false,
+    );
+    expect(enTheme.textTheme.bodyMedium?.fontFamily, PersiaTheme.latinFontFamily);
+    expect(enTheme.textTheme.bodyMedium?.fontFamily, 'PlusJakartaSans');
+    expect(
+      enTheme.textTheme.bodyMedium?.fontFamilyFallback,
+      contains('Vazirmatn'),
+    );
+  });
+
+  test('VpnServerNode.fromJson parses backend config_section and outbound', () {
+    final node = VpnServerNode.fromJson({
+      'id': 'nl-wg-live',
+      'country_code': 'NL',
+      'country_name': 'Netherlands',
+      'city': 'Amsterdam',
+      'host': 'nl.example.com',
+      'port': 51820,
+      'latency_ms': 42,
+      'load_percent': 19,
+      'config_section': 'endpoints',
+      'outbound': {
+        'type': 'wireguard',
+        'tag': 'nl-wg-live',
+        'address': ['10.7.0.2/32'],
+        'private_key': 'priv-key',
+        'peers': [
+          {
+            'address': 'nl.example.com',
+            'port': 51820,
+            'public_key': 'pub-key',
+          },
+        ],
+      },
+    });
+    expect(node.singboxSection, 'endpoints');
+    expect(node.hasRealOutbound, isTrue);
+    expect(node.singboxConfig['type'], 'wireguard');
   });
 }

@@ -305,5 +305,89 @@ class TestSecurityPrimitivesAndCircuitBreaker(unittest.TestCase):
         self.assertEqual(cb.state, CircuitState.CLOSED)
 
 
+class TestClientIpAndStartupSecrets(unittest.TestCase):
+    def test_extract_client_ip_ignores_spoofed_xff_from_untrusted_peer(self) -> None:
+        import ipaddress
+        from app.api.deps import extract_client_ip
+
+        trusted = [ipaddress.ip_network("127.0.0.1/32"), ipaddress.ip_network("::1/128")]
+        resolved = extract_client_ip(
+            peer_ip="203.0.113.9",
+            x_forwarded_for="1.2.3.4",
+            x_real_ip="5.6.7.8",
+            trusted_networks=trusted,
+        )
+        self.assertEqual(resolved, "203.0.113.9")
+
+    def test_extract_client_ip_walks_xff_right_to_left_from_trusted_proxy(self) -> None:
+        import ipaddress
+        from app.api.deps import extract_client_ip
+
+        trusted = [
+            ipaddress.ip_network("127.0.0.1/32"),
+            ipaddress.ip_network("10.0.0.0/8"),
+        ]
+        # Attacker prepended spoofed 1.2.3.4, real client is 198.51.100.77, internal proxy is 10.0.0.5
+        resolved = extract_client_ip(
+            peer_ip="127.0.0.1",
+            x_forwarded_for="1.2.3.4, 198.51.100.77, 10.0.0.5",
+            x_real_ip=None,
+            trusted_networks=trusted,
+        )
+        self.assertEqual(resolved, "198.51.100.77")
+
+        # Malformed hop falls back safely to peer IP
+        bad = extract_client_ip(
+            peer_ip="127.0.0.1",
+            x_forwarded_for="198.51.100.77, not-an-ip",
+            x_real_ip=None,
+            trusted_networks=trusted,
+        )
+        self.assertEqual(bad, "127.0.0.1")
+
+    def test_startup_secrets_fail_closed_in_production(self) -> None:
+        import secrets
+        from cryptography.fernet import Fernet
+        from app.core.config import Settings
+
+        # Missing secrets in production must fail
+        with self.assertRaises(RuntimeError) as ctx_empty:
+            Settings(APP_ENV="production").validate_startup_secrets()
+        self.assertIn("JWT_SECRET_KEY", str(ctx_empty.exception))
+        self.assertIn("FIELD_ENCRYPTION_KEY", str(ctx_empty.exception))
+
+        # Placeholder & duplicate JWT secrets must fail
+        same_key = secrets.token_urlsafe(48)
+        with self.assertRaises(RuntimeError) as ctx_dup:
+            Settings(
+                APP_ENV="production",
+                JWT_SECRET_KEY=same_key,
+                ADMIN_JWT_SECRET_KEY=same_key,
+                HASH_PEPPER="CHANGE_ME_32_BYTE_PEPPER_1234567890",
+                FIELD_ENCRYPTION_KEY="not-a-valid-fernet-key-at-all-123456",
+                TETRA98_API_KEY="live_key_123",
+                TETRA98_WEBHOOK_SECRET="short",
+                ADMIN_BOOTSTRAP_PASSWORD="admin",
+            ).validate_startup_secrets()
+        msg = str(ctx_dup.exception)
+        self.assertIn("ADMIN_JWT_SECRET_KEY must be distinct", msg)
+        self.assertIn("HASH_PEPPER", msg)
+        self.assertIn("FIELD_ENCRYPTION_KEY", msg)
+        self.assertIn("TETRA98_WEBHOOK_SECRET", msg)
+        self.assertIn("ADMIN_BOOTSTRAP_PASSWORD", msg)
+
+        # Strong distinct secrets + valid Fernet key must pass
+        Settings(
+            APP_ENV="production",
+            JWT_SECRET_KEY=secrets.token_urlsafe(48),
+            ADMIN_JWT_SECRET_KEY=secrets.token_urlsafe(48),
+            HASH_PEPPER=secrets.token_urlsafe(32),
+            FIELD_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+            TETRA98_API_KEY="live_key_123",
+            TETRA98_WEBHOOK_SECRET="whsec_" + secrets.token_urlsafe(32),
+            ADMIN_BOOTSTRAP_PASSWORD="UltraStrongAdminPass!2026",
+        ).validate_startup_secrets()
+
+
 if __name__ == "__main__":
     unittest.main()

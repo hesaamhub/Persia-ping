@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 
 class PersiaColors {
   PersiaColors._();
@@ -18,18 +17,25 @@ class PersiaColors {
 class PersiaTheme {
   PersiaTheme._();
 
+  static const String persianFontFamily = 'Vazirmatn';
+  static const String latinFontFamily = 'PlusJakartaSans';
+
   static ThemeData buildTheme({
     required Brightness brightness,
     required bool isPersian,
   }) {
     final isDark = brightness == Brightness.dark;
-    final baseTextTheme = isPersian
-        ? GoogleFonts.vazirmatnTextTheme(
-            isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme,
-          )
-        : GoogleFonts.plusJakartaSansTextTheme(
-            isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme,
-          );
+    final primaryFont = isPersian ? persianFontFamily : latinFontFamily;
+    final fallbackFonts = isPersian
+        ? const [latinFontFamily]
+        : const [persianFontFamily];
+
+    final rawBase =
+        isDark ? ThemeData.dark().textTheme : ThemeData.light().textTheme;
+    final baseTextTheme = rawBase.apply(
+      fontFamily: primaryFont,
+      fontFamilyFallback: fallbackFonts,
+    );
 
     final colorScheme = ColorScheme.fromSeed(
       seedColor: PersiaColors.primaryBlue,
@@ -42,6 +48,8 @@ class PersiaTheme {
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
+      fontFamily: primaryFont,
+      fontFamilyFallback: fallbackFonts,
       colorScheme: colorScheme,
       scaffoldBackgroundColor:
           isDark ? PersiaColors.darkCanvas : PersiaColors.lightCanvas,

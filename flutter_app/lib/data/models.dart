@@ -181,7 +181,9 @@ class VpnServerNode {
             .toString();
     final cityEn = (json['city_en'] ?? json['city'] ?? json['name'] ?? '')
         .toString();
-    final rawSection = (json['singbox_section'] ?? 'outbounds').toString();
+    final rawSection =
+        (json['config_section'] ?? json['singbox_section'] ?? 'outbounds')
+            .toString();
     final section =
         rawSection == 'endpoints' ? 'endpoints' : 'outbounds';
 

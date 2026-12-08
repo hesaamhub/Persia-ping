@@ -744,8 +744,14 @@ async def get_servers(
         for r in db_rules
     ]
 
-    # Fetch probe mapping (tag -> group_id)
-    probe_servers, stale, updated_at = await panel_client.refresh_probe_catalog()
+    # Fetch probe mapping (tag -> group_id metadata ONLY; never handed to users as credentials!)
+    probe_servers: list[RawProbeServer] = []
+    stale = False
+    updated_at: Optional[str] = None
+    try:
+        probe_servers, stale, updated_at = await panel_client.refresh_probe_catalog()
+    except Exception:
+        stale = True
     tag_to_group: dict[str, int] = {
         str(p.raw_entry.get("tag", "")): p.group_id for p in probe_servers
     }
@@ -781,26 +787,45 @@ async def get_servers(
             await db.commit()
             panel_acc = unbound
 
-    raw_user_servers: list[RawProbeServer] = []
-    if panel_acc and panel_acc.encrypted_sub_url:
-        encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
-        try:
-            sub_url = encryptor.decrypt(panel_acc.encrypted_sub_url)
-            user_singbox = await panel_client.fetch_singbox_subscription(
-                sub_url,
-                cache_key=f"user_{panel_acc.id}",
-            )
-            for section, entry in extract_proxy_entries(user_singbox):
-                raw_tag = str(entry.get("tag", ""))
-                mapped_group = tag_to_group.get(raw_tag, 1)
-                raw_user_servers.append(RawProbeServer(group_id=mapped_group, section=section, raw_entry=entry))
-        except Exception:
-            stale = True
+    if panel_acc is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No active device slot available. Remove an existing device to free a slot.",
+        )
 
-    # Fall back to cached probe list (marked stale) if user sub fetch failed transiently
-    source_servers = raw_user_servers if raw_user_servers else probe_servers
+    if not panel_acc.encrypted_sub_url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server configuration is not provisioned for this device yet. Please retry shortly.",
+        )
+
+    raw_user_servers: list[RawProbeServer] = []
+    encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
+    try:
+        sub_url = encryptor.decrypt(panel_acc.encrypted_sub_url)
+        user_singbox = await panel_client.fetch_singbox_subscription(
+            sub_url,
+            cache_key=f"user_{panel_acc.id}",
+        )
+        for section, entry in extract_proxy_entries(user_singbox):
+            raw_tag = str(entry.get("tag", ""))
+            mapped_group = tag_to_group.get(raw_tag, 1)
+            raw_user_servers.append(RawProbeServer(group_id=mapped_group, section=section, raw_entry=entry))
+    except Exception:
+        # Fail closed: NEVER fall back to internal probe_servers credentials!
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server configuration is temporarily unavailable. Please retry shortly.",
+        )
+
+    if not raw_user_servers:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No active servers are currently available for your account.",
+        )
+
     catalog = normalize_server_catalog(
-        raw_servers=source_servers,
+        raw_servers=raw_user_servers,
         rules=rule_specs or None,
         allowed_group_ids=allowed_groups,
         stale=stale,

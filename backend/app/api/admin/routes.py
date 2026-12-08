@@ -132,8 +132,12 @@ async def admin_login(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     ip = get_client_ip(request)
+    username = body.username.strip()
+    username_key = username.lower()
     try:
         await limiter.hit(f"admin_login:{ip}", limit=10, window_seconds=300)
+        if username_key:
+            await limiter.hit(f"admin_login_user:{username_key}", limit=10, window_seconds=300)
     except RateLimitExceeded as exc:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -142,7 +146,7 @@ async def admin_login(
         )
 
     admin = await db.scalar(
-        select(AdminUser).where(AdminUser.username == body.username.strip(), AdminUser.is_active.is_(True))
+        select(AdminUser).where(AdminUser.username == username, AdminUser.is_active.is_(True))
     )
     if not admin or not verify_password(body.password, admin.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
@@ -164,6 +168,17 @@ async def admin_login(
 
     if not body.totp_code:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="2FA code is required")
+
+    # Tight per-IP and per-account TOTP verification rate limit (prevents 6-digit brute force)
+    try:
+        await limiter.hit(f"admin_totp_ip:{ip}", limit=5, window_seconds=300)
+        await limiter.hit(f"admin_totp_user:{username_key}", limit=5, window_seconds=300)
+    except RateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many 2FA verification attempts. Please try again later.",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
 
     raw_secret = encryptor.decrypt(admin.totp_secret_encrypted or "")
     if not verify_totp_code(raw_secret, body.totp_code):
@@ -195,11 +210,27 @@ async def admin_login(
 @router.post("/auth/totp/confirm")
 async def admin_confirm_totp(
     body: AdminConfirmTotpRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
+    limiter: RateLimiter = Depends(get_rate_limiter),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    ip = get_client_ip(request)
+    username = body.username.strip()
+    username_key = username.lower()
+    try:
+        await limiter.hit(f"admin_totp_confirm_ip:{ip}", limit=5, window_seconds=300)
+        if username_key:
+            await limiter.hit(f"admin_totp_confirm_user:{username_key}", limit=5, window_seconds=300)
+    except RateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many 2FA confirmation attempts. Please try again later.",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
+
     admin = await db.scalar(
-        select(AdminUser).where(AdminUser.username == body.username.strip(), AdminUser.is_active.is_(True))
+        select(AdminUser).where(AdminUser.username == username, AdminUser.is_active.is_(True))
     )
     if not admin or not verify_password(body.password, admin.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")

@@ -42,6 +42,7 @@ def create_app(
     enable_background_tasks: bool = True,
 ) -> FastAPI:
     settings = settings_override or get_settings()
+    settings.validate_startup_secrets()
     configure_logging("INFO" if settings.is_production else "DEBUG")
 
     @asynccontextmanager
@@ -93,6 +94,7 @@ def create_app(
         openapi_url=None if settings.is_production else "/openapi.json",
         lifespan=lifespan,
     )
+    app.state.settings = settings
 
     # Strictly locked CORS (never wildcard '*')
     if settings.cors_origins:

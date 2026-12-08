@@ -163,9 +163,13 @@ class FakeTetra98Provider(PaymentProvider):
 
 
 @pytest_asyncio.fixture
-async def test_ctx(monkeypatch):
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+async def test_ctx(monkeypatch, tmp_path):
+    db_file = tmp_path / "integration.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    engine = create_async_engine(db_url, future=True, connect_args={"timeout": 30})
     async with engine.begin() as conn:
+        await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        await conn.exec_driver_sql("PRAGMA busy_timeout=30000")
         await conn.run_sync(Base.metadata.create_all)
 
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -723,5 +727,167 @@ async def test_public_app_config_and_email_otp_flag(test_ctx: dict[str, Any]) ->
     assert cfg_after["email_otp_enabled"] is True
     assert cfg_after["broadcast_banner_enabled"] is True
     assert cfg_after["latest_version"] == "1.1.0"
+
+
+@pytest.mark.asyncio
+async def test_servers_fail_closed_never_leaks_probe_credentials(test_ctx: dict[str, Any]) -> None:
+    client: AsyncClient = test_ctx["client"]
+    panel: FakePanelClient = test_ctx["panel"]
+
+    tokens = await _login_via_email(test_ctx, "noprobe@gmail.com", "device-noprobe-0001")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    claim = await client.post("/v1/trial/claim", headers=headers, json={})
+    assert claim.status_code == 201
+
+    # Simulate upstream user subscription fetch failing while probe_servers still has entries
+    async def broken_fetch(subscription_url: str, cache_key: str) -> dict[str, Any]:
+        _ = subscription_url, cache_key
+        raise RuntimeError("panel upstream timeout")
+
+    panel.fetch_singbox_subscription = broken_fetch  # type: ignore[method-assign]
+
+    resp = await client.get("/v1/servers", headers=headers)
+    assert resp.status_code == 503
+    assert "198.51.100.1" not in resp.text
+    assert "probe" not in resp.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_order_fulfillment_executes_once(test_ctx: dict[str, Any]) -> None:
+    import asyncio
+
+    client: AsyncClient = test_ctx["client"]
+    settings: Settings = test_ctx["settings"]
+
+    tokens = await _login_via_email(test_ctx, "racebuyer@gmail.com", "device-race-0001")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    plans = (await client.get("/v1/plans")).json()
+    plan = plans[0]
+
+    ord_resp = await client.post("/v1/orders", headers=headers, json={"plan_id": plan["id"]})
+    assert ord_resp.status_code == 201
+    order = ord_resp.json()
+
+    webhook_payload = {
+        "event": "payment.paid",
+        "event_id": "evt-race-001",
+        "token": f"tok_{order['order_code']}",
+        "status": "paid",
+        "order_id": order["order_code"],
+        "amount": str(order["amount_rial"]),
+        "payable_amount": str(order["amount_rial"]),
+        "received_amount": str(order["amount_rial"]),
+        "method": "online",
+        "masked_card": "603799******7893",
+    }
+    raw_body = json.dumps(webhook_payload).encode("utf-8")
+    sig = sign_tetra98_webhook(raw_body, int(time.time()), settings.TETRA98_WEBHOOK_SECRET)
+    wh_headers = {
+        "Content-Type": "application/json",
+        "X-TetraPay-Event": "payment.paid",
+        "X-TetraPay-Event-Id": "evt-race-001",
+        "X-TetraPay-Signature": sig,
+    }
+
+    # Fire 4 concurrent fulfillment requests (webhooks + return callback) on the same pending order
+    r_wh1, r_wh2, r_wh3, r_cb = await asyncio.gather(
+        client.post("/v1/payments/webhook", content=raw_body, headers=wh_headers),
+        client.post("/v1/payments/webhook", content=raw_body, headers=wh_headers),
+        client.post("/v1/payments/webhook", content=raw_body, headers=wh_headers),
+        client.get(f"/v1/payments/callback?token=tok_{order['order_code']}", follow_redirects=False),
+    )
+
+    assert r_wh1.status_code == 200
+    assert r_wh2.status_code == 200
+    assert r_wh3.status_code == 200
+    assert r_cb.status_code == 302
+
+    fulfilled_count = sum(1 for r in (r_wh1, r_wh2, r_wh3) if r.json().get("fulfilled") is True)
+    # At most one webhook fulfilled (0 if the callback beat all webhooks, or 1 if a webhook won)
+    assert fulfilled_count <= 1
+
+    # Verify subscription was granted for EXACTLY one plan duration (never double-extended)
+    me = (await client.get("/v1/me", headers=headers)).json()
+    sub = me["subscription"]
+    assert sub is not None
+    assert sub["days_left"] <= plan["duration_days"]
+    assert sub["days_left"] >= plan["duration_days"] - 1
+
+
+@pytest.mark.asyncio
+async def test_admin_totp_confirm_and_login_rate_limits(test_ctx: dict[str, Any]) -> None:
+    from urllib.parse import parse_qs, urlparse
+    from app.core.security_primitives import compute_totp_code, hash_password
+    from app.models import AdminUser
+
+    client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
+
+    async with session_factory() as db:
+        db.add(
+            AdminUser(
+                username="totpguard",
+                password_hash=hash_password("SuperSecret!2026", iterations=10_000),
+                totp_enabled=False,
+                is_active=True,
+            )
+        )
+        await db.commit()
+
+    # Start enrollment
+    r1 = await client.post("/admin/api/auth/login", json={"username": "totpguard", "password": "SuperSecret!2026"})
+    assert r1.status_code == 200
+    secret = parse_qs(urlparse(r1.json()["totp_uri"]).query)["secret"][0]
+
+    # 5 bad TOTP confirmation attempts allowed, 6th MUST return 429 even with spoofed X-Forwarded-For
+    for i in range(5):
+        bad = await client.post(
+            "/admin/api/auth/totp/confirm",
+            headers={"X-Forwarded-For": f"198.51.100.{i + 10}"},
+            json={"username": "totpguard", "password": "SuperSecret!2026", "totp_code": "000000"},
+        )
+        assert bad.status_code == 400
+
+    blocked = await client.post(
+        "/admin/api/auth/totp/confirm",
+        headers={"X-Forwarded-For": "198.51.100.99"},
+        json={"username": "totpguard", "password": "SuperSecret!2026", "totp_code": compute_totp_code(secret)},
+    )
+    assert blocked.status_code == 429
+    assert "Retry-After" in blocked.headers
+
+    # Now test TOTP rate limit on /admin/api/auth/login for an already-enrolled admin
+    async with session_factory() as db:
+        from app.services.auth_service import FieldEncryptor
+        enc = FieldEncryptor(test_ctx["settings"].FIELD_ENCRYPTION_KEY)
+        db.add(
+            AdminUser(
+                username="totplogin",
+                password_hash=hash_password("SuperSecret!2026", iterations=10_000),
+                totp_secret_encrypted=enc.encrypt(secret),
+                totp_enabled=True,
+                is_active=True,
+            )
+        )
+        await db.commit()
+
+    for i in range(5):
+        bad_login = await client.post(
+            "/admin/api/auth/login",
+            headers={"X-Forwarded-For": f"203.0.113.{i + 10}"},
+            json={"username": "totplogin", "password": "SuperSecret!2026", "totp_code": "000000"},
+        )
+        assert bad_login.status_code == 401
+
+    blocked_login = await client.post(
+        "/admin/api/auth/login",
+        headers={"X-Forwarded-For": "203.0.113.99"},
+        json={"username": "totplogin", "password": "SuperSecret!2026", "totp_code": compute_totp_code(secret)},
+    )
+    assert blocked_login.status_code == 429
+    assert "Retry-After" in blocked_login.headers
+
 
 

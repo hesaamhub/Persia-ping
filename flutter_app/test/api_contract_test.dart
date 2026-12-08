@@ -71,25 +71,6 @@ class BackendSchemaFields {
 }
 
 class _ContractNativeBridge extends NativeBridge {
-  final RiskSignalsPayload signals;
-  final String label;
-  final NativeIntegrityResult integrity;
-
-  _ContractNativeBridge({
-    this.signals = const RiskSignalsPayload(
-      isRooted: false,
-      isEmulator: false,
-      isDebuggerAttached: false,
-      isHookingDetected: false,
-    ),
-    this.label = 'Samsung SM-S918B',
-    this.integrity = const NativeIntegrityResult(
-      available: true,
-      token: 'play-integrity-jws-token-value',
-      reason: 'ok',
-    ),
-  });
-
   @override
   Future<NativeHttpResponse?> httpRequest({
     required String method,
@@ -100,14 +81,24 @@ class _ContractNativeBridge extends NativeBridge {
       null; // Route through MockClient in tests so we inspect exact wire requests.
 
   @override
-  Future<RiskSignalsPayload> getRiskSignals() async => signals;
+  Future<RiskSignalsPayload> getRiskSignals() async =>
+      const RiskSignalsPayload(
+        isRooted: false,
+        isEmulator: false,
+        isDebuggerAttached: false,
+        isHookingDetected: false,
+      );
 
   @override
-  Future<String> getDeviceLabel() async => label;
+  Future<String> getDeviceLabel() async => 'Samsung SM-S918B';
 
   @override
   Future<NativeIntegrityResult> requestIntegrityToken(String nonce) async =>
-      integrity;
+      const NativeIntegrityResult(
+        available: true,
+        token: 'play-integrity-jws-token-value',
+        reason: 'ok',
+      );
 }
 
 class _CapturedCall {

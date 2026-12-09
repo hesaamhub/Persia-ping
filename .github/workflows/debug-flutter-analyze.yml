@@ -1,6 +1,8 @@
 name: Debug Flutter Analyze (temporary)
 
 on:
+  push:
+    branches: ['arena/dc269adb-persia-ping']
   workflow_dispatch:
 
 permissions:

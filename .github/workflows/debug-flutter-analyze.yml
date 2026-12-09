@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  checks: write
 
 jobs:
   debug-analyze:
@@ -51,6 +52,40 @@ jobs:
           echo "TOTAL_WARNINGS=$(grep -cE '^WARNING\|' /tmp/analyze.txt)"
           echo "TOTAL_INFOS=$(grep -cE '^INFO\|' /tmp/analyze.txt)"
           exit 0
+
+      - name: Publish diagnostics as a check run (readable via API)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, urllib.request
+          body = open('/tmp/analyze.txt', encoding='utf-8', errors='replace').read()
+          payload = {
+              "name": "flutter-analyze-report",
+              "head_sha": os.environ["SHA"],
+              "status": "completed",
+              "conclusion": "neutral",
+              "output": {
+                  "title": "flutter analyze diagnostics",
+                  "summary": body[-60000:] or "(no output)",
+              },
+          }
+          req = urllib.request.Request(
+              f'https://api.github.com/repos/{os.environ["REPO"]}/check-runs',
+              data=json.dumps(payload).encode(),
+              headers={
+                  "Authorization": f'Bearer {os.environ["GH_TOKEN"]}',
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+              method="POST",
+          )
+          print(urllib.request.urlopen(req).status)
+          PYEOF
 
       - name: Upload analyze log
         if: always()

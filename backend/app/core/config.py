@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     ADMIN_DOMAIN: str = "admin.example.com"
     APP_DEEP_LINK_SCHEME: str = "persiaping://payment/return"
     ALLOWED_CORS_ORIGINS: str = ""
+    # Optional override for the public base URL handed to the payment gateway.
+    # Tetra98 rejects callback/webhook hosts that are not the gateway's own
+    # registered website (422 INVALID_CALLBACK), and that host is not always the
+    # API host. Empty -> fall back to https://{API_DOMAIN}.
+    PAYMENT_BASE_URL: str = ""
     TRUSTED_PROXY_CIDRS: str = "127.0.0.1/32,::1/128"
     SHOW_NO_LOGS_CLAIM: bool = True
     SUPPORT_HANDLE: str = "@Echclub_Admin"
@@ -206,6 +211,11 @@ class Settings(BaseSettings):
         if not nets:
             return True
         return all(net.is_loopback for net in nets)
+
+    @property
+    def payment_public_base_url(self) -> str:
+        configured = self.PAYMENT_BASE_URL.strip().rstrip("/")
+        return configured or f"https://{self.API_DOMAIN}"
 
     @property
     def active_tetra98_base_url(self) -> str:

@@ -172,6 +172,15 @@ def verify_google_id_token(raw_id_token: str, settings: Settings) -> dict[str, A
             audience=settings.GOOGLE_CLIENT_ID,
         )
     except Exception as exc:
+        # Keep the client-facing message generic (never echo Google's raw error),
+        # but leave an actionable trail in the server log: "Wrong recipient",
+        # "Token used too late" and "Invalid issuer" need completely different fixes.
+        logger.warning(
+            "Google ID token rejected: %s: %s (server audience=%s)",
+            type(exc).__name__,
+            exc,
+            settings.GOOGLE_CLIENT_ID,
+        )
         raise AuthError("Invalid Google ID token") from exc
 
     issuer = info.get("iss", "")

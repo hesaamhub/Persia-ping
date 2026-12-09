@@ -5,7 +5,7 @@ import secrets
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -78,7 +78,7 @@ from app.services.provisioning import (
     ProvisioningError,
     _ensure_panel_slots,
     delete_user_account,
-    fulfill_paid_order,
+    fulfill_paid_order_idempotently,
     get_trial_settings,
     normalize_trial_settings,
     retry_failed_panel_revocations,
@@ -87,7 +87,6 @@ from app.services.security_policy import (
     enforce_admin_ip_allowlist,
     get_security_policy,
     parse_cidrs,
-    resolve_effective_max_devices,
 )
 
 router = APIRouter(prefix="/admin/api", tags=["admin"])
@@ -131,41 +130,10 @@ def _serialize_admin(admin: AdminUser) -> dict[str, Any]:
 
 
 async def _count_pending_failed_revocations(db: AsyncSession) -> int:
-    failed_logs = (
-        await db.scalars(
-            select(AuditLog)
-            .where(AuditLog.action == "panel.revoke_failed", AuditLog.target_type == "panel_account")
-            .order_by(desc(AuditLog.created_at))
-        )
-    ).all()
-    if not failed_logs:
-        return 0
-    resolved_logs = (
-        await db.scalars(
-            select(AuditLog).where(
-                AuditLog.action == "panel.revoke_retried_ok",
-                AuditLog.target_type == "panel_account",
-            )
-        )
-    ).all()
-    latest_resolved: dict[str, datetime] = {}
-    for r in resolved_logs:
-        if r.target_id and (r.target_id not in latest_resolved or r.created_at > latest_resolved[r.target_id]):
-            latest_resolved[r.target_id] = r.created_at
-
-    seen: set[str] = set()
-    pending = 0
-    for log in failed_logs:
-        acc_id = log.target_id
-        if not acc_id or acc_id in seen:
-            continue
-        if acc_id in latest_resolved and latest_resolved[acc_id] >= log.created_at:
-            continue
-        seen.add(acc_id)
-        acc = await db.get(PanelAccount, acc_id)
-        if acc and acc.status == "disabled":
-            pending += 1
-    return pending
+    total = await db.scalar(
+        select(func.count(PanelAccount.id)).where(PanelAccount.needs_revoke_retry.is_(True))
+    )
+    return int(total or 0)
 
 
 async def _build_normalized_catalog_snapshot(
@@ -728,7 +696,6 @@ async def admin_extend_user(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     now = datetime.now(timezone.utc)
-    sec_policy = await get_security_policy(db, settings)
     sub = await db.scalar(
         select(Subscription)
         .where(Subscription.user_id == user.id, Subscription.status == "active")
@@ -742,7 +709,7 @@ async def admin_extend_user(
         sub.data_limit_bytes = None
         sub.group_ids = groups
         requested_devices = body.max_devices if body.max_devices else sub.max_devices
-        sub.max_devices = resolve_effective_max_devices(requested_devices, sec_policy)
+        sub.max_devices = max(1, int(requested_devices))
     else:
         if sub:
             sub.status = "expired"
@@ -751,7 +718,7 @@ async def admin_extend_user(
             plan_id=None,
             kind="paid",
             status="active",
-            max_devices=resolve_effective_max_devices(body.max_devices or 1, sec_policy),
+            max_devices=max(1, int(body.max_devices or 1)),
             data_limit_bytes=None,
             group_ids=groups,
             starts_at=now,
@@ -880,9 +847,8 @@ async def admin_update_user_subscription(
             detail="Gaming Group 7 is strictly paid-only; extend the user to a paid plan first",
         )
 
-    sec_policy = await get_security_policy(db, settings)
     if body.max_devices is not None:
-        sub.max_devices = resolve_effective_max_devices(body.max_devices, sec_policy)
+        sub.max_devices = max(1, int(body.max_devices))
     if body.include_gaming is not None and sub.kind == "paid":
         sub.group_ids = [1, 6, 7] if body.include_gaming else [1, 6]
 
@@ -1085,7 +1051,7 @@ async def admin_create_manual_order(
     await db.refresh(order)
 
     try:
-        _, fulfilled = await fulfill_paid_order(
+        _, fulfilled = await fulfill_paid_order_idempotently(
             db=db,
             order=order,
             gateway_ref=f"manual_{order_code}",
@@ -1152,7 +1118,7 @@ async def admin_mark_order_paid(
         )
 
     try:
-        newly_fulfilled, fulfilled = await fulfill_paid_order(
+        newly_fulfilled, fulfilled = await fulfill_paid_order_idempotently(
             db=db,
             order=order,
             gateway_ref=f"admin_verify_{order.order_code}_{secrets.token_hex(3)}",
@@ -1229,6 +1195,8 @@ async def admin_update_plan(
         plan.price_toman = body.price_toman
     if body.duration_days is not None:
         plan.duration_days = body.duration_days
+    if body.max_devices is not None:
+        plan.max_devices = body.max_devices
     if body.is_active is not None:
         plan.is_active = body.is_active
 
@@ -1239,11 +1207,21 @@ async def admin_update_plan(
             action="admin.plan_updated",
             target_type="plan",
             target_id=plan.id,
-            metadata_json={"price_toman": plan.price_toman, "is_active": plan.is_active},
+            metadata_json={
+                "price_toman": plan.price_toman,
+                "max_devices": plan.max_devices,
+                "is_active": plan.is_active,
+            },
         )
     )
     await db.commit()
-    return {"id": plan.id, "price_toman": plan.price_toman, "name_fa": plan.name_fa, "name_en": plan.name_en}
+    return {
+        "id": plan.id,
+        "price_toman": plan.price_toman,
+        "max_devices": plan.max_devices,
+        "name_fa": plan.name_fa,
+        "name_en": plan.name_en,
+    }
 
 
 @router.get("/settings/trial")
@@ -1481,14 +1459,24 @@ async def admin_preview_normalizer(
 @router.get("/audit-logs")
 async def admin_audit_logs(
     q: Optional[str] = Query(default=None, max_length=120),
+    before_id: Optional[str] = Query(default=None, max_length=64),
     limit: int = Query(default=100, ge=1, le=500),
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
     _ = admin
-    stmt = select(AuditLog).order_by(desc(AuditLog.created_at)).limit(limit)
+    stmt = select(AuditLog).order_by(desc(AuditLog.created_at), desc(AuditLog.id)).limit(limit)
     if q:
         stmt = stmt.where(AuditLog.action.ilike(f"%{q.strip()}%"))
+    if before_id:
+        cursor = await db.get(AuditLog, before_id.strip())
+        if cursor is not None:
+            stmt = stmt.where(
+                or_(
+                    AuditLog.created_at < cursor.created_at,
+                    (AuditLog.created_at == cursor.created_at) & (AuditLog.id < cursor.id),
+                )
+            )
     rows = (await db.scalars(stmt)).all()
     return [
         {
@@ -1526,8 +1514,7 @@ async def admin_create_user(
     await db.flush()
 
     sub_payload = None
-    sec_policy = await get_security_policy(db, settings)
-    effective_max_devices = resolve_effective_max_devices(body.max_devices, sec_policy)
+    effective_max_devices = max(1, int(body.max_devices))
     if body.days > 0:
         now = datetime.now(timezone.utc)
         groups = [1, 6, 7] if body.include_gaming else [1, 6]
@@ -1904,7 +1891,7 @@ async def admin_retry_panel_revocations(
     panel_client: PanelClient = Depends(get_panel_client),
 ) -> dict[str, Any]:
     _require_roles(admin, "operations")
-    summary = await retry_failed_panel_revocations(db=db, panel_client=panel_client)
+    summary = await retry_failed_panel_revocations(db=db, panel_client=panel_client, force_due=True)
     db.add(
         AuditLog(
             actor_type="admin",
@@ -2129,7 +2116,6 @@ async def admin_update_security_policy(
             target_id="security_policy",
             metadata_json={
                 "play_integrity_enforce": payload["play_integrity_enforce"],
-                "max_devices_per_account": payload["max_devices_per_account"],
                 "admin_session_ttl_minutes": payload["admin_session_ttl_minutes"],
                 "rate_limit_login_per_5m": payload["rate_limit_login_per_5m"],
                 "block_disposable_emails": payload["block_disposable_emails"],
@@ -2222,3 +2208,26 @@ async def admin_update_operator(
     )
     await db.commit()
     return _serialize_admin(op)
+
+
+# -------------------- Admin Operational Health --------------------
+
+@router.get("/health")
+async def admin_health(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+) -> dict[str, Any]:
+    _ = admin
+    db_ok = False
+    try:
+        await db.execute(select(1))
+        db_ok = True
+    except Exception:
+        db_ok = False
+
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "database": "ok" if db_ok else "error",
+        "upstream_circuit": panel_client.circuit_state,
+    }

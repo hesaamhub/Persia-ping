@@ -14,7 +14,6 @@ def default_security_policy(settings: Settings) -> dict[str, Any]:
     return {
         "enforce_admin_2fa": True,  # Immutable security invariant (always true)
         "play_integrity_enforce": bool(settings.PLAY_INTEGRITY_ENFORCE),
-        "max_devices_per_account": 2,
         "admin_session_ttl_minutes": int(settings.JWT_ACCESS_TTL_MINUTES),
         "rate_limit_login_per_5m": 10,
         "block_disposable_emails": True,
@@ -29,20 +28,10 @@ async def get_security_policy(db: AsyncSession, settings: Settings) -> dict[str,
         merged = {**base, **row.value_json}
         # Mandatory TOTP 2FA can never be weakened via database settings
         merged["enforce_admin_2fa"] = True
+        # Legacy global device clamp is retired; plan.max_devices is authoritative
+        merged.pop("max_devices_per_account", None)
         return merged
     return base
-
-
-def get_policy_max_devices(policy: dict[str, Any], default: int = 2) -> int:
-    raw = policy.get("max_devices_per_account", default)
-    try:
-        return max(1, int(raw))
-    except (TypeError, ValueError):
-        return max(1, int(default))
-
-
-def resolve_effective_max_devices(requested: int, policy: dict[str, Any]) -> int:
-    return min(max(1, int(requested)), get_policy_max_devices(policy))
 
 
 def parse_cidrs(cidrs_csv: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:

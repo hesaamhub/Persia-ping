@@ -1607,7 +1607,10 @@
       var durIn = el('input', { type: 'number', value: '30', min: '1', max: '365', required: true });
       var devIn = el('select', null, [
         el('option', { value: '1', text: '1 User (1 slot)' }),
-        el('option', { value: '2', text: '2 Users (2 slots)' })
+        el('option', { value: '2', text: '2 Users (2 slots)' }),
+        el('option', { value: '3', text: '3 Users (3 slots)' }),
+        el('option', { value: '4', text: '4 Users (4 slots)' }),
+        el('option', { value: '5', text: '5 Users (5 slots)' })
       ]);
       var priceIn = el('input', { type: 'number', value: '180000', min: '1000', required: true });
 
@@ -1642,7 +1645,7 @@
           el('div', { className: 'field' }, [el('label', { text: 'Name (EN)' }), nameEnIn]),
           el('div', { className: 'field' }, [el('label', { text: 'Name (FA)' }), nameFaIn]),
           el('div', { className: 'field' }, [el('label', { text: 'Duration (Days)' }), durIn]),
-          el('div', { className: 'field' }, [el('label', { text: 'User Tier' }), devIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Device Slots' }), devIn]),
           el('div', { className: 'field' }, [el('label', { text: 'Price (Toman)' }), priceIn])
         ]),
         el('div', { className: 'row-gap' }, [
@@ -1655,7 +1658,7 @@
       el('div', { className: 'card-head' }, [
         el('div', null, [
           el('h2', { className: 'card-title', text: 'Unlimited Plans (Toman)' }),
-          el('p', { className: 'card-desc', text: '1-User & 2-User plans · All server groups [1, 6, 7] · Tetra98 settlement' })
+          el('p', { className: 'card-desc', text: 'Per-plan device slots (authoritative) · All server groups [1, 6, 7] · Tetra98 settlement' })
         ]),
         canFinance
           ? el('button', {
@@ -1677,12 +1680,23 @@
             null,
             plans.map(function (p) {
               var priceEdit = el('input', { type: 'number', value: String(p.price_toman), min: '1000', disabled: !canFinance });
+              var devEdit = el(
+                'select',
+                { disabled: !canFinance, 'aria-label': 'Max devices for ' + p.name_en },
+                [1, 2, 3, 4, 5].map(function (n) {
+                  return el('option', {
+                    value: String(n),
+                    text: n + (n === 1 ? ' Slot' : ' Slots'),
+                    selected: Number(p.max_devices) === n
+                  });
+                })
+              );
               return el('div', { className: 'plan-row' }, [
                 el('div', { className: 'row-between' }, [
                   el('div', null, [
                     el('div', { className: 'cell-primary', text: p.name_en }),
                     el('div', { className: 'cell-sub' }, [
-                      p.duration_days + 'd · ' + p.max_devices + (p.max_devices === 1 ? ' User · ' : ' Users · '),
+                      p.duration_days + 'd · ' + p.max_devices + (p.max_devices === 1 ? ' Slot · ' : ' Slots · '),
                       el('span', { dir: 'rtl', text: p.name_fa })
                     ])
                   ]),
@@ -1693,18 +1707,22 @@
                 ]),
                 el('div', { className: 'row-gap' }, [
                   el('div', { className: 'flex-1' }, priceEdit),
+                  el('div', null, devEdit),
                   canFinance
                     ? el('button', {
                         type: 'button',
                         className: 'btn btn-primary btn-sm',
-                        text: 'Save Price',
+                        text: 'Save Plan',
                         onClick: async function () {
                           try {
                             await api('/plans/' + encodeURIComponent(p.id), {
                               method: 'PUT',
-                              body: { price_toman: Number(priceEdit.value) }
+                              body: {
+                                price_toman: Number(priceEdit.value),
+                                max_devices: Number(devEdit.value)
+                              }
                             });
-                            showToast('Updated price for ' + p.name_en, 'ok');
+                            showToast('Updated plan ' + p.name_en, 'ok');
                             renderActiveTab();
                           } catch (err) {
                             showToast(err.message, 'err');
@@ -2601,7 +2619,6 @@
 
     var piChk = el('input', { type: 'checkbox', checked: Boolean(policy.play_integrity_enforce), disabled: !isSuper });
     var dispChk = el('input', { type: 'checkbox', checked: Boolean(policy.block_disposable_emails), disabled: !isSuper });
-    var maxDevIn = el('input', { type: 'number', value: String(policy.max_devices_per_account || 2), min: '1', max: '5', disabled: !isSuper });
     var ttlIn = el('input', { type: 'number', value: String(policy.admin_session_ttl_minutes || 30), min: '5', max: '240', disabled: !isSuper });
     var rateIn = el('input', { type: 'number', value: String(policy.rate_limit_login_per_5m || 10), min: '3', max: '100', disabled: !isSuper });
     var cidrsIn = el('input', { type: 'text', value: policy.allowed_admin_cidrs || '', placeholder: 'Optional comma-separated CIDRs (e.g. 203.0.113.0/24)', disabled: !isSuper });
@@ -2615,7 +2632,6 @@
             method: 'PUT',
             body: {
               play_integrity_enforce: piChk.checked,
-              max_devices_per_account: Number(maxDevIn.value),
               admin_session_ttl_minutes: Number(ttlIn.value),
               rate_limit_login_per_5m: Number(rateIn.value),
               block_disposable_emails: dispChk.checked,
@@ -2631,10 +2647,9 @@
     }, [
       el('div', null, [
         el('h2', { className: 'card-title', text: 'Security Policy & Rate Limits' }),
-        el('p', { className: 'card-desc', text: 'Super Admin editable · Server enforces mandatory 2FA regardless of payload' })
+        el('p', { className: 'card-desc', text: 'Super Admin editable · Server enforces mandatory 2FA · Device slots are configured per Plan' })
       ]),
-      el('div', { className: 'form-grid-3' }, [
-        el('div', { className: 'field' }, [el('label', { text: 'Max Devices / Account' }), maxDevIn]),
+      el('div', { className: 'form-grid' }, [
         el('div', { className: 'field' }, [el('label', { text: 'Admin Session TTL (min)' }), ttlIn]),
         el('div', { className: 'field' }, [el('label', { text: 'Login Rate Limit / 5m' }), rateIn])
       ]),

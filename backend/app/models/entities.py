@@ -7,6 +7,7 @@ from typing import Any, Optional
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -112,11 +113,16 @@ class Plan(Base):
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
+    __table_args__ = (
+        Index("ix_subscriptions_status_expires_at", "status", "expires_at"),
+        CheckConstraint("kind IN ('trial', 'free', 'paid')", name="ck_subscriptions_kind"),
+        CheckConstraint("status IN ('active', 'expired', 'revoked')", name="ck_subscriptions_status"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     plan_id: Mapped[Optional[str]] = mapped_column(ForeignKey("plans.id", ondelete="SET NULL"), nullable=True)
-    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # trial | paid
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # trial | free | paid
     status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)  # active | expired | revoked
     max_devices: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     data_limit_bytes: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
@@ -133,6 +139,8 @@ class PanelAccount(Base):
     __tablename__ = "panel_accounts"
     __table_args__ = (
         UniqueConstraint("user_id", "slot_index", name="uq_panel_accounts_user_slot"),
+        Index("ix_panel_accounts_revoke_retry", "needs_revoke_retry", "revoke_retry_after"),
+        CheckConstraint("status IN ('active', 'disabled', 'deleted')", name="ck_panel_accounts_status"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -147,6 +155,10 @@ class PanelAccount(Base):
     expires_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     last_rebound_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)  # active | disabled | deleted
+    needs_revoke_retry: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    revoke_retry_operation: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
+    revoke_retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    revoke_retry_after: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -155,11 +167,16 @@ class PanelAccount(Base):
 
 class Order(Base):
     __tablename__ = "orders"
+    __table_args__ = (
+        UniqueConstraint("user_id", "idempotency_key", name="uq_orders_user_idempotency_key"),
+        CheckConstraint("status IN ('pending', 'paid', 'expired', 'failed', 'cancelled')", name="ck_orders_status"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     order_code: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     plan_id: Mapped[str] = mapped_column(ForeignKey("plans.id", ondelete="RESTRICT"), nullable=False)
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     amount_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
     amount_rial: Mapped[int] = mapped_column(BigInteger, nullable=False)
     promo_code_id: Mapped[Optional[str]] = mapped_column(ForeignKey("promo_codes.id", ondelete="SET NULL"), nullable=True)
@@ -313,6 +330,9 @@ class ServerNode(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_log"
+    __table_args__ = (
+        Index("ix_audit_log_action_created_at", "action", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
     actor_type: Mapped[str] = mapped_column(String(16), nullable=False)  # admin | system | user

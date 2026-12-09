@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +25,6 @@ from app.models import (
 )
 from app.services.auth_service import FieldEncryptor
 from app.services.panel_client import PanelClient
-from app.services.security_policy import get_security_policy, resolve_effective_max_devices
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +37,8 @@ POST_TRIAL_DAILY_MB_DEFAULT = 100
 POST_TRIAL_ACTIVE_WINDOW_DAYS = 3650
 TRIAL_ALLOWED_GROUPS = [1, 6]  # Global+ (1) and Iran Gateway (6) ONLY; Gaming (7) is paid-only!
 SLOT_REBIND_COOLDOWN_HOURS = 24
+REVOKE_RETRY_BASE_SECONDS = 300
+REVOKE_RETRY_MAX_SECONDS = 3600
 MIB = 1024 * 1024
 
 
@@ -112,6 +113,42 @@ async def get_trial_settings(db: AsyncSession, settings: Settings) -> dict[str, 
     )
 
 
+async def resolve_account_device_limit(
+    db: AsyncSession,
+    user_id: str,
+    now: Optional[datetime] = None,
+) -> tuple[int, Optional[Subscription]]:
+    """
+    Single source of truth for an account's device cap.
+    Uses the active unexpired Subscription's `max_devices` directly (set from Plan.max_devices
+    or 1 for trial/free), defaulting to 1 before a plan is active.
+    """
+    ts = now or datetime.now(timezone.utc)
+    active_sub = await db.scalar(
+        select(Subscription)
+        .where(
+            Subscription.user_id == user_id,
+            Subscription.status == "active",
+            Subscription.expires_at > ts,
+        )
+        .order_by(Subscription.expires_at.desc())
+    )
+    if active_sub:
+        return max(1, int(active_sub.max_devices)), active_sub
+    return 1, None
+
+
+async def count_active_user_devices(db: AsyncSession, user_id: str) -> int:
+    """Count non-revoked registered devices for an account consistently across login, bind, and /v1/me."""
+    total = await db.scalar(
+        select(func.count(Device.id)).where(
+            Device.user_id == user_id,
+            Device.is_revoked.is_(False),
+        )
+    )
+    return int(total or 0)
+
+
 async def claim_free_trial(
     *,
     db: AsyncSession,
@@ -161,7 +198,8 @@ async def claim_free_trial(
     trial_days = int(trial_cfg["trial_days"])
     trial_daily_mb = int(trial_cfg["trial_daily_mb"])
     post_trial_daily_mb = int(trial_cfg["post_trial_daily_mb"])
-    data_limit_bytes = trial_days * trial_daily_mb * MIB
+    # Daily quota (1 GiB/day by default) enforced with panel daily traffic reset strategy
+    data_limit_bytes = trial_daily_mb * MIB
     group_ids = validate_trial_group_ids(trial_cfg.get("trial_group_ids", TRIAL_ALLOWED_GROUPS))
     expires_at = now + timedelta(days=trial_days)
 
@@ -177,15 +215,12 @@ async def claim_free_trial(
         await db.rollback()
         raise ProvisioningError("Free trial has already been claimed", status_code=409, code="TRIAL_ALREADY_CLAIMED") from exc
 
-    sec_policy = await get_security_policy(db, settings)
-    effective_trial_devices = resolve_effective_max_devices(1, sec_policy)
-
     sub = Subscription(
         user_id=user.id,
         plan_id=None,
         kind="trial",
         status="active",
-        max_devices=effective_trial_devices,
+        max_devices=1,
         data_limit_bytes=data_limit_bytes,
         group_ids=group_ids,
         starts_at=now,
@@ -215,6 +250,7 @@ async def claim_free_trial(
                 "trial_daily_mb": trial_daily_mb,
                 "post_trial_daily_mb": post_trial_daily_mb,
                 "data_limit_bytes": data_limit_bytes,
+                "traffic_resets_daily": True,
                 "group_ids": group_ids,
             },
         )
@@ -224,16 +260,72 @@ async def claim_free_trial(
     return sub
 
 
+async def _refresh_bound_account_subscription_url(
+    *,
+    acc: PanelAccount,
+    sub: Subscription,
+    panel_client: PanelClient,
+    encryptor: FieldEncryptor,
+) -> None:
+    """
+    Refresh the panel subscription URL after a slot unbind/revoke so the newly bound
+    device receives fresh, active credentials rather than a revoked subscription token.
+    """
+    reset_daily = sub.kind in ("trial", "free")
+    try:
+        panel_resp = await panel_client.modify_user(
+            username=acc.panel_username,
+            data_limit_bytes=sub.data_limit_bytes,
+            expire=sub.expires_at,
+            group_ids=list(sub.group_ids),
+            status="active",
+            reset_daily=reset_daily,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Panel credential refresh failed during device bind for panel_username=%s (%s)",
+            acc.panel_username,
+            type(exc).__name__,
+        )
+        raise ProvisioningError(
+            "Unable to refresh connection credentials for this device slot. Please try again shortly.",
+            status_code=503,
+            code="PANEL_REFRESH_FAILED",
+        ) from exc
+
+    sub_url = str(panel_resp.get("subscription_url", "") or "").strip()
+    if not sub_url:
+        logger.warning(
+            "Panel credential refresh returned empty subscription_url for panel_username=%s",
+            acc.panel_username,
+        )
+        raise ProvisioningError(
+            "Unable to refresh connection credentials for this device slot. Please try again shortly.",
+            status_code=503,
+            code="PANEL_REFRESH_FAILED",
+        )
+
+    acc.encrypted_sub_url = encryptor.encrypt(sub_url)
+    acc.subscription_id = sub.id
+    acc.group_ids = list(sub.group_ids)
+    acc.data_limit_bytes = sub.data_limit_bytes
+    acc.expires_at = sub.expires_at
+    acc.status = "active"
+
+
 async def bind_device_slot(
     *,
     db: AsyncSession,
     user: User,
     device: Device,
+    panel_client: PanelClient,
+    settings: Settings,
 ) -> PanelAccount:
     """
     Explicit, idempotent device-slot binding (moved out of GET /v1/servers).
     Uses row-level locking on PanelAccount so concurrent bind calls cannot
-    claim the same slot. Enforces 24h cooldown after slot unbinding.
+    claim the same slot. Enforces 24h cooldown after slot unbinding and refreshes
+    the panel subscription URL so a re-bound slot never serves a revoked token.
     """
     now = datetime.now(timezone.utc)
     sub = await db.scalar(
@@ -248,6 +340,8 @@ async def bind_device_slot(
     if not sub:
         raise ProvisioningError("Active subscription required", status_code=403, code="SUBSCRIPTION_REQUIRED")
 
+    encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
+
     already_bound = await db.scalar(
         select(PanelAccount)
         .where(
@@ -258,9 +352,25 @@ async def bind_device_slot(
         .with_for_update()
     )
     if already_bound:
+        dirty = False
+        if not already_bound.encrypted_sub_url:
+            try:
+                await _refresh_bound_account_subscription_url(
+                    acc=already_bound,
+                    sub=sub,
+                    panel_client=panel_client,
+                    encryptor=encryptor,
+                )
+            except ProvisioningError:
+                await db.rollback()
+                raise
+            dirty = True
         if device.slot_index != already_bound.slot_index:
             device.slot_index = already_bound.slot_index
+            dirty = True
+        if dirty:
             await db.commit()
+            await db.refresh(already_bound)
         return already_bound
 
     unbound_candidates = list(
@@ -288,6 +398,16 @@ async def bind_device_slot(
             if min_retry_after is None or remaining < min_retry_after:
                 min_retry_after = remaining
             continue
+        try:
+            await _refresh_bound_account_subscription_url(
+                acc=candidate,
+                sub=sub,
+                panel_client=panel_client,
+                encryptor=encryptor,
+            )
+        except ProvisioningError:
+            await db.rollback()
+            raise
         candidate.device_id = device.id
         device.slot_index = candidate.slot_index
         device.slot_bound_at = now
@@ -334,8 +454,8 @@ async def _ensure_panel_slots(
         ).all()
     )
     by_slot = {acc.slot_index: acc for acc in existing_accounts}
-    sec_policy = await get_security_policy(db, settings)
-    effective_max_devices = resolve_effective_max_devices(sub.max_devices, sec_policy)
+    effective_max_devices = max(1, int(sub.max_devices))
+    reset_daily = sub.kind in ("trial", "free")
     now = datetime.now(timezone.utc)
     result: list[PanelAccount] = []
 
@@ -348,6 +468,7 @@ async def _ensure_panel_slots(
                 data_limit_bytes=sub.data_limit_bytes,
                 expire=sub.expires_at,
                 group_ids=list(sub.group_ids),
+                reset_daily=reset_daily,
             )
             sub_url = str(panel_resp.get("subscription_url", ""))
             acc = PanelAccount(
@@ -371,6 +492,7 @@ async def _ensure_panel_slots(
                 expire=sub.expires_at,
                 group_ids=list(sub.group_ids),
                 status="active",
+                reset_daily=reset_daily,
             )
             sub_url = str(panel_resp.get("subscription_url", ""))
             if sub_url:
@@ -380,6 +502,9 @@ async def _ensure_panel_slots(
             acc.data_limit_bytes = sub.data_limit_bytes
             acc.expires_at = sub.expires_at
             acc.status = "active"
+            acc.needs_revoke_retry = False
+            acc.revoke_retry_operation = None
+            acc.revoke_retry_after = None
         result.append(acc)
 
     # Bind current device to an available slot if not already bound
@@ -450,8 +575,7 @@ async def fulfill_paid_order_idempotently(
     if not plan or not user:
         raise ProvisioningError("Order references missing plan or user", status_code=404)
 
-    sec_policy = await get_security_policy(db, settings)
-    effective_max_devices = resolve_effective_max_devices(plan.max_devices, sec_policy)
+    effective_max_devices = max(1, int(plan.max_devices))
     total_duration_days = int(plan.duration_days) + max(0, int(getattr(locked_order, "bonus_days", 0) or 0))
 
     now = datetime.now(timezone.utc)
@@ -531,10 +655,7 @@ async def fulfill_paid_order_idempotently(
     if active_sub and active_sub.kind == "paid":
         new_expiry = active_sub.expires_at + timedelta(days=total_duration_days)
         active_sub.plan_id = plan.id
-        active_sub.max_devices = resolve_effective_max_devices(
-            max(active_sub.max_devices, effective_max_devices),
-            sec_policy,
-        )
+        active_sub.max_devices = max(active_sub.max_devices, effective_max_devices)
         active_sub.data_limit_bytes = plan.data_limit_bytes  # None = unlimited
         active_sub.group_ids = list(plan.group_ids)  # [1, 6, 7]
         active_sub.expires_at = new_expiry
@@ -650,12 +771,20 @@ async def remove_device_slot(
     if bound_account:
         bound_account.device_id = None
         bound_account.last_rebound_at = now
+        # Always clear cached subscription URL immediately on slot unbind so the revoked token is never reused
+        bound_account.encrypted_sub_url = None
         try:
             await panel_client.revoke_user_subscription(bound_account.panel_username)
+            bound_account.needs_revoke_retry = False
+            bound_account.revoke_retry_operation = None
+            bound_account.revoke_retry_after = None
         except Exception as exc:
-            # Fail closed locally and record for background/admin retry (never log URLs)
+            # Fail closed locally and record on PanelAccount for indexed background/admin retry (never log URLs)
             bound_account.status = "disabled"
-            bound_account.encrypted_sub_url = None
+            bound_account.needs_revoke_retry = True
+            bound_account.revoke_retry_operation = "revoke_sub"
+            bound_account.revoke_retry_count = 0
+            bound_account.revoke_retry_after = now
             logger.warning(
                 "Panel subscription revoke failed for panel_username=%s (%s); marked disabled for retry",
                 bound_account.panel_username,
@@ -698,8 +827,8 @@ async def delete_user_account(
     """
     Purge user PII, revoke all sessions/devices, and delete all upstream panel users.
     Preserves only hashed entries in trial_claims to prevent trial abuse after deletion.
-    If upstream deletion fails for any panel account, marks it `disabled` and records
-    `panel.revoke_failed` for retry instead of silently swallowing the failure.
+    If upstream deletion fails for any panel account, marks it `disabled` with
+    `needs_revoke_retry=True` for indexed retry instead of silently swallowing the failure.
     """
     now = datetime.now(timezone.utc)
 
@@ -717,8 +846,15 @@ async def delete_user_account(
         try:
             await panel_client.delete_user(acc.panel_username)
             acc.status = "deleted"
+            acc.needs_revoke_retry = False
+            acc.revoke_retry_operation = None
+            acc.revoke_retry_after = None
         except Exception as exc:
             acc.status = "disabled"
+            acc.needs_revoke_retry = True
+            acc.revoke_retry_operation = "delete_user"
+            acc.revoke_retry_count = 0
+            acc.revoke_retry_after = now
             logger.warning(
                 "Panel user delete failed for panel_username=%s (%s); marked disabled for retry",
                 acc.panel_username,
@@ -780,58 +916,48 @@ async def retry_failed_panel_revocations(
     *,
     db: AsyncSession,
     panel_client: PanelClient,
+    force_due: bool = False,
 ) -> dict[str, int]:
     """
-    Idempotently retry upstream panel revocations/deletions recorded in `panel.revoke_failed`
-    for PanelAccounts still marked `disabled`.
+    Idempotently retry upstream panel revocations/deletions using the indexed
+    `PanelAccount.needs_revoke_retry` state columns with bounded exponential backoff.
+    Never scans `audit_log`.
     """
-    failed_logs = (
-        await db.scalars(
-            select(AuditLog)
-            .where(AuditLog.action == "panel.revoke_failed", AuditLog.target_type == "panel_account")
-            .order_by(AuditLog.created_at.desc())
-        )
-    ).all()
-    resolved_logs = (
-        await db.scalars(
-            select(AuditLog).where(
-                AuditLog.action == "panel.revoke_retried_ok",
-                AuditLog.target_type == "panel_account",
+    now = datetime.now(timezone.utc)
+    stmt = select(PanelAccount).where(PanelAccount.needs_revoke_retry.is_(True))
+    if not force_due:
+        stmt = stmt.where(
+            or_(
+                PanelAccount.revoke_retry_after.is_(None),
+                PanelAccount.revoke_retry_after <= now,
             )
         )
-    ).all()
+    stmt = stmt.order_by(PanelAccount.revoke_retry_after.asc())
+    pending_accounts = list((await db.scalars(stmt)).all())
 
-    latest_resolved_at: dict[str, datetime] = {}
-    for r in resolved_logs:
-        if r.target_id and (r.target_id not in latest_resolved_at or r.created_at > latest_resolved_at[r.target_id]):
-            latest_resolved_at[r.target_id] = r.created_at
-
-    seen_ids: set[str] = set()
     attempted = 0
     succeeded = 0
     still_failing = 0
 
-    for log in failed_logs:
-        acc_id = log.target_id
-        if not acc_id or acc_id in seen_ids:
-            continue
-        if acc_id in latest_resolved_at and latest_resolved_at[acc_id] >= log.created_at:
-            continue
-        seen_ids.add(acc_id)
-
-        acc = await db.get(PanelAccount, acc_id)
-        if not acc or acc.status != "disabled":
+    for acc in pending_accounts:
+        if acc.status == "deleted":
+            acc.needs_revoke_retry = False
+            acc.revoke_retry_operation = None
+            acc.revoke_retry_after = None
             continue
 
-        operation = str((log.metadata_json or {}).get("operation", "revoke_sub"))
+        operation = str(acc.revoke_retry_operation or "revoke_sub")
         attempted += 1
         try:
             if operation == "delete_user":
                 await panel_client.delete_user(acc.panel_username)
                 acc.status = "deleted"
-                acc.encrypted_sub_url = None
             else:
                 await panel_client.revoke_user_subscription(acc.panel_username)
+            acc.encrypted_sub_url = None
+            acc.needs_revoke_retry = False
+            acc.revoke_retry_operation = None
+            acc.revoke_retry_after = None
             succeeded += 1
             db.add(
                 AuditLog(
@@ -843,19 +969,29 @@ async def retry_failed_panel_revocations(
                     metadata_json={
                         "panel_username": acc.panel_username,
                         "operation": operation,
+                        "attempts": int(acc.revoke_retry_count or 0) + 1,
                     },
                 )
             )
         except Exception as exc:
             still_failing += 1
+            next_count = int(acc.revoke_retry_count or 0) + 1
+            acc.revoke_retry_count = next_count
+            backoff_seconds = min(
+                REVOKE_RETRY_MAX_SECONDS,
+                REVOKE_RETRY_BASE_SECONDS * (2 ** (next_count - 1)),
+            )
+            acc.revoke_retry_after = now + timedelta(seconds=backoff_seconds)
             logger.warning(
-                "Retry of panel %s failed for panel_username=%s (%s)",
+                "Retry #%d of panel %s failed for panel_username=%s (%s); next retry in %ds",
+                next_count,
                 operation,
                 acc.panel_username,
                 type(exc).__name__,
+                backoff_seconds,
             )
 
-    if attempted > 0:
+    if pending_accounts:
         await db.commit()
     return {"attempted": attempted, "succeeded": succeeded, "failed": still_failing}
 
@@ -909,6 +1045,7 @@ async def transition_trial_to_free_allowance(
                 expire=free_expires_at,
                 group_ids=list(free_groups),
                 status="active",
+                reset_daily=True,
             )
         except Exception as exc:
             logger.warning(
@@ -1016,6 +1153,7 @@ async def expire_stale_subscriptions(
                         expire=acc.expires_at,
                         group_ids=list(acc.group_ids),
                         status="disabled",
+                        reset_daily=(sub.kind in ("trial", "free")),
                     )
                 except Exception as exc:
                     logger.warning(

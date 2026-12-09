@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     # Google Sign-In & Android Play Integrity
     GOOGLE_CLIENT_ID: str = ""
     ANDROID_PACKAGE_NAME: str = "com.persiaping.app"
-    PLAY_INTEGRITY_ENFORCE: bool = True
+    PLAY_INTEGRITY_ENFORCE: bool = False
     GOOGLE_PLAY_INTEGRITY_CREDENTIALS_JSON: str = ""
 
     # SMTP Email OTP

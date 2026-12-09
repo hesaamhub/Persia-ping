@@ -90,6 +90,7 @@ class CreateOrderRequest(BaseModel):
 
     plan_id: str = Field(min_length=1, max_length=64)
     discount_code: Optional[str] = Field(default=None, min_length=3, max_length=32)
+    client_order_id: Optional[str] = Field(default=None, min_length=4, max_length=128)
 
 
 class OrderResponse(BaseModel):
@@ -202,6 +203,7 @@ class AdminPlanUpdateRequest(BaseModel):
     name_en: Optional[str] = Field(default=None, min_length=2, max_length=120)
     price_toman: Optional[int] = Field(default=None, ge=1000, le=50_000_000)
     duration_days: Optional[int] = Field(default=None, ge=1, le=365)
+    max_devices: Optional[int] = Field(default=None, ge=1, le=5)
     is_active: Optional[bool] = None
 
 
@@ -321,8 +323,7 @@ class AdminRemoteConfigUpdate(BaseModel):
 class AdminSecurityPolicyUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    play_integrity_enforce: bool = True
-    max_devices_per_account: int = Field(default=2, ge=1, le=5)
+    play_integrity_enforce: bool = False
     admin_session_ttl_minutes: int = Field(default=30, ge=5, le=240)
     rate_limit_login_per_5m: int = Field(default=10, ge=3, le=100)
     block_disposable_emails: bool = True

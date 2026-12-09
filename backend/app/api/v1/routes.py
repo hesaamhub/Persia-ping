@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -91,13 +92,15 @@ from app.services.provisioning import (
     ProvisioningError,
     bind_device_slot,
     claim_free_trial,
+    count_active_user_devices,
     delete_user_account,
     fulfill_paid_order_idempotently,
     get_trial_settings,
     remove_device_slot,
+    resolve_account_device_limit,
     transition_trial_to_free_allowance,
 )
-from app.services.security_policy import get_policy_max_devices, get_security_policy
+from app.services.security_policy import get_security_policy
 from app.services.tetra98_crypto import (
     validate_tetra98_settlement,
     verify_tetra98_webhook_signature,
@@ -111,6 +114,29 @@ def _handle_rate_limit(exc: RateLimitExceeded) -> HTTPException:
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         detail="Too many requests. Please try again later.",
         headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+async def _is_email_otp_enabled(db: AsyncSession, settings: Settings) -> bool:
+    remote_row = await db.get(AppSetting, "remote_config")
+    remote = remote_row.value_json if remote_row and isinstance(remote_row.value_json, dict) else {}
+    return bool(remote.get("email_otp_enabled", settings.EMAIL_OTP_ENABLED))
+
+
+def _serialize_order(order: Order) -> OrderResponse:
+    return OrderResponse(
+        id=order.id,
+        order_code=order.order_code,
+        plan_id=order.plan_id,
+        amount_toman=order.amount_toman,
+        amount_rial=order.amount_rial,
+        discount_toman=order.discount_toman,
+        bonus_days=order.bonus_days,
+        currency=order.currency,
+        status=order.status,
+        payment_url=order.payment_url,
+        expires_at=order.expires_at,
+        paid_at=order.paid_at,
     )
 
 
@@ -137,17 +163,8 @@ async def _upsert_device_and_issue_tokens(
         select(Device).where(Device.user_id == user.id, Device.device_id_hash == device_hash)
     )
     if device is None or device.is_revoked:
-        sec_policy = await get_security_policy(db, settings)
-        limit = get_policy_max_devices(sec_policy)
-        active_devices = (
-            await db.scalars(
-                select(Device).where(
-                    Device.user_id == user.id,
-                    Device.is_revoked.is_(False),
-                )
-            )
-        ).all()
-        active_count = len(active_devices)
+        limit, _ = await resolve_account_device_limit(db, user.id, now=now)
+        active_count = await count_active_user_devices(db, user.id)
         if active_count >= limit:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -375,6 +392,15 @@ async def auth_email_request(
     limiter: RateLimiter = Depends(get_rate_limiter),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    if not await _is_email_otp_enabled(db, settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "EMAIL_OTP_DISABLED",
+                "message": "Email OTP sign-in is currently disabled. Please sign in with Google.",
+            },
+        )
+
     sec_policy = await get_security_policy(db, settings)
     email = normalize_email(str(body.email))
     if bool(sec_policy.get("block_disposable_emails", True)) and is_disposable_email(email):
@@ -421,6 +447,15 @@ async def auth_email_verify(
     verifier: Optional[PlayIntegrityVerifier] = Depends(get_integrity_verifier),
     settings: Settings = Depends(get_settings),
 ) -> AuthTokenResponse:
+    if not await _is_email_otp_enabled(db, settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "EMAIL_OTP_DISABLED",
+                "message": "Email OTP sign-in is currently disabled. Please sign in with Google.",
+            },
+        )
+
     sec_policy = await get_security_policy(db, settings)
     login_limit = max(3, int(sec_policy.get("rate_limit_login_per_5m", 10)))
 
@@ -640,9 +675,7 @@ async def get_me(
         await db.refresh(sub)
 
     sub_payload: Optional[dict[str, Any]] = None
-    max_devices = 0
     if sub and sub.expires_at > now:
-        max_devices = sub.max_devices
         days_left = max(0, int((sub.expires_at - now).total_seconds() // 86400))
         used_traffic_bytes = 0
         # Best-effort live traffic usage for trial/free accounts (without exposing panel username or URL)
@@ -688,6 +721,7 @@ async def get_me(
             "expires_at": sub.expires_at.isoformat(),
             "is_unlimited": sub.data_limit_bytes is None,
             "data_limit_bytes": sub.data_limit_bytes,
+            "traffic_resets_daily": sub.kind in ("trial", "free"),
             "daily_limit_mb": daily_limit_mb,
             "trial_days": int(trial_cfg["trial_days"]) if sub.kind in ("trial", "free") else None,
             "trial_daily_mb": int(trial_cfg["trial_daily_mb"]) if sub.kind in ("trial", "free") else None,
@@ -710,15 +744,9 @@ async def get_me(
         and sub_payload is None
     )
 
-    active_devices = (
-        await db.scalars(
-            select(Device).where(
-                Device.user_id == auth.user.id,
-                Device.is_revoked.is_(False),
-                Device.slot_index.is_not(None),
-            )
-        )
-    ).all()
+    # Use the same single source of truth as login & slot binding
+    max_devices, _ = await resolve_account_device_limit(db, auth.user.id, now=now)
+    devices_used = await count_active_user_devices(db, auth.user.id)
 
     support_row = await db.get(AppSetting, "support")
     support_url = (
@@ -734,7 +762,7 @@ async def get_me(
         email=auth.user.email,
         subscription=sub_payload,
         trial_eligible=trial_eligible,
-        devices_used=len(active_devices),
+        devices_used=devices_used,
         max_devices=max_devices,
         show_no_logs_claim=bool(trial_cfg.get("show_no_logs_claim", settings.SHOW_NO_LOGS_CLAIM)),
         support_handle=settings.SUPPORT_HANDLE,
@@ -771,10 +799,18 @@ async def list_devices(
 async def bind_device(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
 ) -> BindDeviceResponse:
     """Explicitly and idempotently bind the current device to an available subscription slot."""
     try:
-        panel_acc = await bind_device_slot(db=db, user=auth.user, device=auth.device)
+        panel_acc = await bind_device_slot(
+            db=db,
+            user=auth.user,
+            device=auth.device,
+            panel_client=panel_client,
+            settings=settings,
+        )
     except ProvisioningError as exc:
         detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
         headers: Optional[dict[str, str]] = None
@@ -796,10 +832,21 @@ async def delete_device(
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
 ) -> Response:
+    if device_id == auth.device.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "CURRENT_DEVICE_NOT_REMOVABLE",
+                "message": "You cannot remove the device you are currently signed in on. Sign out or delete your account instead.",
+            },
+        )
     try:
         await remove_device_slot(db=db, user=auth.user, target_device_id=device_id, panel_client=panel_client)
     except ProvisioningError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message if hasattr(exc, "message") else str(exc))
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": str(exc)},
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -913,12 +960,6 @@ async def get_servers(
             detail="Server configuration is temporarily unavailable. Please retry shortly.",
         )
 
-    if not raw_user_servers:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="No active servers are currently available for your account.",
-        )
-
     catalog = normalize_server_catalog(
         raw_servers=raw_user_servers,
         rules=rule_specs or None,
@@ -926,6 +967,10 @@ async def get_servers(
         stale=stale,
         updated_at=updated_at or now.isoformat(),
     )
+    if not raw_user_servers:
+        catalog["reason"] = "NO_SERVERS_AVAILABLE"
+    elif not catalog.get("servers"):
+        catalog["reason"] = "NO_SERVERS_FOR_PLAN"
 
     etag = compute_catalog_etag(catalog)
     response.headers["ETag"] = etag
@@ -967,7 +1012,10 @@ async def claim_trial(
             settings=settings,
         )
     except ProvisioningError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": str(exc)},
+        )
 
     trial_cfg = await get_trial_settings(db, settings)
     return {
@@ -976,6 +1024,7 @@ async def claim_trial(
         "trial_phase": "trial",
         "expires_at": sub.expires_at.isoformat(),
         "data_limit_bytes": sub.data_limit_bytes,
+        "traffic_resets_daily": True,
         "trial_days": int(trial_cfg["trial_days"]),
         "trial_daily_mb": int(trial_cfg["trial_daily_mb"]),
         "post_trial_daily_mb": int(trial_cfg["post_trial_daily_mb"]),
@@ -1015,6 +1064,7 @@ async def list_plans(
 @router.post("/orders", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
 async def create_order(
     body: CreateOrderRequest,
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
     limiter: RateLimiter = Depends(get_rate_limiter),
@@ -1026,6 +1076,13 @@ async def create_order(
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
 
+    raw_idem_key = (idempotency_key_header or body.client_order_id or "").strip() or None
+    if raw_idem_key is not None and len(raw_idem_key) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_IDEMPOTENCY_KEY", "message": "Idempotency key must be <= 128 characters"},
+        )
+
     plan = await db.scalar(
         select(Plan).where((Plan.id == body.plan_id) | (Plan.code == body.plan_id), Plan.is_active.is_(True))
     )
@@ -1033,6 +1090,45 @@ async def create_order(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
 
     now = datetime.now(timezone.utc)
+
+    # Idempotent replay for the same (user, idempotency_key) within 30 minutes (or already paid)
+    if raw_idem_key is not None:
+        existing_idem = await db.scalar(
+            select(Order).where(
+                Order.user_id == auth.user.id,
+                Order.idempotency_key == raw_idem_key,
+            )
+        )
+        if existing_idem is not None:
+            if (
+                existing_idem.status == "paid"
+                or existing_idem.expires_at > now
+                or existing_idem.created_at >= (now - timedelta(minutes=30))
+            ):
+                return _serialize_order(existing_idem)
+
+    # Refuse duplicate concurrent unexpired pending order for the same (user, plan)
+    existing_pending = await db.scalar(
+        select(Order)
+        .where(
+            Order.user_id == auth.user.id,
+            Order.plan_id == plan.id,
+            Order.status == "pending",
+            Order.expires_at > now,
+        )
+        .order_by(Order.created_at.desc())
+    )
+    if existing_pending is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "PENDING_ORDER_EXISTS",
+                "message": "An active pending order already exists for this plan. Complete or wait for it to expire.",
+                "order_id": existing_pending.id,
+                "order_code": existing_pending.order_code,
+            },
+        )
+
     order_code = generate_order_code()
     base_amount_toman = int(plan.price_toman)
     discount_toman = 0
@@ -1098,6 +1194,7 @@ async def create_order(
         order_code=order_code,
         user_id=auth.user.id,
         plan_id=plan.id,
+        idempotency_key=raw_idem_key,
         amount_toman=amount_toman,
         amount_rial=amount_rial,
         promo_code_id=promo_code_id,
@@ -1111,23 +1208,26 @@ async def create_order(
         expires_at=expires_at,
     )
     db.add(order)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        if raw_idem_key is not None:
+            raced = await db.scalar(
+                select(Order).where(
+                    Order.user_id == auth.user.id,
+                    Order.idempotency_key == raw_idem_key,
+                )
+            )
+            if raced is not None:
+                return _serialize_order(raced)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "ORDER_CONFLICT", "message": "Duplicate order request detected. Please retry."},
+        )
     await db.refresh(order)
 
-    return OrderResponse(
-        id=order.id,
-        order_code=order.order_code,
-        plan_id=order.plan_id,
-        amount_toman=order.amount_toman,
-        amount_rial=order.amount_rial,
-        discount_toman=order.discount_toman,
-        bonus_days=order.bonus_days,
-        currency=order.currency,
-        status=order.status,
-        payment_url=order.payment_url,
-        expires_at=order.expires_at,
-        paid_at=order.paid_at,
-    )
+    return _serialize_order(order)
 
 
 @router.get("/orders/{order_id}", response_model=OrderResponse)
@@ -1370,7 +1470,6 @@ async def speed_test_file(
 @router.get("/health")
 async def health_check(
     db: AsyncSession = Depends(get_db),
-    panel_client: PanelClient = Depends(get_panel_client),
 ) -> dict[str, Any]:
     db_ok = False
     try:
@@ -1382,5 +1481,4 @@ async def health_check(
     return {
         "status": "ok" if db_ok else "degraded",
         "database": "ok" if db_ok else "error",
-        "upstream_circuit": panel_client.circuit_state,
     }

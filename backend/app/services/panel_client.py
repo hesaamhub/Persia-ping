@@ -42,6 +42,9 @@ class PanelClient:
         )
         self._spec_cache: Optional[dict[str, Any]] = None
         self._unlimited_uses_zero: bool = True  # Verified dynamically via openapi.json
+        self._reset_strategy_field: Optional[str] = None
+        self._reset_strategy_daily_value: Optional[str] = None
+        self._reset_strategy_none_value: Optional[str] = None
         self._last_good_probe_servers: list[RawProbeServer] = []
         self._last_good_probe_at: Optional[str] = None
         self._last_good_probe_mono: float = 0.0
@@ -114,10 +117,85 @@ class PanelClient:
 
         raise PanelClientError("Upstream panel unavailable") from last_exc
 
+    @staticmethod
+    def _collect_schema_enums(
+        schema: Any,
+        schemas: dict[str, Any],
+        seen: Optional[set[str]] = None,
+    ) -> list[str]:
+        if not isinstance(schema, dict):
+            return []
+        visited = seen if seen is not None else set()
+        values: list[str] = []
+
+        ref = schema.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+            target_name = ref.rsplit("/", 1)[-1]
+            if target_name not in visited:
+                visited.add(target_name)
+                values.extend(PanelClient._collect_schema_enums(schemas.get(target_name), schemas, visited))
+
+        raw_enum = schema.get("enum")
+        if isinstance(raw_enum, list):
+            for item in raw_enum:
+                if isinstance(item, str):
+                    values.append(item)
+
+        for key in ("anyOf", "allOf", "oneOf"):
+            nested = schema.get(key)
+            if isinstance(nested, list):
+                for item in nested:
+                    values.extend(PanelClient._collect_schema_enums(item, schemas, visited))
+
+        return values
+
+    @staticmethod
+    def _detect_reset_strategy(
+        schemas: dict[str, Any],
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        candidate_fields = ("data_limit_reset_strategy", "reset_strategy", "data_limit_reset")
+        for schema_name in ("UserCreate", "UserModify"):
+            props = schemas.get(schema_name, {}).get("properties", {})
+            if not isinstance(props, dict):
+                continue
+            for field_name in candidate_fields:
+                if field_name not in props:
+                    continue
+                field_schema = props[field_name]
+                enum_values = PanelClient._collect_schema_enums(field_schema, schemas)
+                lower_map = {val.lower(): val for val in enum_values}
+                daily_val: Optional[str] = None
+                none_val: Optional[str] = None
+                for candidate in ("day", "daily"):
+                    if candidate in lower_map:
+                        daily_val = lower_map[candidate]
+                        break
+                for candidate in ("no_reset", "none", "never"):
+                    if candidate in lower_map:
+                        none_val = lower_map[candidate]
+                        break
+                if not enum_values:
+                    # Plain string property without explicit enum in OpenAPI schema
+                    daily_val = "day"
+                    none_val = "no_reset"
+                return field_name, daily_val, none_val
+        return None, None, None
+
+    def _apply_reset_strategy(self, payload: dict[str, Any], *, reset_daily: bool) -> None:
+        if reset_daily:
+            if not self._reset_strategy_field or not self._reset_strategy_daily_value:
+                raise PanelClientError(
+                    "Upstream panel OpenAPI spec does not expose a daily traffic reset strategy field; "
+                    "refusing to provision a daily-reset quota silently"
+                )
+            payload[self._reset_strategy_field] = self._reset_strategy_daily_value
+        elif self._reset_strategy_field and self._reset_strategy_none_value:
+            payload[self._reset_strategy_field] = self._reset_strategy_none_value
+
     async def verify_openapi_spec(self) -> dict[str, Any]:
         """
-        Inspect GET {PANEL_BASE_URL}/openapi.json before calling modify/revoke endpoints.
-        Confirms exact paths, HTTP methods, and unlimited data_limit representation.
+        Inspect GET {PANEL_BASE_URL}/openapi.json before calling create/modify/revoke endpoints.
+        Confirms exact paths, HTTP methods, unlimited data_limit representation, and daily reset strategy support.
         """
         if self._spec_cache is not None:
             return self._spec_cache
@@ -134,11 +212,21 @@ class PanelClient:
         accepts_null = any(item.get("type") == "null" for item in any_of if isinstance(item, dict))
         self._unlimited_uses_zero = not accepts_null
 
+        # Inspect daily traffic reset strategy field and enum values
+        field_name, daily_val, none_val = self._detect_reset_strategy(schemas)
+        self._reset_strategy_field = field_name
+        self._reset_strategy_daily_value = daily_val
+        self._reset_strategy_none_value = none_val
+
         summary = {
             "has_put_user": "put" in paths.get("/api/user/{username}", {}),
             "has_revoke_sub": "post" in paths.get("/api/user/{username}/revoke_sub", {}),
             "has_groups_simple": "get" in paths.get("/api/groups/simple", {}),
             "unlimited_uses_zero": self._unlimited_uses_zero,
+            "supports_daily_reset": bool(field_name and daily_val),
+            "reset_strategy_field": field_name,
+            "reset_strategy_daily_value": daily_val,
+            "reset_strategy_none_value": none_val,
         }
         self._spec_cache = summary
         return summary
@@ -202,7 +290,9 @@ class PanelClient:
         data_limit_bytes: Optional[int],
         expire: datetime,
         group_ids: list[int],
+        reset_daily: bool = False,
     ) -> dict[str, Any]:
+        await self.verify_openapi_spec()
         payload: dict[str, Any] = {
             "username": username,
             "status": "active",
@@ -210,6 +300,7 @@ class PanelClient:
             "expire": expire.astimezone(timezone.utc).isoformat(),
             "group_ids": [int(g) for g in group_ids],
         }
+        self._apply_reset_strategy(payload, reset_daily=reset_daily)
         resp = await self._request("POST", "/api/user", json_body=payload)
         resp.raise_for_status()
         data = resp.json()
@@ -224,6 +315,7 @@ class PanelClient:
         expire: datetime,
         group_ids: list[int],
         status: str = "active",
+        reset_daily: bool = False,
     ) -> dict[str, Any]:
         await self.verify_openapi_spec()
         payload: dict[str, Any] = {
@@ -232,6 +324,7 @@ class PanelClient:
             "expire": expire.astimezone(timezone.utc).isoformat(),
             "group_ids": [int(g) for g in group_ids],
         }
+        self._apply_reset_strategy(payload, reset_daily=reset_daily)
         resp = await self._request("PUT", f"/api/user/{username}", json_body=payload)
         resp.raise_for_status()
         data = resp.json()

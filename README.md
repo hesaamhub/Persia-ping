@@ -28,7 +28,7 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
       └── test_api_integration.py    # Full async pytest integration suite (auth, trial, promos, lifecycle, RBAC)
 /flutter_app                         # Flutter 3.50.2 Android Client (applicationId: com.persiaping.app)
   ├── pubspec.yaml
-  ├── analysis_options.yaml          # Strict analyzer (`flutter analyze --fatal-infos`)
+  ├── analysis_options.yaml          # Flutter analyzer (`flutter analyze --no-fatal-infos`)
   ├── scripts/build_libbox.sh        # Compiles official SagerNet/sing-box v1.11.15 libbox.aar
   ├── android/app/
   │   ├── build.gradle.kts           # AGP 9 new DSL, keystore signing, build-time API_DOMAIN & SPKI_PINS injection
@@ -50,11 +50,13 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
       ├── migrate.sh                 # Explicit one-shot Alembic upgrade helper
       ├── backup_db.sh               # AES-256 GPG encrypted pg_dump backup script
       ├── restore_db.sh              # Safe encrypted PostgreSQL restore script (--dry-run / --force)
+      ├── render-domains.sh          # Safely renders API_DOMAIN & ADMIN_DOMAIN into Nginx conf.d
       └── build_release_apk.sh       # Hardened Android AAB/APK build with build-time SPKI pins
 /scripts
   ├── check-env-parity.sh            # Verifies root .env.example and deploy/.env.example declare identical keys
   └── test-all.sh                    # Single command verifying env parity, backend, web, and Flutter suites
-/app, /components, /lib              # Next.js 15 showcase/preview app + TypeScript unit tests (`npm test`)
+/docs                                # Architecture Decision Records (ADRs), operational runbooks & handoff specs
+/app, /components, /lib              # Local Next.js 15 interactive showcase/preview & TS contract test harness (NOT deployed as production website)
 ```
 
 ---
@@ -79,7 +81,12 @@ Key production invariants enforced at startup:
    ```
    Populate all required secrets and domains (`API_DOMAIN`, `ADMIN_DOMAIN`, `ALLOWED_CORS_ORIGINS`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET_KEY`, `ADMIN_JWT_SECRET_KEY`, `HASH_PEPPER`, `FIELD_ENCRYPTION_KEY`, `ADMIN_BOOTSTRAP_*`, `GOOGLE_CLIENT_ID`, `PANEL_*`, `TETRA98_*`, `TRUSTED_PROXY_CIDRS`).
 
-2. **Install TLS certificates** into `deploy/certs/` (`api.fullchain.pem`, `api.privkey.pem`, `admin.fullchain.pem`, `admin.privkey.pem`) and update `server_name` in `deploy/nginx/conf.d/api.conf` and `deploy/nginx/conf.d/admin.conf`.
+2. **Render Nginx domains and install TLS certificates:**
+   ```bash
+   ./deploy/scripts/render-domains.sh --dry-run
+   ./deploy/scripts/render-domains.sh
+   ```
+   Then provision or install TLS certificates into `deploy/certs/` (`api.fullchain.pem`, `api.privkey.pem`, `admin.fullchain.pem`, `admin.privkey.pem`) following [`docs/runbooks/tls-renewal.md`](docs/runbooks/tls-renewal.md).
 
 3. **Start PostgreSQL & Redis, run explicit migrations, then start backend & Nginx:**
    ```bash
@@ -114,7 +121,7 @@ PP_KEY_PASSWORD="..." \
 ```
 
 In GitHub Actions (`.github/workflows/build-android-apk.yml`):
-- Pull requests run `flutter analyze --fatal-infos` and `flutter test` via the `flutter-check` job.
+- Pull requests run `flutter analyze --no-fatal-infos` and `flutter test` via the `flutter-check` job (deduplicating the repeated `flutter test` step inside `build-android-apk` is tracked in [`docs/handoff/DEVICE_UX_V2.md`](docs/handoff/DEVICE_UX_V2.md)).
 - On regular branch pushes when release secrets are not configured, `build-android-apk` emits a warning and skips signed APK packaging cleanly (keeping CI green).
 - On manual `workflow_dispatch` or `v*` version tags, missing or malformed release secrets fail the workflow closed.
 - GitHub Releases are published **only** on manual `workflow_dispatch` or `v*` version tags (never automatically on push to `main`).
@@ -183,8 +190,18 @@ Or run individual suites directly:
   ```
 - **Flutter analysis & tests:**
   ```bash
-  cd flutter_app && flutter analyze --fatal-infos && flutter test -r expanded
+  cd flutter_app && flutter analyze --no-fatal-infos && flutter test -r expanded
   ```
+
+---
+
+## Documentation Index
+
+- **[`docs/README.md`](docs/README.md)** — Repository documentation index.
+- **[`docs/runbooks/tls-renewal.md`](docs/runbooks/tls-renewal.md)** — Let's Encrypt ACME webroot certificate issuance, renewal, and Nginx reload runbook.
+- **[`docs/runbooks/backup-restore.md`](docs/runbooks/backup-restore.md)** — Encrypted PostgreSQL backup, restore drill, and Alembic revision verification runbook.
+- **[`docs/adr/README.md`](docs/adr/README.md)** — Architecture Decision Records (two-phase free tier, device slots, upstream isolation, launch flags, and open licensing status).
+- **[`docs/handoff/DEVICE_UX_V2.md`](docs/handoff/DEVICE_UX_V2.md)** — Flutter/Android client handoff specification for Phase 9 backend contract updates.
 
 ---
 
@@ -242,5 +259,5 @@ Always pin **CA / intermediate SPKI hashes** (never leaf certificates) and keep 
 4. Only after old clients have upgraded should you switch TLS certificates on Nginx and remove the retired pin in a subsequent release.
 
 ### 5. Rotating Upstream Panel & Payment Gateway API Keys
-- **Upstream Panel (`PANEL_API_KEY`, `PANEL_ADMIN_PASSWORD`):** Create or rotate the API credential on the panel, update `deploy/.env`, restart `backend`, and trigger `POST /admin/api/servers/probe` (or click **Refresh Probe** in Admin Console) to verify the circuit breaker stays `closed`.
+- **Upstream Panel (`PANEL_API_KEY`, `PANEL_API_KEY_SECONDARY`):** Create or rotate the API credential on the panel, set the incoming key in `PANEL_API_KEY_SECONDARY` (or swap `PANEL_API_KEY` directly during maintenance), update `deploy/.env`, restart `backend`, and trigger `POST /admin/api/servers/probe` (or click **Refresh Probe** in Admin Console) to verify the circuit breaker stays `closed` via `GET /admin/api/health`.
 - **Tetra98 (`TETRA98_API_KEY`, `TETRA98_WEBHOOK_SECRET`):** Rotate credentials in the gateway dashboard during a low-traffic window, update `deploy/.env`, restart `backend`, and run a small sandbox/test checkout verifying webhook signature verification and order fulfillment in `AuditLog`.

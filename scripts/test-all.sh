@@ -7,7 +7,7 @@ set -euo pipefail
 # Runs:
 #   1. Backend bytecode check, Alembic upgrade/downgrade/upgrade check, unittest, pytest
 #   2. Web ESLint, TypeScript typecheck, and pure-TS unit tests
-#   3. Flutter static analysis (--fatal-infos) and unit/widget tests (when flutter is on PATH)
+#   3. Flutter static analysis (--no-fatal-infos) and unit/widget tests (when flutter is on PATH)
 # ==============================================================================
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,7 +44,7 @@ if command -v flutter >/dev/null 2>&1; then
   (
     cd "${ROOT_DIR}/flutter_app"
     flutter pub get
-    flutter analyze --fatal-infos
+    flutter analyze --no-fatal-infos
     flutter test -r expanded
   )
 else

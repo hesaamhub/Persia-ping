@@ -42,15 +42,18 @@ class FakePanelClient:
         data_limit_bytes: Optional[int],
         expire: datetime,
         group_ids: list[int],
+        reset_daily: bool = False,
     ) -> dict[str, Any]:
         record = {
             "username": username,
             "data_limit": data_limit_bytes,
             "expire": expire.isoformat(),
             "group_ids": list(group_ids),
-            "subscription_url": f"https://internal-panel.invalid/sub/{username}",
+            "subscription_url": f"https://internal-panel.invalid/sub/{username}/v1",
             "used_traffic": 0,
             "status": "active",
+            "reset_daily": reset_daily,
+            "token_version": 1,
         }
         self.users[username] = record
         return record
@@ -63,14 +66,22 @@ class FakePanelClient:
         expire: datetime,
         group_ids: list[int],
         status: str = "active",
+        reset_daily: bool = False,
     ) -> dict[str, Any]:
-        rec = self.users.setdefault(username, {"subscription_url": f"https://internal-panel.invalid/sub/{username}"})
+        rec = self.users.setdefault(
+            username,
+            {"subscription_url": f"https://internal-panel.invalid/sub/{username}/v1", "token_version": 1},
+        )
+        ver = int(rec.get("token_version", 1)) + 1
         rec.update(
             {
                 "data_limit": data_limit_bytes,
                 "expire": expire.isoformat(),
                 "group_ids": list(group_ids),
                 "status": status,
+                "reset_daily": reset_daily,
+                "token_version": ver,
+                "subscription_url": f"https://internal-panel.invalid/sub/{username}/v{ver}",
             }
         )
         return rec
@@ -83,6 +94,11 @@ class FakePanelClient:
         if self.fail_revocations:
             raise RuntimeError("Simulated panel revoke failure")
         self.revoked_usernames.append(username)
+        rec = self.users.get(username)
+        if rec is not None:
+            ver = int(rec.get("token_version", 1)) + 1
+            rec["token_version"] = ver
+            rec["subscription_url"] = f"https://internal-panel.invalid/sub/{username}/v{ver}"
         return {"revoked": username}
 
     async def delete_user(self, username: str) -> None:
@@ -240,7 +256,22 @@ async def test_ctx(monkeypatch, tmp_path):
     await engine.dispose()
 
 
+async def _enable_email_otp(ctx: dict[str, Any]) -> None:
+    from app.models import AppSetting
+
+    async with ctx["session_factory"]() as db:
+        row = await db.get(AppSetting, "remote_config")
+        if row and isinstance(row.value_json, dict):
+            updated = dict(row.value_json)
+            updated["email_otp_enabled"] = True
+            row.value_json = updated
+        else:
+            db.add(AppSetting(key="remote_config", value_json={"email_otp_enabled": True}))
+        await db.commit()
+
+
 async def _login_via_email(ctx: dict[str, Any], email: str, device_id: str) -> dict[str, str]:
+    await _enable_email_otp(ctx)
     client: AsyncClient = ctx["client"]
     r1 = await client.post("/v1/auth/email/request", json={"email": email, "device_id": device_id})
     assert r1.status_code == 202
@@ -256,6 +287,7 @@ async def _login_via_email(ctx: dict[str, Any], email: str, device_id: str) -> d
 @pytest.mark.asyncio
 async def test_auth_disposable_block_and_refresh_reuse_detection(test_ctx):
     client: AsyncClient = test_ctx["client"]
+    await _enable_email_otp(test_ctx)
 
     # Disposable email blocked
     bad = await client.post(
@@ -295,19 +327,21 @@ async def test_trial_abuse_groups_and_server_normalization(test_ctx):
     tokens = await _login_via_email(test_ctx, "trialuser@gmail.com", "device-trial-0001")
     headers = {"Authorization": f"Bearer {tokens['access_token']}"}
 
-    # Claim free trial
+    # Claim free trial (1 GiB/day with daily panel reset)
     claim = await client.post("/v1/trial/claim", headers=headers, json={})
     assert claim.status_code == 201
     data = claim.json()
-    assert data["data_limit_bytes"] == 3 * (1024 ** 3)
+    assert data["data_limit_bytes"] == 1024 * 1024 * 1024
+    assert data["traffic_resets_daily"] is True
     assert data["has_gaming"] is False
 
-    # Verify panel user received ONLY groups [1, 6] and random username without email
+    # Verify panel user received ONLY groups [1, 6], daily reset, and random username without email
     assert len(panel.users) == 1
     p_username, p_record = next(iter(panel.users.items()))
     assert p_username.startswith("pp_")
     assert "trialuser" not in p_username
     assert p_record["group_ids"] == [1, 6]
+    assert p_record["reset_daily"] is True
 
     # Fetch servers with ETag + verify NO gaming, NO Iran flag, NO echVPN
     srv_resp = await client.get("/v1/servers", headers=headers)
@@ -409,26 +443,57 @@ async def test_tetra98_payment_webhook_idempotency(test_ctx):
 
 @pytest.mark.asyncio
 async def test_health_logout_and_device_delete_204_routes(test_ctx):
+    from datetime import timedelta
+    from app.models import Subscription
+
     client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
 
     health = await client.get("/v1/health")
     assert health.status_code == 200
-    assert health.json()["status"] == "ok"
-    assert health.json()["database"] == "ok"
+    assert health.json() == {"status": "ok", "database": "ok"}
+    assert "upstream_circuit" not in health.json()
 
     tokens = await _login_via_email(test_ctx, "devices@gmail.com", "device-del-0001")
     headers = {"Authorization": f"Bearer {tokens['access_token']}"}
 
     devices = (await client.get("/v1/devices", headers=headers)).json()
     assert len(devices) == 1
-    device_id = devices[0]["id"]
+    device1_id = devices[0]["id"]
 
-    # DELETE /v1/devices/{id} returns 204 with empty body
-    del_dev = await client.delete(f"/v1/devices/{device_id}", headers=headers)
+    # Deleting caller's own current device is rejected with 409 CURRENT_DEVICE_NOT_REMOVABLE
+    del_self = await client.delete(f"/v1/devices/{device1_id}", headers=headers)
+    assert del_self.status_code == 409
+    assert del_self.json()["detail"]["code"] == "CURRENT_DEVICE_NOT_REMOVABLE"
+
+    # Give user a 2-device subscription and sign in on a second device to remove device #1 -> 204
+    now = datetime.now(timezone.utc)
+    async with session_factory() as db:
+        db.add(
+            Subscription(
+                user_id=tokens["user"]["id"],
+                plan_id=None,
+                kind="paid",
+                status="active",
+                max_devices=2,
+                data_limit_bytes=None,
+                group_ids=[1, 6, 7],
+                starts_at=now,
+                expires_at=now + timedelta(days=30),
+            )
+        )
+        await db.commit()
+
+    limiter = test_ctx["client"]._transport.app.state.rate_limiter  # type: ignore[attr-defined]
+    limiter.reset_memory()
+    tokens_dev2 = await _login_via_email(test_ctx, "devices@gmail.com", "device-del-0002")
+    headers_dev2 = {"Authorization": f"Bearer {tokens_dev2['access_token']}"}
+
+    del_dev = await client.delete(f"/v1/devices/{device1_id}", headers=headers_dev2)
     assert del_dev.status_code == 204
     assert del_dev.content == b""
 
-    # Re-login on second device and verify POST /v1/auth/logout returns 204 with empty body
+    # Re-login on second account and verify POST /v1/auth/logout returns 204 with empty body
     tokens2 = await _login_via_email(test_ctx, "logout@gmail.com", "device-logout-0002")
     logout_resp = await client.post(
         "/v1/auth/logout",
@@ -633,7 +698,6 @@ async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
         json={
             "enforce_admin_2fa": False,
             "play_integrity_enforce": True,
-            "max_devices_per_account": 2,
             "admin_session_ttl_minutes": 45,
             "rate_limit_login_per_5m": 8,
             "block_disposable_emails": True,
@@ -647,7 +711,6 @@ async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
         headers=super_headers,
         json={
             "play_integrity_enforce": True,
-            "max_devices_per_account": 2,
             "admin_session_ttl_minutes": 45,
             "rate_limit_login_per_5m": 8,
             "block_disposable_emails": True,
@@ -686,7 +749,6 @@ async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
         headers=support_headers,
         json={
             "play_integrity_enforce": False,
-            "max_devices_per_account": 5,
             "admin_session_ttl_minutes": 120,
             "rate_limit_login_per_5m": 50,
             "block_disposable_emails": False,
@@ -1019,8 +1081,10 @@ async def test_trial_two_phase_settings_migration_and_group7_invariant(test_ctx:
     headers = {"Authorization": f"Bearer {tokens['access_token']}"}
     claim = await client.post("/v1/trial/claim", headers=headers, json={})
     assert claim.status_code == 201
-    expected_phase1_bytes = 5 * 1536 * 1024 * 1024
+    # Daily quota (1536 MiB/day) enforced with panel daily traffic reset
+    expected_phase1_bytes = 1536 * 1024 * 1024
     assert claim.json()["data_limit_bytes"] == expected_phase1_bytes
+    assert claim.json()["traffic_resets_daily"] is True
     assert claim.json()["trial_days"] == 5
     assert claim.json()["trial_daily_mb"] == 1536
     assert claim.json()["post_trial_daily_mb"] == 150
@@ -1029,11 +1093,13 @@ async def test_trial_two_phase_settings_migration_and_group7_invariant(test_ctx:
 
     p_rec = next(iter(panel.users.values()))
     assert p_rec["data_limit"] == expected_phase1_bytes
+    assert p_rec["reset_daily"] is True
     assert p_rec["group_ids"] == [1, 6]
 
     me_phase1 = (await client.get("/v1/me", headers=headers)).json()
     assert me_phase1["subscription"]["kind"] == "trial"
     assert me_phase1["subscription"]["trial_phase"] == "trial"
+    assert me_phase1["subscription"]["traffic_resets_daily"] is True
     assert me_phase1["subscription"]["daily_limit_mb"] == 1536
     assert me_phase1["subscription"]["post_trial_daily_mb"] == 150
     assert me_phase1["subscription"]["has_gaming"] is False
@@ -1045,15 +1111,15 @@ async def test_security_policy_switches_enforced_live(test_ctx: dict[str, Any]) 
 
     client: AsyncClient = test_ctx["client"]
     settings: Settings = test_ctx["settings"]
+    await _enable_email_otp(test_ctx)
     admin_headers, _, backup_codes = await _create_and_login_admin(test_ctx, username="sec_switch_admin")
 
-    # Configure custom TTL=15m, rate_limit_login_per_5m=3, block_disposable_emails=False, max_devices_per_account=1
+    # Configure custom TTL=15m, rate_limit_login_per_5m=3, block_disposable_emails=False
     upd = await client.put(
         "/admin/api/settings/security",
         headers=admin_headers,
         json={
             "play_integrity_enforce": False,
-            "max_devices_per_account": 1,
             "admin_session_ttl_minutes": 15,
             "rate_limit_login_per_5m": 3,
             "block_disposable_emails": False,
@@ -1131,13 +1197,12 @@ async def test_security_policy_switches_enforced_live(test_ctx: dict[str, Any]) 
     assert tc2.status_code == 200
     assert tc2.json()["expires_in_seconds"] == 15 * 60
 
-    # 4. play_integrity_enforce=True rejects trial claim without attestation token
+    # 4. play_integrity_enforce=True rejects auth without attestation token
     upd_pi = await client.put(
         "/admin/api/settings/security",
         headers=admin_headers,
         json={
             "play_integrity_enforce": True,
-            "max_devices_per_account": 1,
             "admin_session_ttl_minutes": 15,
             "rate_limit_login_per_5m": 10,
             "block_disposable_emails": True,
@@ -1146,7 +1211,6 @@ async def test_security_policy_switches_enforced_live(test_ctx: dict[str, Any]) 
     )
     assert upd_pi.status_code == 200
 
-    # Log in before enabling play_integrity_enforce is bypassed? No, test directly on /v1/auth/email/verify
     r_req = await client.post(
         "/v1/auth/email/request",
         json={"email": "piuser@gmail.com", "device_id": "device-pi-00001"},
@@ -1168,7 +1232,6 @@ async def test_security_policy_switches_enforced_live(test_ctx: dict[str, Any]) 
         headers=admin_headers,
         json={
             "play_integrity_enforce": False,
-            "max_devices_per_account": 1,
             "admin_session_ttl_minutes": 15,
             "rate_limit_login_per_5m": 10,
             "block_disposable_emails": True,
@@ -1190,25 +1253,37 @@ async def test_panel_revoke_fails_closed_and_retries_via_admin(test_ctx: dict[st
     session_factory = test_ctx["session_factory"]
 
     admin_headers, _, _ = await _create_and_login_admin(test_ctx, username="revoke_admin")
-    tokens = await _login_via_email(test_ctx, "revokeme@gmail.com", "device-rev-0001")
-    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    # Provision a 2-device paid user so device #2 can legitimately remove device #1
+    created = await client.post(
+        "/admin/api/users",
+        headers=admin_headers,
+        json={"email": "revokeme@gmail.com", "days": 30, "max_devices": 2, "include_gaming": True},
+    )
+    assert created.status_code == 201
 
-    claim = await client.post("/v1/trial/claim", headers=headers, json={})
-    assert claim.status_code == 201
+    t1 = await _login_via_email(test_ctx, "revokeme@gmail.com", "device-rev-0001")
+    h1 = {"Authorization": f"Bearer {t1['access_token']}"}
+    assert (await client.post("/v1/devices/bind", headers=h1)).status_code == 200
 
-    devices = (await client.get("/v1/devices", headers=headers)).json()
-    device_id = devices[0]["id"]
+    limiter = test_ctx["client"]._transport.app.state.rate_limiter  # type: ignore[attr-defined]
+    limiter.reset_memory()
+    t2 = await _login_via_email(test_ctx, "revokeme@gmail.com", "device-rev-0002")
+    h2 = {"Authorization": f"Bearer {t2['access_token']}"}
+
+    devices = (await client.get("/v1/devices", headers=h2)).json()
+    device1_id = next(d["id"] for d in devices if not d["is_current"])
 
     # Simulate upstream panel failure during device removal
     panel.fail_revocations = True
-    del_resp = await client.delete(f"/v1/devices/{device_id}", headers=headers)
+    del_resp = await client.delete(f"/v1/devices/{device1_id}", headers=h2)
     assert del_resp.status_code == 204
 
     async with session_factory() as db:
-        acc = await db.scalar(select(PanelAccount))
+        acc = await db.scalar(select(PanelAccount).where(PanelAccount.needs_revoke_retry.is_(True)))
         assert acc is not None
         assert acc.status == "disabled"
         assert acc.encrypted_sub_url is None
+        assert acc.revoke_retry_operation == "revoke_sub"
         failed_log = await db.scalar(select(AuditLog).where(AuditLog.action == "panel.revoke_failed"))
         assert failed_log is not None
 
@@ -1346,7 +1421,8 @@ async def test_trial_post_trial_free_allowance_and_paid_expiry_lifecycle(test_ct
     headers = {"Authorization": f"Bearer {tokens['access_token']}"}
     claim = await client.post("/v1/trial/claim", headers=headers, json={})
     assert claim.status_code == 201
-    assert claim.json()["data_limit_bytes"] == 3 * 1024 * 1024 * 1024
+    assert claim.json()["data_limit_bytes"] == 1024 * 1024 * 1024
+    assert claim.json()["traffic_resets_daily"] is True
     assert claim.json()["trial_daily_mb"] == 1024
     assert claim.json()["post_trial_daily_mb"] == 100
     assert claim.json()["group_ids"] == [1, 6]
@@ -1629,7 +1705,7 @@ async def test_admin_rbac_matrix_and_speedfile_endpoint(test_ctx: dict[str, Any]
 @pytest.mark.asyncio
 async def test_device_limit_enforced_at_login_plan_clamping_and_admin_paths(test_ctx: dict[str, Any]) -> None:
     from sqlalchemy import select
-    from app.models import Device, PanelAccount
+    from app.models import PanelAccount
 
     client: AsyncClient = test_ctx["client"]
     settings: Settings = test_ctx["settings"]
@@ -1637,93 +1713,67 @@ async def test_device_limit_enforced_at_login_plan_clamping_and_admin_paths(test
 
     admin_headers, _, _ = await _create_and_login_admin(test_ctx, username="devcap_admin")
 
-    # Default policy max_devices_per_account == 2
-    # 1. Login on device #1 and device #2 succeeds; device #3 is blocked with 409 DEVICE_LIMIT_REACHED
+    # 1. Trial subscription grants 1 authoritative device cap -> 2nd device blocked at login with 409 DEVICE_LIMIT_REACHED
     t1 = await _login_via_email(test_ctx, "capuser@gmail.com", "device-cap-0001")
     headers1 = {"Authorization": f"Bearer {t1['access_token']}"}
-    # Claim 1-slot trial on device #1
     assert (await client.post("/v1/trial/claim", headers=headers1, json={})).status_code == 201
 
     limiter = test_ctx["client"]._transport.app.state.rate_limiter  # type: ignore[attr-defined]
     limiter.reset_memory()
-
-    t2 = await _login_via_email(test_ctx, "capuser@gmail.com", "device-cap-0002")
-    headers2 = {"Authorization": f"Bearer {t2['access_token']}"}
-
-    # Device #2 has no free slot on a 1-slot trial -> POST /v1/devices/bind returns structured 409 DEVICE_LIMIT_REACHED
-    bind_no_slot = await client.post("/v1/devices/bind", headers=headers2)
-    assert bind_no_slot.status_code == 409
-    assert bind_no_slot.json()["detail"]["code"] == "DEVICE_LIMIT_REACHED"
-
-    # Device #3 login MUST fail closed at login with 409 DEVICE_LIMIT_REACHED, limit=2, active_devices=2
-    limiter.reset_memory()
-    r_req3 = await client.post(
+    r_req2 = await client.post(
         "/v1/auth/email/request",
-        json={"email": "capuser@gmail.com", "device_id": "device-cap-0003"},
+        json={"email": "capuser@gmail.com", "device_id": "device-cap-0002"},
     )
-    assert r_req3.status_code == 202
-    r_ver3 = await client.post(
+    assert r_req2.status_code == 202
+    r_ver2 = await client.post(
         "/v1/auth/email/verify",
         json={
             "email": "capuser@gmail.com",
             "code": test_ctx["sent_otps"]["capuser@gmail.com"],
-            "device_id": "device-cap-0003",
-            "device_label": "Blocked 3rd Phone",
+            "device_id": "device-cap-0002",
+            "device_label": "Blocked 2nd Phone",
         },
     )
-    assert r_ver3.status_code == 409
-    detail3 = r_ver3.json()["detail"]
-    assert detail3["code"] == "DEVICE_LIMIT_REACHED"
-    assert detail3["limit"] == 2
-    assert detail3["active_devices"] == 2
+    assert r_ver2.status_code == 409
+    detail2 = r_ver2.json()["detail"]
+    assert detail2["code"] == "DEVICE_LIMIT_REACHED"
+    assert detail2["limit"] == 1
+    assert detail2["active_devices"] == 1
 
-    # 2. Existing device #1 can still re-login at cap, and lowering policy cap to 1 never revokes existing devices
-    upd_cap1 = await client.put(
-        "/admin/api/settings/security",
-        headers=admin_headers,
-        json={
-            "play_integrity_enforce": False,
-            "max_devices_per_account": 1,
-            "admin_session_ttl_minutes": 60,
-            "rate_limit_login_per_5m": 10,
-            "block_disposable_emails": True,
-            "allowed_admin_cidrs": "",
-        },
-    )
-    assert upd_cap1.status_code == 200
-
+    # 2. Existing device #1 can still re-login at cap
     limiter.reset_memory()
     t1_again = await _login_via_email(test_ctx, "capuser@gmail.com", "device-cap-0001")
     assert "access_token" in t1_again
-    # Both existing devices remain active (never auto-revoked!)
-    devs_after = (await client.get("/v1/devices", headers=headers1)).json()
-    assert len(devs_after) == 2
 
-    # 3. Removing device #1 frees slot 1 with 24h cooldown -> device #2 bind returns 429 SLOT_COOLDOWN + Retry-After
-    dev1_id = next(d["id"] for d in devs_after if d["is_current"])
-    del_d1 = await client.delete(f"/v1/devices/{dev1_id}", headers=headers1)
+    # 3. Admin extends user to 2 devices -> device #2 logs in, removes device #1 -> slot 1 enters 24h cooldown
+    cap_uid = t1["user"]["id"]
+    ext2 = await client.post(
+        f"/admin/api/users/{cap_uid}/extend",
+        headers=admin_headers,
+        json={"days": 30, "max_devices": 2, "include_gaming": True},
+    )
+    assert ext2.status_code == 200 and ext2.json()["max_devices"] == 2
+
+    limiter.reset_memory()
+    t2 = await _login_via_email(test_ctx, "capuser@gmail.com", "device-cap-0002")
+    headers2 = {"Authorization": f"Bearer {t2['access_token']}"}
+    assert (await client.post("/v1/devices/bind", headers=headers2)).status_code == 200
+
+    devs_after = (await client.get("/v1/devices", headers=headers2)).json()
+    dev1_id = next(d["id"] for d in devs_after if not d["is_current"])
+    del_d1 = await client.delete(f"/v1/devices/{dev1_id}", headers=headers2)
     assert del_d1.status_code == 204
 
-    bind_cd = await client.post("/v1/devices/bind", headers=headers2)
+    # Device #3 logs into freed device count (1 active < 2 limit) -> bind hits 429 SLOT_COOLDOWN + Retry-After
+    limiter.reset_memory()
+    t3 = await _login_via_email(test_ctx, "capuser@gmail.com", "device-cap-0003")
+    headers3 = {"Authorization": f"Bearer {t3['access_token']}"}
+    bind_cd = await client.post("/v1/devices/bind", headers=headers3)
     assert bind_cd.status_code == 429
     assert bind_cd.json()["detail"]["code"] == "SLOT_COOLDOWN"
     assert int(bind_cd.headers["Retry-After"]) > 0
 
-    # 4. Restore policy cap to 2 and create a 5-device plan -> paid fulfillment clamps sub.max_devices & slots to 2
-    upd_cap2 = await client.put(
-        "/admin/api/settings/security",
-        headers=admin_headers,
-        json={
-            "play_integrity_enforce": False,
-            "max_devices_per_account": 2,
-            "admin_session_ttl_minutes": 60,
-            "rate_limit_login_per_5m": 10,
-            "block_disposable_emails": True,
-            "allowed_admin_cidrs": "",
-        },
-    )
-    assert upd_cap2.status_code == 200
-
+    # 4. Plan max_devices is authoritative (no silent global clamp): 5-device plan grants 5 slots
     big_plan = (
         await client.post(
             "/admin/api/plans",
@@ -1769,31 +1819,32 @@ async def test_device_limit_enforced_at_login_plan_clamping_and_admin_paths(test
     assert wh.status_code == 200 and wh.json()["fulfilled"] is True
 
     me_fam = (await client.get("/v1/me", headers=b_headers)).json()
-    assert me_fam["subscription"]["max_devices"] == 2
+    assert me_fam["subscription"]["max_devices"] == 5
+    assert me_fam["max_devices"] == 5
     async with session_factory() as db:
         fam_user_id = me_fam["user_id"]
         fam_slots = (
             await db.scalars(select(PanelAccount).where(PanelAccount.user_id == fam_user_id))
         ).all()
-        assert len(fam_slots) == 2
+        assert len(fam_slots) == 5
 
-    # 5. Admin create & extend endpoints also clamp requested max_devices=5 to policy cap (2)
+    # 5. Admin create & extend honor requested max_devices=5 directly
     adm_created = await client.post(
         "/admin/api/users",
         headers=admin_headers,
-        json={"email": "clamped_vip@example.com", "days": 30, "max_devices": 5, "include_gaming": True},
+        json={"email": "five_slot_vip@example.com", "days": 30, "max_devices": 5, "include_gaming": True},
     )
     assert adm_created.status_code == 201
-    assert adm_created.json()["subscription"]["max_devices"] == 2
+    assert adm_created.json()["subscription"]["max_devices"] == 5
 
-    clamped_uid = adm_created.json()["id"]
+    vip_uid = adm_created.json()["id"]
     adm_ext = await client.post(
-        f"/admin/api/users/{clamped_uid}/extend",
+        f"/admin/api/users/{vip_uid}/extend",
         headers=admin_headers,
         json={"days": 15, "max_devices": 5, "include_gaming": True},
     )
     assert adm_ext.status_code == 200
-    assert adm_ext.json()["max_devices"] == 2
+    assert adm_ext.json()["max_devices"] == 5
 
 
 @pytest.mark.asyncio
@@ -1817,7 +1868,7 @@ async def test_admin_console_phase1_endpoints_and_rbac(test_ctx: dict[str, Any])
         headers={"Authorization": f"Bearer {u_trial['access_token']}"},
         json={},
     )
-    assert claim.status_code == 200
+    assert claim.status_code == 201
 
     u_free = await _login_via_email(test_ctx, "p1_free@gmail.com", "device-p1-free-01")
     u_free_id = u_free["user"]["id"]

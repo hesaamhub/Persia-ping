@@ -96,13 +96,27 @@ services:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
       - ./certs:/etc/nginx/certs:ro
       - ../backend/admin_web:/usr/share/nginx/admin_web:ro
+      - certbot_webroot:/var/www/certbot:ro
+      - certbot_conf:/etc/letsencrypt:ro
     networks:
       - internal
+      - public
+
+  certbot:
+    image: certbot/certbot:v3.2.0
+    profiles:
+      - certbot
+    volumes:
+      - certbot_webroot:/var/www/certbot
+      - certbot_conf:/etc/letsencrypt
+    networks:
       - public
 
 volumes:
   pg_data:
   redis_data:
+  certbot_webroot:
+  certbot_conf:
 
 networks:
   internal:

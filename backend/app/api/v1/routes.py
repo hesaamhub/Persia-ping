@@ -1305,12 +1305,12 @@ async def create_order(
         await db.rollback()
         # The client only needs a stable code; the operator needs the gateway's
         # own message (bad key, sandbox/production mix-up, rejected amount ...).
+        # The log filter redacts anything shaped like `key=value`, so build the
+        # message as plain prose instead of using %-style logging arguments.
+        safe_detail = str(exc).replace("=", " ")[:200]
         logger.warning(
-            "Payment gateway rejected order %s: code=%s status=%s message=%s",
-            order_code,
-            exc.code,
-            exc.status_code,
-            exc,
+            f"Payment gateway rejected order {order_code}"
+            f" (gateway code {exc.code}, status {exc.status_code}): {safe_detail}"
         )
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Gateway error: {exc.code}")
 

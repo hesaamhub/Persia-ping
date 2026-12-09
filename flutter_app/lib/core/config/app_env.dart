@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show kReleaseMode;
+
 /// Compile-time environment configuration passed via `--dart-define`.
 /// Never hardcode API base URLs or OAuth client IDs in Dart source code.
 class AppEnv {
@@ -16,6 +18,12 @@ class AppEnv {
   static const String singboxRepoUrl = 'https://github.com/SagerNet/sing-box';
 
   static bool get isApiConfigured => apiBaseUrl.trim().isNotEmpty;
+
+  /// CA SPKI pins are injected by Gradle, not by `--dart-define`. A release
+  /// build cannot be produced without at least two pins
+  /// (see `android/app/build.gradle.kts`), so a configured release build always
+  /// runs with pinning enabled; debug/profile builds never pin.
+  static bool get hasSpkiPins => kReleaseMode && isApiConfigured;
 
   static String get normalizedApiBaseUrl {
     final trimmed = apiBaseUrl.trim();

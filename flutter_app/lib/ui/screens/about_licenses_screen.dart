@@ -251,7 +251,7 @@ class AboutLicensesScreen extends StatelessWidget {
                               key: const Key('about_source_link'),
                               leading: const SquircleIconWell(
                                 icon: Icons.code_rounded,
-                                tone: SquircleTone.teal,
+                                tone: SquircleTone.sky,
                                 size: 38,
                                 iconSize: 19,
                                 radius: 11,

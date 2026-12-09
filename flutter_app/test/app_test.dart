@@ -1409,7 +1409,7 @@ void main() {
       nativeBridge: _FakeNativeBridge(),
     );
     controller.isPersian = false;
-    controller.entitlement = const UserEntitlement(planCode: 'trial', isPaid: false, isTrial: true);
+    controller.entitlement = const UserEntitlement(kind: 'trial', isPaid: false, isTrial: true);
     const iranNode = VpnServerNode(
       id: 'ir-01',
       countryCode: 'IR',
@@ -1466,8 +1466,9 @@ void main() {
       SubscriptionPlan(
         id: 'p1',
         code: '1m-1u',
-        titleEn: '1 Month',
-        titleFa: '۱ ماهه',
+        name: '1 Month',
+        nameEn: '1 Month',
+        nameFa: '۱ ماهه',
         durationDays: 30,
         priceAmount: 199000,
         currency: 'IRT',
@@ -1476,8 +1477,9 @@ void main() {
       SubscriptionPlan(
         id: 'p2',
         code: '1m-2u',
-        titleEn: '1 Month (2 Users)',
-        titleFa: '۱ ماهه ۲ کاربره',
+        name: '1 Month (2 Users)',
+        nameEn: '1 Month (2 Users)',
+        nameFa: '۱ ماهه ۲ کاربره',
         durationDays: 30,
         priceAmount: 319000,
         currency: 'IRT',

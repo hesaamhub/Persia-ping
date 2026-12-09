@@ -235,6 +235,7 @@ class _LocationsScreenState extends State<LocationsScreen> {
                             ],
                             child: const IgnorePointer(
                               child: LiquidGlassOrb(
+                                onTap: null,
                                 size: 38,
                                 child: Icon(
                                   Icons.swap_vert_rounded,

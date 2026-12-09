@@ -48,7 +48,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up Flutter (3.50.2)
         uses: subosito/flutter-action@v2
@@ -92,7 +92,7 @@ jobs:
 
       - name: Checkout official SagerNet/sing-box (${{ env.SINGBOX_VERSION }})
         if: steps.cache-libbox.outputs.cache-hit != 'true'
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           repository: SagerNet/sing-box
           ref: ${{ env.SINGBOX_VERSION }}
@@ -165,7 +165,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Check release secrets availability
         id: release_secrets

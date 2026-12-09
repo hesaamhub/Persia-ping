@@ -500,3 +500,10 @@ void main() {
     );
   });
 }
+
+/// TEMPORARY: exposed for diag_overflow_test.dart only.
+AppController buildControllerForDiagnostics({
+  required bool isPersian,
+  required bool isDark,
+}) =>
+    _buildController(isPersian: isPersian, isDark: isDark);

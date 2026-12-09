@@ -35,7 +35,7 @@ jobs:
           CAPTURE_VISUAL_QA: '1'
         run: |
           set +e
-          flutter test -r expanded > /tmp/test.txt 2>&1
+          flutter test test/diag_overflow_test.dart -r expanded > /tmp/test.txt 2>&1
           echo "test exit code: $?"
 
       - name: Publish test output as a check run (readable via API)

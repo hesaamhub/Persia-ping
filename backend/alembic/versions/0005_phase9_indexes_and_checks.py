@@ -1,6 +1,11 @@
 """Phase 9: order idempotency, panel revoke retry state, composite indexes, and check constraints
 
-Revision ID: 0005_phase9_idempotency_retries_indexes_checks
+Keep revision ids at <= 32 characters: Alembic hardcodes the
+alembic_version.version_num column as String(32), so a longer id fails on
+PostgreSQL with StringDataRightTruncationError when the version row is
+written (it silently passes on SQLite, which is all CI runs).
+
+Revision ID: 0005_phase9_indexes_and_checks
 Revises: 0004_trial_two_phase_settings
 Create Date: 2026-12-09 06:00:00.000000
 """
@@ -11,7 +16,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = "0005_phase9_idempotency_retries_indexes_checks"
+revision: str = "0005_phase9_indexes_and_checks"
 down_revision: Union[str, None] = "0004_trial_two_phase_settings"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

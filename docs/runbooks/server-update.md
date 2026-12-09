@@ -141,7 +141,7 @@ docker compose up -d postgres redis
 docker compose exec -T postgres psql -U persiaping -d persiaping -c "select version_num from alembic_version;"
 ```
 
-انتظار: نسخهٔ نهایی **`0005_phase9_idempotency_retries_indexes_checks`**.
+انتظار: نسخهٔ نهایی **`0005_phase9_indexes_and_checks`**.
 
 > اگر روی سرور نسخهٔ قبلی `0002` بوده، این دستور سه مایگریشن `0003`، `0004`، `0005` را پشت سر هم اجرا می‌کند؛ مشکلی نیست و تکرارش هم بی‌خطر است.
 
@@ -222,7 +222,7 @@ docker compose --profile certbot logs --tail=30 certbot
 - [ ] بکاپ گرفته شد و فایلش موجود است
 - [ ] `HEAD` روی `93b99b7` است
 - [ ] `.env` بکاپ گرفته شد و `PLAY_INTEGRITY_ENFORCE=false` ست است
-- [ ] `alembic_version` = `0005_phase9_idempotency_retries_indexes_checks`
+- [ ] `alembic_version` = `0005_phase9_indexes_and_checks`
 - [ ] `/v1/health` مقدار ok می‌دهد و پنل ادمین `200` می‌دهد
 - [ ] `docker compose ps` همه سالم
 - [ ] اپ اندروید نسخهٔ قبلی هنوز وصل می‌شود (سازگاری API حفظ شده؛ فقط فیلدهای جدید اضافه شده‌اند)

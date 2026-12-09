@@ -64,12 +64,12 @@ if [[ ! -r "$BACKUP_FILE" ]]; then
   exit 1
 fi
 
-if [[ -f "$DEPLOY_DIR/.env" ]]; then
-  # shellcheck disable=SC1091
-  source "$DEPLOY_DIR/.env"
-fi
+# shellcheck source=deploy/scripts/_env_gpg.sh
+source "$SCRIPT_DIR/_env_gpg.sh"
+env_load_file "$DEPLOY_DIR/.env"
+env_resolve_passphrase
 
-: "${BACKUP_ENCRYPTION_PASSPHRASE:?BACKUP_ENCRYPTION_PASSPHRASE must be set (in deploy/.env or environment)}"
+: "${BACKUP_ENCRYPTION_PASSPHRASE:?BACKUP_ENCRYPTION_PASSPHRASE must be set (deploy/.env, BACKUP_PASSPHRASE_FILE, or environment)}"
 : "${POSTGRES_USER:=persiaping}"
 : "${POSTGRES_DB:=persiaping}"
 
@@ -77,8 +77,7 @@ COMPOSE_FILE="$DEPLOY_DIR/docker-compose.yml"
 
 if [[ "$DRY_RUN" == "true" ]]; then
   echo "[dry-run] Verifying GPG decryption and gzip stream for: $BACKUP_FILE"
-  gpg --batch --yes --passphrase-fd 3 -d "$BACKUP_FILE" 3<<<"$BACKUP_ENCRYPTION_PASSPHRASE" \
-    | gunzip -t
+  gpg_decrypt "$BACKUP_FILE" | gunzip -t
   echo "[dry-run] Backup archive verified cleanly (target DB: ${POSTGRES_DB}, user: ${POSTGRES_USER}). No database changes were made."
   exit 0
 fi
@@ -104,7 +103,7 @@ if [[ "${TABLE_COUNT:-0}" -gt 0 && "$FORCE" == "true" ]]; then
 fi
 
 echo "Restoring '$BACKUP_FILE' into database '$POSTGRES_DB'..."
-gpg --batch --yes --passphrase-fd 3 -d "$BACKUP_FILE" 3<<<"$BACKUP_ENCRYPTION_PASSPHRASE" \
+gpg_decrypt "$BACKUP_FILE" \
   | gunzip -c \
   | docker compose -f "$COMPOSE_FILE" exec -T postgres \
       psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"

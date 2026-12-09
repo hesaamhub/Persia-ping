@@ -34,23 +34,16 @@ jobs:
         shell: bash
         run: |
           set +e
-          flutter analyze --no-fatal-infos --format machine > /tmp/analyze.txt 2>&1
+          flutter analyze --no-fatal-infos > /tmp/analyze.txt 2>&1
           echo "analyze exit code: $?"
           echo "--- raw output (first 120 lines) ---"
           head -120 /tmp/analyze.txt
           echo "--- end raw output ---"
           # Publish the first diagnostics as annotations so they can be read via the API
-          grep -E '^(ERROR|WARNING|INFO)\|' /tmp/analyze.txt | head -9 | while IFS='|' read -r sev type code file line col msg; do
-            case "$sev" in
-              ERROR) echo "::error file=$file,line=$line,col=$col::$code: $msg";;
-              WARNING) echo "::warning file=$file,line=$line,col=$col::$code: $msg";;
-              *) echo "::notice file=$file,line=$line,col=$col::$code: $msg";;
-            esac
-          done
-          echo "TOTAL_DIAGNOSTICS=$(grep -cE '^(ERROR|WARNING|INFO)\|' /tmp/analyze.txt)"
-          echo "TOTAL_ERRORS=$(grep -cE '^ERROR\|' /tmp/analyze.txt)"
-          echo "TOTAL_WARNINGS=$(grep -cE '^WARNING\|' /tmp/analyze.txt)"
-          echo "TOTAL_INFOS=$(grep -cE '^INFO\|' /tmp/analyze.txt)"
+          echo "TOTAL_ISSUES=$(grep -cE '^\s+(error|warning|info) ' /tmp/analyze.txt)"
+          echo "TOTAL_ERRORS=$(grep -cE '^\s+error ' /tmp/analyze.txt)"
+          echo "TOTAL_WARNINGS=$(grep -cE '^\s+warning ' /tmp/analyze.txt)"
+          echo "TOTAL_INFOS=$(grep -cE '^\s+info ' /tmp/analyze.txt)"
           exit 0
 
       - name: Publish diagnostics as a check run (readable via API)

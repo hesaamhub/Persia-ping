@@ -1,26 +1,79 @@
 class RemoteAppConfig {
   final bool emailOtpEnabled;
   final bool playIntegrityEnforced;
-  final String? minAppVersion;
+  final String? minSupportedVersion;
+  final String? latestVersion;
+  final bool forceUpdate;
   final bool maintenanceMode;
+  final String maintenanceMessage;
+  final bool broadcastBannerEnabled;
+  final String broadcastBannerFa;
+  final String broadcastBannerEn;
   final bool showNoLogsClaim;
+  final String supportHandle;
+  final String supportTelegramUrl;
 
   const RemoteAppConfig({
     this.emailOtpEnabled = false,
     this.playIntegrityEnforced = false,
-    this.minAppVersion,
+    this.minSupportedVersion,
+    this.latestVersion,
+    this.forceUpdate = false,
     this.maintenanceMode = false,
+    this.maintenanceMessage = '',
+    this.broadcastBannerEnabled = false,
+    this.broadcastBannerFa = '',
+    this.broadcastBannerEn = '',
     this.showNoLogsClaim = false,
+    this.supportHandle = '@Echclub_Admin',
+    this.supportTelegramUrl = 'https://t.me/Echclub_Admin',
   });
+
+  String? get minAppVersion => minSupportedVersion;
 
   factory RemoteAppConfig.fromJson(Map<String, dynamic> json) {
     return RemoteAppConfig(
       emailOtpEnabled: json['email_otp_enabled'] == true,
-      playIntegrityEnforced: json['play_integrity_enforced'] == true,
-      minAppVersion: json['min_app_version']?.toString(),
+      playIntegrityEnforced: json['play_integrity_enforce'] == true ||
+          json['play_integrity_enforced'] == true,
+      minSupportedVersion: (json['min_supported_version'] ??
+              json['min_app_version'])
+          ?.toString(),
+      latestVersion: json['latest_version']?.toString(),
+      forceUpdate: json['force_update'] == true,
       maintenanceMode: json['maintenance_mode'] == true,
+      maintenanceMessage: (json['maintenance_message'] ?? '').toString(),
+      broadcastBannerEnabled: json['broadcast_banner_enabled'] == true,
+      broadcastBannerFa: (json['broadcast_banner_fa'] ?? '').toString(),
+      broadcastBannerEn: (json['broadcast_banner_en'] ?? '').toString(),
       showNoLogsClaim: json['show_no_logs_claim'] == true,
+      supportHandle: (json['support_handle'] ?? '@Echclub_Admin').toString(),
+      supportTelegramUrl:
+          (json['support_telegram_url'] ?? 'https://t.me/Echclub_Admin')
+              .toString(),
     );
+  }
+
+  /// Compares dot-separated semantic versions (major.minor.patch).
+  /// Returns true when [current] is strictly below [minimum].
+  static bool isVersionBelow(String current, String? minimum) {
+    if (minimum == null || minimum.trim().isEmpty) return false;
+    final curParts = _parseVersion(current);
+    final minParts = _parseVersion(minimum);
+    for (int i = 0; i < 3; i++) {
+      if (curParts[i] < minParts[i]) return true;
+      if (curParts[i] > minParts[i]) return false;
+    }
+    return false;
+  }
+
+  static List<int> _parseVersion(String raw) {
+    final cleaned = raw.trim().split('+').first.split('-').first;
+    final segments = cleaned.split('.');
+    return List<int>.generate(3, (index) {
+      if (index >= segments.length) return 0;
+      return int.tryParse(segments[index].trim()) ?? 0;
+    });
   }
 }
 
@@ -39,6 +92,22 @@ class AuthSession {
     this.displayName,
   });
 
+  AuthSession copyWith({
+    String? accessToken,
+    String? refreshToken,
+    String? userId,
+    String? email,
+    String? displayName,
+  }) {
+    return AuthSession(
+      accessToken: accessToken ?? this.accessToken,
+      refreshToken: refreshToken ?? this.refreshToken,
+      userId: userId ?? this.userId,
+      email: email ?? this.email,
+      displayName: displayName ?? this.displayName,
+    );
+  }
+
   factory AuthSession.fromJson(Map<String, dynamic> json) {
     final user = (json['user'] as Map<String, dynamic>?) ?? const {};
     return AuthSession(
@@ -55,26 +124,48 @@ class AuthSession {
 
 class UserEntitlement {
   final String planName;
+  final String planNameFa;
+  final String planNameEn;
   final String status;
+  final String kind;
   final bool isPaid;
   final bool isTrial;
+  final bool trialEligible;
   final int trialDay;
   final int trialTotalDays;
+  final int daysLeft;
   final int dailyLimitMb;
   final int dailyUsedMb;
+  final int maxDevices;
+  final int devicesUsed;
+  final bool hasGaming;
   final DateTime? expiresAt;
 
   const UserEntitlement({
     this.planName = 'Free Tier',
+    this.planNameFa = 'سهمیه رایگان',
+    this.planNameEn = 'Free Tier',
     this.status = 'free',
+    this.kind = 'free',
     this.isPaid = false,
     this.isTrial = false,
+    this.trialEligible = true,
     this.trialDay = 1,
     this.trialTotalDays = 3,
+    this.daysLeft = 0,
     this.dailyLimitMb = 100,
     this.dailyUsedMb = 0,
+    this.maxDevices = 1,
+    this.devicesUsed = 0,
+    this.hasGaming = false,
     this.expiresAt,
   });
+
+  String localizedPlanName(bool isPersian) {
+    if (isPersian && planNameFa.isNotEmpty) return planNameFa;
+    if (!isPersian && planNameEn.isNotEmpty) return planNameEn;
+    return planName;
+  }
 
   double get usageRatio {
     if (isPaid || dailyLimitMb <= 0) return 0;
@@ -82,28 +173,97 @@ class UserEntitlement {
   }
 
   factory UserEntitlement.fromJson(Map<String, dynamic> json) {
-    final status = (json['status'] ?? 'free').toString().toLowerCase();
-    final isPaid =
-        status == 'active' || status == 'paid' || json['is_paid'] == true;
-    final isTrial = status == 'trial' || json['is_trial'] == true;
+    final nestedSub = json['subscription'];
+    final Map<String, dynamic> sub = nestedSub is Map
+        ? Map<String, dynamic>.from(
+            nestedSub.map((k, v) => MapEntry(k.toString(), v)),
+          )
+        : json;
+
+    final rawKind = (sub['kind'] ?? '').toString().toLowerCase();
+    final rawStatus = (sub['status'] ??
+            (json['claimed'] == true ? 'active' : 'free'))
+        .toString()
+        .toLowerCase();
+
+    final isTrial = rawKind == 'trial' ||
+        rawStatus == 'trial' ||
+        sub['is_trial'] == true ||
+        json['claimed'] == true;
+    final isUnlimited = sub['is_unlimited'] == true;
+    final isPaid = !isTrial &&
+        (rawKind == 'paid' ||
+            isUnlimited ||
+            rawStatus == 'active' ||
+            rawStatus == 'paid' ||
+            sub['is_paid'] == true);
+
+    final dataLimitBytes = (sub['data_limit_bytes'] as num?)?.toInt();
+    final usedTrafficBytes = (sub['used_traffic_bytes'] as num?)?.toInt();
+    final computedLimitMb = isUnlimited
+        ? 0
+        : (dataLimitBytes != null && dataLimitBytes > 0
+            ? (dataLimitBytes / (1024 * 1024)).round()
+            : (sub['daily_limit_mb'] as num?)?.toInt() ??
+                (isTrial ? 3072 : 100));
+    final computedUsedMb = usedTrafficBytes != null && usedTrafficBytes >= 0
+        ? (usedTrafficBytes / (1024 * 1024)).round()
+        : (sub['daily_used_mb'] as num?)?.toInt() ?? 0;
+
+    final daysLeft = (sub['days_left'] as num?)?.toInt() ?? 0;
+    final totalTrialDays = (sub['trial_total_days'] as num?)?.toInt() ?? 3;
+    final computedTrialDay = (sub['trial_day'] as num?)?.toInt() ??
+        (isTrial
+            ? (totalTrialDays - daysLeft + 1).clamp(1, totalTrialDays)
+            : 1);
+
+    final planNameEn = (sub['plan_name_en'] ??
+            sub['plan_name'] ??
+            (isPaid
+                ? 'Pro Unlimited'
+                : isTrial
+                    ? 'Free Trial'
+                    : 'Free Tier'))
+        .toString();
+    final planNameFa = (sub['plan_name_fa'] ??
+            (isPaid
+                ? 'اشتراک نامحدود'
+                : isTrial
+                    ? 'تست رایگان'
+                    : 'سهمیه رایگان'))
+        .toString();
+
+    final trialEligible = json.containsKey('trial_eligible')
+        ? json['trial_eligible'] == true
+        : (!isPaid && !isTrial);
+
     return UserEntitlement(
-      planName: (json['plan_name'] ??
-              (isPaid
-                  ? 'Pro Unlimited'
-                  : isTrial
-                      ? 'Free Trial'
-                      : 'Free Tier'))
-          .toString(),
-      status: status,
+      planName: planNameEn,
+      planNameFa: planNameFa,
+      planNameEn: planNameEn,
+      status: rawStatus,
+      kind: rawKind.isNotEmpty
+          ? rawKind
+          : (isPaid
+              ? 'paid'
+              : isTrial
+                  ? 'trial'
+                  : 'free'),
       isPaid: isPaid,
       isTrial: isTrial,
-      trialDay: (json['trial_day'] as num?)?.toInt() ?? 1,
-      trialTotalDays: (json['trial_total_days'] as num?)?.toInt() ?? 3,
-      dailyLimitMb: (json['daily_limit_mb'] as num?)?.toInt() ??
-          (isTrial ? 1024 : 100),
-      dailyUsedMb: (json['daily_used_mb'] as num?)?.toInt() ?? 0,
-      expiresAt: json['expires_at'] != null
-          ? DateTime.tryParse(json['expires_at'].toString())
+      trialEligible: trialEligible,
+      trialDay: computedTrialDay,
+      trialTotalDays: totalTrialDays,
+      daysLeft: daysLeft,
+      dailyLimitMb: computedLimitMb,
+      dailyUsedMb: computedUsedMb,
+      maxDevices: (sub['max_devices'] as num?)?.toInt() ??
+          (json['max_devices'] as num?)?.toInt() ??
+          1,
+      devicesUsed: (json['devices_used'] as num?)?.toInt() ?? 0,
+      hasGaming: sub['has_gaming'] == true,
+      expiresAt: sub['expires_at'] != null
+          ? DateTime.tryParse(sub['expires_at'].toString())
           : null,
     );
   }
@@ -184,8 +344,7 @@ class VpnServerNode {
     final rawSection =
         (json['config_section'] ?? json['singbox_section'] ?? 'outbounds')
             .toString();
-    final section =
-        rawSection == 'endpoints' ? 'endpoints' : 'outbounds';
+    final section = rawSection == 'endpoints' ? 'endpoints' : 'outbounds';
 
     Map<String, dynamic> sbConfig = const {};
     final candidate = json['singbox_config'] ?? json['outbound'];
@@ -208,8 +367,7 @@ class VpnServerNode {
       if (peers.isNotEmpty && peers.first is Map) {
         final firstPeer = peers.first as Map;
         resolvedHost = (firstPeer['address'] ?? '').toString();
-        resolvedPort =
-            (firstPeer['port'] as num?)?.toInt() ?? resolvedPort;
+        resolvedPort = (firstPeer['port'] as num?)?.toInt() ?? resolvedPort;
       }
     }
 
@@ -308,35 +466,98 @@ class SubscriptionPlan {
   final String id;
   final String code;
   final String name;
+  final String nameFa;
+  final String nameEn;
   final String description;
   final int durationDays;
   final int priceAmount;
   final String currency;
   final int maxDevices;
+  final bool isUnlimited;
 
   const SubscriptionPlan({
     required this.id,
     required this.code,
     required this.name,
-    required this.description,
+    this.nameFa = '',
+    this.nameEn = '',
+    this.description = '',
     required this.durationDays,
     required this.priceAmount,
-    required this.currency,
+    this.currency = 'Toman',
     required this.maxDevices,
+    this.isUnlimited = true,
   });
 
+  String localizedName(bool isPersian) {
+    if (isPersian && nameFa.isNotEmpty) return nameFa;
+    if (!isPersian && nameEn.isNotEmpty) return nameEn;
+    return name;
+  }
+
   factory SubscriptionPlan.fromJson(Map<String, dynamic> json) {
+    final nameEn = (json['name_en'] ?? json['name'] ?? 'Plan').toString();
+    final nameFa = (json['name_fa'] ?? nameEn).toString();
+    final priceToman = (json['price_toman'] as num?)?.toInt();
+    final fallbackPrice = (json['price_amount'] as num?)?.toInt() ??
+        (json['price_irr'] as num?)?.toInt() ??
+        0;
     return SubscriptionPlan(
       id: (json['id'] ?? '').toString(),
       code: (json['code'] ?? json['slug'] ?? '').toString(),
-      name: (json['name'] ?? 'Plan').toString(),
+      name: nameEn,
+      nameFa: nameFa,
+      nameEn: nameEn,
       description: (json['description'] ?? '').toString(),
       durationDays: (json['duration_days'] as num?)?.toInt() ?? 30,
-      priceAmount: (json['price_amount'] as num?)?.toInt() ??
-          (json['price_irr'] as num?)?.toInt() ??
-          0,
+      priceAmount: priceToman ?? fallbackPrice,
+      currency: (json['currency'] ?? (priceToman != null ? 'Toman' : 'IRR'))
+          .toString(),
+      maxDevices: (json['max_devices'] as num?)?.toInt() ?? 1,
+      isUnlimited: json['is_unlimited'] != false,
+    );
+  }
+}
+
+class OrderInfo {
+  final String id;
+  final String orderCode;
+  final String planId;
+  final int amountToman;
+  final int amountRial;
+  final int discountToman;
+  final int bonusDays;
+  final String currency;
+  final String status;
+  final String? paymentUrl;
+
+  const OrderInfo({
+    required this.id,
+    required this.orderCode,
+    required this.planId,
+    required this.amountToman,
+    required this.amountRial,
+    this.discountToman = 0,
+    this.bonusDays = 0,
+    this.currency = 'IRR',
+    required this.status,
+    this.paymentUrl,
+  });
+
+  bool get isPaid => status.toLowerCase() == 'paid';
+
+  factory OrderInfo.fromJson(Map<String, dynamic> json) {
+    return OrderInfo(
+      id: (json['id'] ?? '').toString(),
+      orderCode: (json['order_code'] ?? '').toString(),
+      planId: (json['plan_id'] ?? '').toString(),
+      amountToman: (json['amount_toman'] as num?)?.toInt() ?? 0,
+      amountRial: (json['amount_rial'] as num?)?.toInt() ?? 0,
+      discountToman: (json['discount_toman'] as num?)?.toInt() ?? 0,
+      bonusDays: (json['bonus_days'] as num?)?.toInt() ?? 0,
       currency: (json['currency'] ?? 'IRR').toString(),
-      maxDevices: (json['max_devices'] as num?)?.toInt() ?? 3,
+      status: (json['status'] ?? 'pending').toString(),
+      paymentUrl: json['payment_url']?.toString(),
     );
   }
 }
@@ -345,12 +566,16 @@ class SpeedTestResult {
   final int latencyMs;
   final int jitterMs;
   final double downloadMbps;
+  final int bytesDownloaded;
+  final bool isMeasured;
   final DateTime measuredAt;
 
   const SpeedTestResult({
     required this.latencyMs,
     required this.jitterMs,
     required this.downloadMbps,
+    this.bytesDownloaded = 0,
+    this.isMeasured = true,
     required this.measuredAt,
   });
 }

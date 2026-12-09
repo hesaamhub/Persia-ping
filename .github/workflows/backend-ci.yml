@@ -1,15 +1,17 @@
-name: Backend CI (Lint, Unit & Integration Tests)
+name: Backend CI (Lint, Migrations, Unit & Integration Tests)
 
 on:
   push:
     branches: [main, 'fixes-*']
     paths:
       - 'backend/**'
+      - 'flutter_app/lib/data/**'
       - '.github/workflows/backend-ci.yml'
   pull_request:
     branches: [main]
     paths:
       - 'backend/**'
+      - 'flutter_app/lib/data/**'
       - '.github/workflows/backend-ci.yml'
   workflow_dispatch:
 
@@ -33,23 +35,31 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: backend/requirements-dev.txt
 
-      - name: Install backend dependencies
+      - name: Install backend dev & runtime dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
 
       - name: Bytecode syntax check
         run: python -m compileall -q app tests
 
+      - name: Verify reversible Alembic migrations (upgrade -> downgrade -> upgrade)
+        run: |
+          TMP_DB="$(mktemp /tmp/alembic_ci_XXXXXX.db)"
+          DATABASE_URL="sqlite+aiosqlite:///${TMP_DB}" alembic upgrade head
+          DATABASE_URL="sqlite+aiosqlite:///${TMP_DB}" alembic downgrade -1
+          DATABASE_URL="sqlite+aiosqlite:///${TMP_DB}" alembic upgrade head
+          rm -f "${TMP_DB}"
+
       - name: Run unit tests (unittest)
         run: python -m unittest discover -s tests -p "test_unit_*.py" -v
 
-      - name: Run full pytest suite (unit + integration)
+      - name: Run full pytest suite (unit + contract + integration)
         run: python -m pytest -v
 
-      - name: Verify production startup secret guard fails closed on weak secrets
+      - name: Verify production startup secret & proxy-CIDR guard fails closed
         run: |
           python - <<'PY'
           import secrets
@@ -63,13 +73,28 @@ jobs:
           except RuntimeError as exc:
               print("OK: empty production secrets rejected ->", exc)
 
-          # Must succeed when all required production secrets are strong
+          # Must reject loopback-only TRUSTED_PROXY_CIDRS in production
+          try:
+              Settings(
+                  APP_ENV="production",
+                  JWT_SECRET_KEY=secrets.token_urlsafe(48),
+                  ADMIN_JWT_SECRET_KEY=secrets.token_urlsafe(48),
+                  HASH_PEPPER=secrets.token_urlsafe(32),
+                  FIELD_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+                  TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128",
+              ).validate_startup_secrets()
+              raise SystemExit("FAIL: production started with loopback-only TRUSTED_PROXY_CIDRS")
+          except RuntimeError as exc:
+              print("OK: loopback-only TRUSTED_PROXY_CIDRS rejected ->", exc)
+
+          # Must succeed when all required production secrets & proxy subnet are valid
           Settings(
               APP_ENV="production",
               JWT_SECRET_KEY=secrets.token_urlsafe(48),
               ADMIN_JWT_SECRET_KEY=secrets.token_urlsafe(48),
               HASH_PEPPER=secrets.token_urlsafe(32),
               FIELD_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+              TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128,172.30.0.0/24",
           ).validate_startup_secrets()
-          print("OK: valid production secrets accepted")
+          print("OK: valid production secrets and TRUSTED_PROXY_CIDRS accepted")
           PY

@@ -27,6 +27,10 @@ class FakePanelClient:
         self.circuit_state = "closed"
         self.users: dict[str, dict[str, Any]] = {}
         self.deleted_usernames: list[str] = []
+        self.revoked_usernames: list[str] = []
+        self.fail_revocations: bool = False
+        self.probe_refresh_calls: int = 0
+        self.get_user_calls: int = 0
 
     async def close(self) -> None:
         return None
@@ -46,6 +50,7 @@ class FakePanelClient:
             "group_ids": list(group_ids),
             "subscription_url": f"https://internal-panel.invalid/sub/{username}",
             "used_traffic": 0,
+            "status": "active",
         }
         self.users[username] = record
         return record
@@ -71,37 +76,46 @@ class FakePanelClient:
         return rec
 
     async def get_user(self, username: str) -> Optional[dict[str, Any]]:
+        self.get_user_calls += 1
         return self.users.get(username)
 
     async def revoke_user_subscription(self, username: str) -> dict[str, Any]:
+        if self.fail_revocations:
+            raise RuntimeError("Simulated panel revoke failure")
+        self.revoked_usernames.append(username)
         return {"revoked": username}
 
     async def delete_user(self, username: str) -> None:
+        if self.fail_revocations:
+            raise RuntimeError("Simulated panel delete failure")
         self.deleted_usernames.append(username)
         self.users.pop(username, None)
 
+    def _probe_entries(self) -> list[RawProbeServer]:
+        return [
+            RawProbeServer(
+                group_id=1,
+                section="outbounds",
+                raw_entry={"tag": "🇳🇱🇮🇷 Amsterdam Crown echVPN", "type": "vless", "server": "198.51.100.1"},
+            ),
+            RawProbeServer(
+                group_id=6,
+                section="outbounds",
+                raw_entry={"tag": "🇮🇷 Tehran Hummus echVPN", "type": "vless", "server": "198.51.100.2"},
+            ),
+            RawProbeServer(
+                group_id=7,
+                section="endpoints",
+                raw_entry={"tag": "🇩🇪 Frankfurt Gaming Pro", "type": "wireguard", "peers": []},
+            ),
+        ]
+
+    async def get_cached_probe_catalog(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
+        return (self._probe_entries(), False, datetime.now(timezone.utc).isoformat())
+
     async def refresh_probe_catalog(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
-        return (
-            [
-                RawProbeServer(
-                    group_id=1,
-                    section="outbounds",
-                    raw_entry={"tag": "🇳🇱🇮🇷 Amsterdam Crown echVPN", "type": "vless", "server": "198.51.100.1"},
-                ),
-                RawProbeServer(
-                    group_id=6,
-                    section="outbounds",
-                    raw_entry={"tag": "🇮🇷 Tehran Hummus echVPN", "type": "vless", "server": "198.51.100.2"},
-                ),
-                RawProbeServer(
-                    group_id=7,
-                    section="endpoints",
-                    raw_entry={"tag": "🇩🇪 Frankfurt Gaming Pro", "type": "wireguard", "peers": []},
-                ),
-            ],
-            False,
-            datetime.now(timezone.utc).isoformat(),
-        )
+        self.probe_refresh_calls += 1
+        return (self._probe_entries(), False, datetime.now(timezone.utc).isoformat())
 
     async def fetch_singbox_subscription(self, subscription_url: str, cache_key: str) -> dict[str, Any]:
         _ = subscription_url, cache_key
@@ -612,11 +626,12 @@ async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
     )
     assert rc.status_code == 200 and rc.json()["latest_version"] == "1.1.0"
 
-    sp = await client.put(
+    # Attempting to pass enforce_admin_2fa over HTTP must be rejected with 422 (extra="forbid")
+    sp_bad = await client.put(
         "/admin/api/settings/security",
         headers=super_headers,
         json={
-            "enforce_admin_2fa": True,
+            "enforce_admin_2fa": False,
             "play_integrity_enforce": True,
             "max_devices_per_account": 2,
             "admin_session_ttl_minutes": 45,
@@ -625,7 +640,23 @@ async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
             "allowed_admin_cidrs": "",
         },
     )
-    assert sp.status_code == 200 and sp.json()["admin_session_ttl_minutes"] == 45
+    assert sp_bad.status_code == 422
+
+    sp = await client.put(
+        "/admin/api/settings/security",
+        headers=super_headers,
+        json={
+            "play_integrity_enforce": True,
+            "max_devices_per_account": 2,
+            "admin_session_ttl_minutes": 45,
+            "rate_limit_login_per_5m": 8,
+            "block_disposable_emails": True,
+            "allowed_admin_cidrs": "",
+        },
+    )
+    assert sp.status_code == 200
+    assert sp.json()["admin_session_ttl_minutes"] == 45
+    assert sp.json()["enforce_admin_2fa"] is True
 
     # Create a scoped 'support' operator and verify server-side RBAC blocks security policy mutation!
     op = await client.post(
@@ -654,7 +685,6 @@ async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
         "/admin/api/settings/security",
         headers=support_headers,
         json={
-            "enforce_admin_2fa": False,
             "play_integrity_enforce": False,
             "max_devices_per_account": 5,
             "admin_session_ttl_minutes": 120,
@@ -888,6 +918,549 @@ async def test_admin_totp_confirm_and_login_rate_limits(test_ctx: dict[str, Any]
     )
     assert blocked_login.status_code == 429
     assert "Retry-After" in blocked_login.headers
+
+
+async def _create_and_login_admin(
+    ctx: dict[str, Any],
+    *,
+    username: str,
+    role: str = "super_admin",
+    password: str = "SuperSecret!2026",
+) -> tuple[dict[str, str], str, list[str]]:
+    from urllib.parse import parse_qs, urlparse
+    from app.core.security_primitives import compute_totp_code, hash_password
+    from app.models import AdminUser
+
+    client: AsyncClient = ctx["client"]
+    session_factory = ctx["session_factory"]
+
+    async with session_factory() as db:
+        db.add(
+            AdminUser(
+                username=username,
+                email=f"{username}@persiaping.app",
+                role=role,
+                password_hash=hash_password(password, iterations=10_000),
+                totp_enabled=False,
+                is_active=True,
+            )
+        )
+        await db.commit()
+
+    r1 = await client.post("/admin/api/auth/login", json={"username": username, "password": password})
+    assert r1.status_code == 200
+    secret = parse_qs(urlparse(r1.json()["totp_uri"]).query)["secret"][0]
+    r2 = await client.post(
+        "/admin/api/auth/totp/confirm",
+        json={"username": username, "password": password, "totp_code": compute_totp_code(secret)},
+    )
+    assert r2.status_code == 200
+    body = r2.json()
+    return (
+        {"Authorization": f"Bearer {body['access_token']}"},
+        secret,
+        list(body.get("backup_codes") or []),
+    )
+
+
+@pytest.mark.asyncio
+async def test_trial_data_gb_propagation_and_group7_invariant(test_ctx: dict[str, Any]) -> None:
+    client: AsyncClient = test_ctx["client"]
+    panel: FakePanelClient = test_ctx["panel"]
+
+    admin_headers, _, _ = await _create_and_login_admin(test_ctx, username="trial_cfg_admin")
+    upd = await client.put(
+        "/admin/api/settings/trial",
+        headers=admin_headers,
+        json={
+            "trial_enabled": True,
+            "trial_days": 5,
+            "trial_data_gb": 7,
+            "show_no_logs_claim": True,
+        },
+    )
+    assert upd.status_code == 200
+    assert upd.json()["trial_data_gb"] == 7
+    assert upd.json()["trial_days"] == 5
+
+    tokens = await _login_via_email(test_ctx, "gbuser@gmail.com", "device-gb-00001")
+    claim = await client.post(
+        "/v1/trial/claim",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+        json={},
+    )
+    assert claim.status_code == 201
+    assert claim.json()["data_limit_bytes"] == 7 * (1024 ** 3)
+    assert claim.json()["has_gaming"] is False
+    p_rec = next(iter(panel.users.values()))
+    assert p_rec["data_limit"] == 7 * (1024 ** 3)
+    assert p_rec["group_ids"] == [1, 6]
+
+
+@pytest.mark.asyncio
+async def test_security_policy_switches_enforced_live(test_ctx: dict[str, Any]) -> None:
+    import jwt
+
+    client: AsyncClient = test_ctx["client"]
+    settings: Settings = test_ctx["settings"]
+    admin_headers, _, backup_codes = await _create_and_login_admin(test_ctx, username="sec_switch_admin")
+
+    # Configure custom TTL=15m, rate_limit_login_per_5m=3, block_disposable_emails=False, max_devices_per_account=1
+    upd = await client.put(
+        "/admin/api/settings/security",
+        headers=admin_headers,
+        json={
+            "play_integrity_enforce": False,
+            "max_devices_per_account": 1,
+            "admin_session_ttl_minutes": 15,
+            "rate_limit_login_per_5m": 3,
+            "block_disposable_emails": False,
+            "allowed_admin_cidrs": "",
+        },
+    )
+    assert upd.status_code == 200
+
+    # 1. block_disposable_emails=False allows disposable domain
+    ok_disp = await client.post(
+        "/v1/auth/email/request",
+        json={"email": "allowed@mailinator.com", "device_id": "device-disp-0001"},
+    )
+    assert ok_disp.status_code == 202
+
+    # 2. rate_limit_login_per_5m=3 blocks 4th verify attempt
+    for _ in range(3):
+        bad = await client.post(
+            "/v1/auth/email/verify",
+            json={"email": "allowed@mailinator.com", "code": "000000", "device_id": "device-disp-0001"},
+        )
+        assert bad.status_code == 400
+    limited = await client.post(
+        "/v1/auth/email/verify",
+        json={"email": "allowed@mailinator.com", "code": "000000", "device_id": "device-disp-0001"},
+    )
+    assert limited.status_code == 429
+
+    # 3. admin_session_ttl_minutes=15 reflected in newly issued admin JWT
+    relogin = await client.post(
+        "/admin/api/auth/login",
+        json={"username": "sec_switch_admin", "password": "SuperSecret!2026", "backup_code": backup_codes[0]},
+    )
+    assert relogin.status_code == 200
+    decoded = jwt.decode(
+        relogin.json()["access_token"],
+        settings.ADMIN_JWT_SECRET_KEY,
+        algorithms=["HS256"],
+        issuer=settings.API_DOMAIN,
+    )
+    assert decoded["exp"] - decoded["iat"] == 15 * 60
+
+    # 4. play_integrity_enforce=True rejects trial claim without attestation token
+    upd_pi = await client.put(
+        "/admin/api/settings/security",
+        headers=admin_headers,
+        json={
+            "play_integrity_enforce": True,
+            "max_devices_per_account": 1,
+            "admin_session_ttl_minutes": 15,
+            "rate_limit_login_per_5m": 10,
+            "block_disposable_emails": True,
+            "allowed_admin_cidrs": "",
+        },
+    )
+    assert upd_pi.status_code == 200
+
+    # Log in before enabling play_integrity_enforce is bypassed? No, test directly on /v1/auth/email/verify
+    r_req = await client.post(
+        "/v1/auth/email/request",
+        json={"email": "piuser@gmail.com", "device_id": "device-pi-00001"},
+    )
+    assert r_req.status_code == 202
+    r_ver = await client.post(
+        "/v1/auth/email/verify",
+        json={
+            "email": "piuser@gmail.com",
+            "code": test_ctx["sent_otps"]["piuser@gmail.com"],
+            "device_id": "device-pi-00001",
+        },
+    )
+    assert r_ver.status_code == 403
+
+    # 5. allowed_admin_cidrs blocks admin access from non-matching IP (127.0.0.1)
+    upd_cidr = await client.put(
+        "/admin/api/settings/security",
+        headers=admin_headers,
+        json={
+            "play_integrity_enforce": False,
+            "max_devices_per_account": 1,
+            "admin_session_ttl_minutes": 15,
+            "rate_limit_login_per_5m": 10,
+            "block_disposable_emails": True,
+            "allowed_admin_cidrs": "10.99.0.0/24",
+        },
+    )
+    assert upd_cidr.status_code == 200
+    blocked_admin = await client.get("/admin/api/overview", headers=admin_headers)
+    assert blocked_admin.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_panel_revoke_fails_closed_and_retries_via_admin(test_ctx: dict[str, Any]) -> None:
+    from sqlalchemy import select
+    from app.models import AuditLog, PanelAccount
+
+    client: AsyncClient = test_ctx["client"]
+    panel: FakePanelClient = test_ctx["panel"]
+    session_factory = test_ctx["session_factory"]
+
+    admin_headers, _, _ = await _create_and_login_admin(test_ctx, username="revoke_admin")
+    tokens = await _login_via_email(test_ctx, "revokeme@gmail.com", "device-rev-0001")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    claim = await client.post("/v1/trial/claim", headers=headers, json={})
+    assert claim.status_code == 201
+
+    devices = (await client.get("/v1/devices", headers=headers)).json()
+    device_id = devices[0]["id"]
+
+    # Simulate upstream panel failure during device removal
+    panel.fail_revocations = True
+    del_resp = await client.delete(f"/v1/devices/{device_id}", headers=headers)
+    assert del_resp.status_code == 204
+
+    async with session_factory() as db:
+        acc = await db.scalar(select(PanelAccount))
+        assert acc is not None
+        assert acc.status == "disabled"
+        assert acc.encrypted_sub_url is None
+        failed_log = await db.scalar(select(AuditLog).where(AuditLog.action == "panel.revoke_failed"))
+        assert failed_log is not None
+
+    # Panel recovers -> admin retries failed revocations
+    panel.fail_revocations = False
+    retry_resp = await client.post("/admin/api/panel/retry-revocations", headers=admin_headers)
+    assert retry_resp.status_code == 200
+    assert retry_resp.json() == {"attempted": 1, "succeeded": 1, "failed": 0}
+    assert len(panel.revoked_usernames) == 1
+
+    # Second retry is a no-op (already resolved)
+    retry_again = await client.post("/admin/api/panel/retry-revocations", headers=admin_headers)
+    assert retry_again.status_code == 200
+    assert retry_again.json()["attempted"] == 0
+
+
+@pytest.mark.asyncio
+async def test_admin_totp_replay_backup_codes_and_cli_reset(test_ctx: dict[str, Any]) -> None:
+    from app.cli import reset_admin_2fa_in_db
+    from app.core.security_primitives import compute_totp_code
+
+    client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
+
+    _, secret, backup_codes = await _create_and_login_admin(test_ctx, username="replay_admin")
+    assert len(backup_codes) == 8
+
+    # Reusing the exact same TOTP step that was used in /totp/confirm MUST fail!
+    same_code = compute_totp_code(secret)
+    replay = await client.post(
+        "/admin/api/auth/login",
+        json={"username": "replay_admin", "password": "SuperSecret!2026", "totp_code": same_code},
+    )
+    assert replay.status_code == 401
+
+    # One-time backup code works once, then fails on reuse
+    bc_ok = await client.post(
+        "/admin/api/auth/login",
+        json={"username": "replay_admin", "password": "SuperSecret!2026", "backup_code": backup_codes[0]},
+    )
+    assert bc_ok.status_code == 200
+
+    bc_reuse = await client.post(
+        "/admin/api/auth/login",
+        json={"username": "replay_admin", "password": "SuperSecret!2026", "backup_code": backup_codes[0]},
+    )
+    assert bc_reuse.status_code == 401
+
+    # Break-glass CLI reset enforces ADMIN_2FA_RESET_SECRET
+    reset_settings = test_ctx["settings"].model_copy(
+        update={"ADMIN_2FA_RESET_SECRET": "super-secret-breakglass-token-2026"}
+    )
+    async with session_factory() as db:
+        with pytest.raises(PermissionError):
+            await reset_admin_2fa_in_db(
+                db=db,
+                username="replay_admin",
+                provided_secret="wrong-secret-value",
+                settings=reset_settings,
+            )
+
+        ok = await reset_admin_2fa_in_db(
+            db=db,
+            username="replay_admin",
+            provided_secret="super-secret-breakglass-token-2026",
+            settings=reset_settings,
+        )
+        assert ok is True
+
+    # Next login requires fresh TOTP enrollment
+    after_reset = await client.post(
+        "/admin/api/auth/login",
+        json={"username": "replay_admin", "password": "SuperSecret!2026"},
+    )
+    assert after_reset.status_code == 200
+    assert after_reset.json()["totp_setup_required"] is True
+
+
+@pytest.mark.asyncio
+async def test_readonly_servers_explicit_bind_concurrency_and_probe_cache(test_ctx: dict[str, Any]) -> None:
+    import asyncio
+    from sqlalchemy import select
+    from app.models import PanelAccount
+
+    client: AsyncClient = test_ctx["client"]
+    panel: FakePanelClient = test_ctx["panel"]
+    session_factory = test_ctx["session_factory"]
+
+    tokens = await _login_via_email(test_ctx, "binduser@gmail.com", "device-bind-0001")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    assert (await client.post("/v1/trial/claim", headers=headers, json={})).status_code == 201
+
+    # Detach device from slot to test explicit bind & read-only GET /v1/servers
+    async with session_factory() as db:
+        acc = await db.scalar(select(PanelAccount))
+        assert acc is not None
+        acc.device_id = None
+        acc.last_rebound_at = None
+        await db.commit()
+
+    # GET /v1/servers MUST be read-only and return 409 when unbound
+    unbound_resp = await client.get("/v1/servers", headers=headers)
+    assert unbound_resp.status_code == 409
+
+    # Concurrent POST /v1/devices/bind calls on same device are idempotent and claim slot 1
+    b1, b2 = await asyncio.gather(
+        client.post("/v1/devices/bind", headers=headers),
+        client.post("/v1/devices/bind", headers=headers),
+    )
+    assert b1.status_code == 200 and b2.status_code == 200
+    assert b1.json()["slot_index"] == 1
+    assert b2.json()["slot_index"] == 1
+
+    # Now GET /v1/servers succeeds without triggering an uncached upstream probe refresh
+    before_refresh = panel.probe_refresh_calls
+    ok_srv = await client.get("/v1/servers", headers=headers)
+    assert ok_srv.status_code == 200
+    assert panel.probe_refresh_calls == before_refresh
+
+
+@pytest.mark.asyncio
+async def test_subscription_expiry_sweeper_and_expired_trial_renewal(test_ctx: dict[str, Any]) -> None:
+    from datetime import timedelta
+    from sqlalchemy import select
+    from app.models import PanelAccount, Subscription
+    from app.services.provisioning import expire_stale_subscriptions
+
+    client: AsyncClient = test_ctx["client"]
+    panel: FakePanelClient = test_ctx["panel"]
+    settings: Settings = test_ctx["settings"]
+    session_factory = test_ctx["session_factory"]
+
+    tokens = await _login_via_email(test_ctx, "expireme@gmail.com", "device-exp-0001")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    assert (await client.post("/v1/trial/claim", headers=headers, json={})).status_code == 201
+
+    # Backdate trial expiry to the past
+    async with session_factory() as db:
+        sub = await db.scalar(select(Subscription))
+        assert sub is not None
+        sub.expires_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        await db.commit()
+
+        count = await expire_stale_subscriptions(db=db, panel_client=panel)
+        assert count == 1
+
+        refreshed_sub = await db.scalar(select(Subscription))
+        assert refreshed_sub is not None and refreshed_sub.status == "expired"
+        acc = await db.scalar(select(PanelAccount))
+        assert acc is not None and acc.status == "disabled"
+
+    # Purchasing a paid plan after an expired trial creates a fresh paid subscription from now
+    plans = (await client.get("/v1/plans")).json()
+    plan = plans[0]
+    order = (await client.post("/v1/orders", headers=headers, json={"plan_id": plan["id"]})).json()
+    payload = {
+        "event": "payment.paid",
+        "event_id": "evt-after-exp-1",
+        "token": f"tok_{order['order_code']}",
+        "status": "paid",
+        "order_id": order["order_code"],
+        "amount": str(order["amount_rial"]),
+        "payable_amount": str(order["amount_rial"]),
+        "received_amount": str(order["amount_rial"]),
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    sig = sign_tetra98_webhook(raw, int(time.time()), settings.TETRA98_WEBHOOK_SECRET)
+    wh = await client.post(
+        "/v1/payments/webhook",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-TetraPay-Event": "payment.paid",
+            "X-TetraPay-Event-Id": "evt-after-exp-1",
+            "X-TetraPay-Signature": sig,
+        },
+    )
+    assert wh.status_code == 200 and wh.json()["fulfilled"] is True
+
+    me = (await client.get("/v1/me", headers=headers)).json()
+    assert me["subscription"]["kind"] == "paid"
+    assert me["subscription"]["days_left"] >= plan["duration_days"] - 1
+
+
+@pytest.mark.asyncio
+async def test_promo_percent_bonus_days_and_atomic_max_uses(test_ctx: dict[str, Any]) -> None:
+    import asyncio
+
+    client: AsyncClient = test_ctx["client"]
+    settings: Settings = test_ctx["settings"]
+    admin_headers, _, _ = await _create_and_login_admin(test_ctx, username="promo_admin")
+
+    # Create a 20% discount promo with max_uses=1 and a +7 bonus_days promo
+    p_pct = await client.post(
+        "/admin/api/promos",
+        headers=admin_headers,
+        json={"code": "ONCE20", "kind": "percent", "value": 20, "max_uses": 1},
+    )
+    assert p_pct.status_code == 201
+
+    p_bonus = await client.post(
+        "/admin/api/promos",
+        headers=admin_headers,
+        json={"code": "BONUS7", "kind": "bonus_days", "value": 7, "max_uses": 10},
+    )
+    assert p_bonus.status_code == 201
+
+    plans = (await client.get("/v1/plans")).json()
+    plan = plans[0]
+
+    # Race 3 users for the single-use ONCE20 promo -> exactly 1 succeeds, 2 get 409!
+    u1 = await _login_via_email(test_ctx, "p1@gmail.com", "device-promo-0001")
+    u2 = await _login_via_email(test_ctx, "p2@gmail.com", "device-promo-0002")
+    u3 = await _login_via_email(test_ctx, "p3@gmail.com", "device-promo-0003")
+
+    res = await asyncio.gather(
+        client.post(
+            "/v1/orders",
+            headers={"Authorization": f"Bearer {u1['access_token']}"},
+            json={"plan_id": plan["id"], "discount_code": "once20"},
+        ),
+        client.post(
+            "/v1/orders",
+            headers={"Authorization": f"Bearer {u2['access_token']}"},
+            json={"plan_id": plan["id"], "discount_code": "ONCE20"},
+        ),
+        client.post(
+            "/v1/orders",
+            headers={"Authorization": f"Bearer {u3['access_token']}"},
+            json={"plan_id": plan["id"], "discount_code": "ONCE20"},
+        ),
+    )
+    statuses = sorted(r.status_code for r in res)
+    assert statuses == [201, 409, 409]
+    winner = next(r.json() for r in res if r.status_code == 201)
+    expected_discount = (plan["price_toman"] * 20) // 100
+    assert winner["discount_toman"] == expected_discount
+    assert winner["amount_toman"] == plan["price_toman"] - expected_discount
+    assert winner["amount_rial"] == winner["amount_toman"] * 10
+
+    # Test bonus_days promo adds +7 days on fulfillment
+    u_bonus = await _login_via_email(test_ctx, "bonus@gmail.com", "device-bonus-0001")
+    b_headers = {"Authorization": f"Bearer {u_bonus['access_token']}"}
+    b_ord = (
+        await client.post(
+            "/v1/orders",
+            headers=b_headers,
+            json={"plan_id": plan["id"], "discount_code": "BONUS7"},
+        )
+    ).json()
+    assert b_ord["bonus_days"] == 7
+
+    wh_payload = {
+        "event": "payment.paid",
+        "event_id": "evt-bonus-7",
+        "token": f"tok_{b_ord['order_code']}",
+        "status": "paid",
+        "order_id": b_ord["order_code"],
+        "amount": str(b_ord["amount_rial"]),
+        "payable_amount": str(b_ord["amount_rial"]),
+        "received_amount": str(b_ord["amount_rial"]),
+    }
+    raw = json.dumps(wh_payload).encode("utf-8")
+    sig = sign_tetra98_webhook(raw, int(time.time()), settings.TETRA98_WEBHOOK_SECRET)
+    wh = await client.post(
+        "/v1/payments/webhook",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-TetraPay-Event": "payment.paid",
+            "X-TetraPay-Event-Id": "evt-bonus-7",
+            "X-TetraPay-Signature": sig,
+        },
+    )
+    assert wh.status_code == 200 and wh.json()["fulfilled"] is True
+
+    me = (await client.get("/v1/me", headers=b_headers)).json()
+    assert me["subscription"]["days_left"] >= plan["duration_days"] + 6
+
+
+@pytest.mark.asyncio
+async def test_admin_rbac_matrix_and_speedfile_endpoint(test_ctx: dict[str, Any]) -> None:
+    client: AsyncClient = test_ctx["client"]
+
+    _, _, _ = await _create_and_login_admin(test_ctx, username="rbac_super", role="super_admin")
+    ops_headers, _, _ = await _create_and_login_admin(test_ctx, username="rbac_ops", role="operations")
+    fin_headers, _, _ = await _create_and_login_admin(test_ctx, username="rbac_fin", role="finance")
+    sup_headers, _, _ = await _create_and_login_admin(test_ctx, username="rbac_sup", role="support")
+
+    # Operations can probe servers, cannot list operators or mutate security settings
+    assert (await client.post("/admin/api/servers/probe", headers=ops_headers)).status_code == 200
+    assert (await client.get("/admin/api/operators", headers=ops_headers)).status_code == 403
+
+    # Finance can read orders & promos, cannot probe servers or manage operators
+    assert (await client.get("/admin/api/orders", headers=fin_headers)).status_code == 200
+    assert (await client.get("/admin/api/promos", headers=fin_headers)).status_code == 200
+    assert (await client.post("/admin/api/servers/probe", headers=fin_headers)).status_code == 403
+    assert (await client.get("/admin/api/operators", headers=fin_headers)).status_code == 403
+
+    # Support can read users & overview, cannot create plans or delete promos
+    assert (await client.get("/admin/api/users", headers=sup_headers)).status_code == 200
+    assert (
+        await client.post(
+            "/admin/api/plans",
+            headers=sup_headers,
+            json={
+                "code": "blocked_plan",
+                "name_fa": "غیرمجاز",
+                "name_en": "Blocked",
+                "duration_days": 30,
+                "max_devices": 1,
+                "price_toman": 100000,
+            },
+        )
+    ).status_code == 403
+
+    # /v1/speedfile requires auth and streams exact byte count with no-store
+    unauth = await client.get("/v1/speedfile?size_mb=1")
+    assert unauth.status_code in (401, 403)
+
+    tokens = await _login_via_email(test_ctx, "speedtester@gmail.com", "device-spd-0001")
+    spd = await client.get(
+        "/v1/speedfile?size_mb=1",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert spd.status_code == 200
+    assert spd.headers.get("cache-control") == "no-store"
+    assert len(spd.content) == 1024 * 1024
+
 
 
 

@@ -63,7 +63,7 @@ class AccountScreen extends StatelessWidget {
                   children: [
                     Text(s.activeSubscription),
                     Text(
-                      ent.planName,
+                      ent.localizedPlanName(controller.isPersian),
                       style: const TextStyle(
                         color: PersiaColors.primaryBlue,
                         fontWeight: FontWeight.w700,
@@ -71,7 +71,7 @@ class AccountScreen extends StatelessWidget {
                     ),
                   ],
                 ),
-                if (!ent.isPaid && !ent.isTrial) ...[
+                if (ent.trialEligible && !ent.isPaid && !ent.isTrial) ...[
                   const SizedBox(height: 14),
                   ElevatedButton(
                     onPressed: controller.busy ? null : controller.claimTrial,
@@ -128,14 +128,14 @@ class AccountScreen extends StatelessWidget {
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Text(
-                          plan.name,
+                          plan.localizedName(controller.isPersian),
                           style: Theme.of(context)
                               .textTheme
                               .titleMedium
                               ?.copyWith(fontWeight: FontWeight.w700),
                         ),
                         Text(
-                          '${plan.priceAmount} ${plan.currency}',
+                          '${plan.priceAmount} ${plan.currency == 'Toman' ? s.tomanCurrency : plan.currency}',
                           style: const TextStyle(
                             color: PersiaColors.primaryBlue,
                             fontWeight: FontWeight.w700,

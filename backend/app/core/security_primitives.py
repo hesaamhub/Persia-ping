@@ -169,6 +169,27 @@ def compute_totp_code(secret_b32: str, for_time: Optional[int] = None, interval:
     return f"{code_int % (10 ** digits):0{digits}d}"
 
 
+def verify_totp_code_with_step(
+    secret_b32: str,
+    code: str,
+    window: int = 1,
+    for_time: Optional[int] = None,
+    interval: int = 30,
+) -> Optional[int]:
+    """Verify a 6-digit TOTP code and return the matched 30-second time-step, or None."""
+    clean = code.strip().replace(" ", "")
+    if not clean.isdigit() or len(clean) != 6:
+        return None
+    now = int(for_time if for_time is not None else time.time())
+    base_step = now // interval
+    for delta in range(-window, window + 1):
+        candidate_step = base_step + delta
+        expected = compute_totp_code(secret_b32, for_time=candidate_step * interval, interval=interval)
+        if hmac.compare_digest(clean, expected):
+            return candidate_step
+    return None
+
+
 def verify_totp_code(
     secret_b32: str,
     code: str,
@@ -176,15 +197,44 @@ def verify_totp_code(
     for_time: Optional[int] = None,
     interval: int = 30,
 ) -> bool:
-    clean = code.strip().replace(" ", "")
-    if not clean.isdigit() or len(clean) != 6:
-        return False
-    now = int(for_time if for_time is not None else time.time())
-    for delta in range(-window, window + 1):
-        expected = compute_totp_code(secret_b32, for_time=now + delta * interval, interval=interval)
-        if hmac.compare_digest(clean, expected):
-            return True
-    return False
+    return (
+        verify_totp_code_with_step(
+            secret_b32,
+            code,
+            window=window,
+            for_time=for_time,
+            interval=interval,
+        )
+        is not None
+    )
+
+
+def generate_backup_codes(count: int = 8) -> list[str]:
+    """Generate single-use 10-character alphanumeric admin recovery codes (XXXX-XXXXXX)."""
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    codes: list[str] = []
+    for _ in range(count):
+        raw = "".join(secrets.choice(alphabet) for _ in range(10))
+        codes.append(f"{raw[:5]}-{raw[5:]}")
+    return codes
+
+
+def normalize_backup_code(code: str) -> str:
+    return code.strip().upper().replace("-", "").replace(" ", "")
+
+
+def hash_backup_code(code: str, pepper: str) -> str:
+    return hmac_sha256_hex(pepper, f"admin_backup:{normalize_backup_code(code)}")
+
+
+def verify_backup_code(code: str, stored_hashes: list[str], pepper: str) -> Optional[int]:
+    """Return index of matched backup code hash or None (constant-time scan)."""
+    candidate = hash_backup_code(code, pepper)
+    matched_idx: Optional[int] = None
+    for idx, stored in enumerate(stored_hashes):
+        if isinstance(stored, str) and hmac.compare_digest(candidate, stored):
+            matched_idx = idx
+    return matched_idx
 
 
 def build_totp_uri(secret_b32: str, username: str, issuer: str = "Persia Ping Admin") -> str:

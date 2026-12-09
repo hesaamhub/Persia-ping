@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'core/i18n/app_strings.dart';
 import 'core/theme/app_theme.dart';
 import 'state/app_controller.dart';
 import 'ui/screens/login_screen.dart';
@@ -39,7 +41,7 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
       final appLinks = AppLinks();
       _linkSub = appLinks.uriLinkStream.listen((uri) {
         if (uri.scheme == 'persiaping' && uri.host == 'payment') {
-          _controller.refreshUserData();
+          _controller.handlePaymentReturn(uri);
         }
       });
     } catch (_) {}
@@ -107,6 +109,43 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
       );
     }
 
+    if (_controller.isMaintenanceBlocked) {
+      final s = AppStrings(_controller.isPersian);
+      final body = _controller.remoteConfig.maintenanceMessage.trim().isNotEmpty
+          ? _controller.remoteConfig.maintenanceMessage.trim()
+          : s.maintenanceDefaultBody;
+      return _GateScreen(
+        key: const Key('maintenance_gate_screen'),
+        icon: Icons.build_circle_outlined,
+        title: s.maintenanceTitle,
+        body: body,
+        actionLabel: s.retryBtn,
+        busy: _controller.busy,
+        onAction: _controller.retryBootstrap,
+      );
+    }
+
+    if (_controller.isUpdateRequired) {
+      final s = AppStrings(_controller.isPersian);
+      return _GateScreen(
+        key: const Key('force_update_gate_screen'),
+        icon: Icons.system_update_rounded,
+        title: s.updateRequiredTitle,
+        body: s.updateRequiredBody,
+        actionLabel: s.updateNowBtn,
+        busy: _controller.busy,
+        onAction: () async {
+          final url = _controller.remoteConfig.supportTelegramUrl;
+          if (url.isNotEmpty) {
+            await launchUrl(
+              Uri.parse(url),
+              mode: LaunchMode.externalApplication,
+            );
+          }
+        },
+      );
+    }
+
     if (!_controller.onboardingSeen) {
       return OnboardingScreen(controller: _controller);
     }
@@ -116,5 +155,68 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
     }
 
     return MainShell(controller: _controller);
+  }
+}
+
+class _GateScreen extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String body;
+  final String actionLabel;
+  final bool busy;
+  final VoidCallback onAction;
+
+  const _GateScreen({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.body,
+    required this.actionLabel,
+    required this.busy,
+    required this.onAction,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(28),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 380),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const PersiaLogo(size: 64),
+                  const SizedBox(height: 20),
+                  Icon(icon, size: 48, color: PersiaColors.primaryBlue),
+                  const SizedBox(height: 16),
+                  Text(
+                    title,
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context)
+                        .textTheme
+                        .headlineSmall
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    body,
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                  const SizedBox(height: 24),
+                  ElevatedButton(
+                    onPressed: busy ? null : onAction,
+                    child: Text(actionLabel),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

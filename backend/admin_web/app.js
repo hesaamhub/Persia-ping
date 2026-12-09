@@ -1590,10 +1590,10 @@ async function renderSecurity(box) {
 
   const polForm = document.createElement('form');
   polForm.className = 'stack-md';
-  const cb2fa = makeCheckbox('Enforce mandatory TOTP 2FA for all admins', policy.enforce_admin_2fa, !isSuperAdmin);
+  const twoFaNote = el('div', 'Mandatory TOTP 2FA: Always Enforced (cannot be disabled via web console)', 'check-detail');
   const cbInt = makeCheckbox('Require Play Integrity attestation on mobile auth', policy.play_integrity_enforce, !isSuperAdmin);
   const cbDisp = makeCheckbox('Block disposable email domains', policy.block_disposable_emails, !isSuperAdmin);
-  polForm.appendChild(cb2fa.wrapper);
+  polForm.appendChild(twoFaNote);
   polForm.appendChild(cbInt.wrapper);
   polForm.appendChild(cbDisp.wrapper);
 
@@ -1624,7 +1624,6 @@ async function renderSecurity(box) {
       await api('/settings/security', {
         method: 'PUT',
         body: JSON.stringify({
-          enforce_admin_2fa: cb2fa.input.checked,
           play_integrity_enforce: cbInt.input.checked,
           block_disposable_emails: cbDisp.input.checked,
           max_devices_per_account: Number(maxDev.value),
@@ -1787,10 +1786,17 @@ function initAdminApp() {
     try {
       const username = document.getElementById('u').value.trim();
       const password = document.getElementById('p').value;
-      const totp_code = document.getElementById('totp').value.trim() || null;
+      const rawCode = document.getElementById('totp').value.trim();
+      const isSixDigit = /^\d{6}$/.test(rawCode);
+      const payload = {
+        username,
+        password,
+        totp_code: isSixDigit ? rawCode : null,
+        backup_code: rawCode && !isSixDigit ? rawCode : null,
+      };
       const res = await api('/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ username, password, totp_code }),
+        body: JSON.stringify(payload),
       });
       if (res.totp_setup_required) {
         document.getElementById('totpUri').textContent = res.totp_uri;
@@ -1825,6 +1831,19 @@ function initAdminApp() {
         body: JSON.stringify({ username, password, totp_code }),
       });
       await enterConsole(res.access_token, res.admin);
+      if (Array.isArray(res.backup_codes) && res.backup_codes.length) {
+        openModal('Save Your One-Time Recovery Backup Codes', (body) => {
+          body.appendChild(
+            el(
+              'p',
+              'Store these single-use recovery codes in a password manager. They are shown only once and can be entered in the 2FA field if you lose your authenticator.',
+              'muted'
+            )
+          );
+          const pre = el('pre', res.backup_codes.join('\n'), 'code-preview mono');
+          body.appendChild(pre);
+        });
+      }
       toast('2FA enrolled and enabled.');
     } catch (err) {
       showLoginError(err.message);

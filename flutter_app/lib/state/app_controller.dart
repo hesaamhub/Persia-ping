@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../core/config/app_env.dart';
+import '../core/i18n/app_strings.dart';
 import '../data/api_client.dart';
 import '../data/auth_storage.dart';
 import '../data/models.dart';
@@ -22,7 +23,14 @@ class AppController extends ChangeNotifier {
     NativeBridge? nativeBridge,
   })  : nativeBridge = nativeBridge ?? NativeBridge(),
         storage = storage ?? AuthStorage(),
-        api = api ?? ApiClient(nativeBridge: nativeBridge);
+        api = api ?? ApiClient(nativeBridge: nativeBridge) {
+    this.api.configureSessionLifecycle(
+          sessionGetter: () => session,
+          deviceIdGetter: this.storage.getOrCreateDeviceId,
+          onSessionUpdated: _handleSessionUpdated,
+          onSessionExpired: _handleSessionExpired,
+        );
+  }
 
   bool initialized = false;
   bool onboardingSeen = false;
@@ -42,6 +50,7 @@ class AppController extends ChangeNotifier {
   List<VpnServerNode> servers = const [];
   List<SubscriptionPlan> plans = const [];
   VpnServerNode? selectedServer;
+  String? pendingOrderId;
 
   VpnConnectionPhase vpnPhase = VpnConnectionPhase.disconnected;
   DateTime? connectedSince;
@@ -51,6 +60,34 @@ class AppController extends ChangeNotifier {
   bool otpRequested = false;
 
   bool get isAuthenticated => session != null;
+
+  bool get isMaintenanceBlocked => remoteConfig.maintenanceMode;
+
+  bool get isUpdateRequired =>
+      remoteConfig.forceUpdate ||
+      RemoteAppConfig.isVersionBelow(
+        appVersion.versionName,
+        remoteConfig.minSupportedVersion,
+      );
+
+  Future<void> _handleSessionUpdated(AuthSession updated) async {
+    session = updated;
+    await storage.saveSession(updated);
+    notifyListeners();
+  }
+
+  Future<void> _handleSessionExpired() async {
+    await nativeBridge.disconnectVpn();
+    await storage.clearSession();
+    vpnPhase = VpnConnectionPhase.disconnected;
+    connectedSince = null;
+    session = null;
+    servers = const [];
+    selectedServer = null;
+    otpRequested = false;
+    errorMessage = AppStrings(isPersian).sessionExpiredMessage;
+    notifyListeners();
+  }
 
   Future<void> bootstrap() async {
     isPersian = await storage.readIsPersian();
@@ -66,14 +103,35 @@ class AppController extends ChangeNotifier {
     final initialVpn = await nativeBridge.getVpnStatus();
     _handleNativeVpnEvent(initialVpn, notify: false);
 
-    if (session != null) {
-      await refreshUserData();
-    } else {
-      await refreshPublicData();
+    if (!isMaintenanceBlocked && !isUpdateRequired) {
+      if (session != null) {
+        await refreshUserData();
+      } else {
+        await refreshPublicData();
+      }
     }
 
     initialized = true;
     notifyListeners();
+  }
+
+  Future<void> retryBootstrap() async {
+    busy = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      remoteConfig = await api.fetchRemoteConfig();
+      if (!isMaintenanceBlocked && !isUpdateRequired) {
+        if (session != null) {
+          await refreshUserData();
+        } else {
+          await refreshPublicData();
+        }
+      }
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
   }
 
   @override
@@ -85,9 +143,10 @@ class AppController extends ChangeNotifier {
   void _handleNativeVpnEvent(VpnConnectResult event, {bool notify = true}) {
     if (event.connected && event.state == 'connected') {
       vpnPhase = VpnConnectionPhase.connected;
-      connectedSince = event.connectedSinceMs != null && event.connectedSinceMs! > 0
-          ? DateTime.fromMillisecondsSinceEpoch(event.connectedSinceMs!)
-          : (connectedSince ?? DateTime.now());
+      connectedSince =
+          event.connectedSinceMs != null && event.connectedSinceMs! > 0
+              ? DateTime.fromMillisecondsSinceEpoch(event.connectedSinceMs!)
+              : (connectedSince ?? DateTime.now());
       errorMessage = null;
     } else if (event.state == 'connecting') {
       vpnPhase = VpnConnectionPhase.connecting;
@@ -151,26 +210,52 @@ class AppController extends ChangeNotifier {
     try {
       entitlement = await api.fetchEntitlement(activeSession.accessToken);
     } catch (_) {}
-    try {
-      servers = await api.fetchServers(activeSession.accessToken);
-      if (servers.isEmpty) {
-        selectedServer = null;
-      } else if (selectedServer == null ||
-          !servers.any((s) => s.id == selectedServer!.id)) {
-        selectedServer = servers.firstWhere(
-          (s) => s.hasRealOutbound,
-          orElse: () => servers.first,
-        );
-      }
-    } catch (e) {
-      errorMessage = isPersian
-          ? 'دریافت لیست سرورها ناموفق بود: $e'
-          : 'Failed to load servers: $e';
+
+    final currentAccessToken = session?.accessToken;
+    if (currentAccessToken == null || currentAccessToken.isEmpty) {
+      notifyListeners();
+      return;
     }
+
+    if (entitlement.isPaid || entitlement.isTrial) {
+      try {
+        servers = await _fetchServersWithBind(currentAccessToken);
+        if (servers.isEmpty) {
+          selectedServer = null;
+        } else if (selectedServer == null ||
+            !servers.any((s) => s.id == selectedServer!.id)) {
+          selectedServer = servers.firstWhere(
+            (s) => s.hasRealOutbound,
+            orElse: () => servers.first,
+          );
+        }
+      } catch (e) {
+        errorMessage = isPersian
+            ? 'دریافت لیست سرورها ناموفق بود: $e'
+            : 'Failed to load servers: $e';
+      }
+    } else {
+      servers = const [];
+      selectedServer = null;
+    }
+
     try {
       plans = await api.fetchPlans();
     } catch (_) {}
     notifyListeners();
+  }
+
+  Future<List<VpnServerNode>> _fetchServersWithBind(String accessToken) async {
+    try {
+      return await api.fetchServers(accessToken);
+    } on ApiException catch (e) {
+      if (e.statusCode == 409) {
+        final token = session?.accessToken ?? accessToken;
+        await api.bindDevice(token);
+        return await api.fetchServers(session?.accessToken ?? token);
+      }
+      rethrow;
+    }
   }
 
   Future<void> signInWithGoogle() async {
@@ -228,7 +313,8 @@ class AppController extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
-      await api.requestEmailOtp(email: email);
+      final deviceId = await storage.getOrCreateDeviceId();
+      await api.requestEmailOtp(email: email, deviceId: deviceId);
       otpRequested = true;
       infoMessage = isPersian
           ? 'کد تأیید به ایمیل شما ارسال شد.'
@@ -272,14 +358,13 @@ class AppController extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
-      final deviceId = await storage.getOrCreateDeviceId();
       entitlement = await api.claimFreeTrial(
         accessToken: activeSession.accessToken,
-        deviceId: deviceId,
       );
       infoMessage = isPersian
           ? 'تست رایگان ۳ روزه برای شما فعال شد.'
           : 'Your 3-day free trial is now active.';
+      await refreshUserData();
     } catch (e) {
       errorMessage = e.toString();
     } finally {
@@ -358,45 +443,80 @@ class AppController extends ChangeNotifier {
 
   Future<void> runSpeedTest() async {
     if (runningSpeedTest) return;
-    runningSpeedTest = true;
-    notifyListeners();
-
-    final samples = <int>[];
-    for (int i = 0; i < 4; i++) {
-      final sw = Stopwatch()..start();
-      await api.checkHealth();
-      sw.stop();
-      samples.add(sw.elapsedMilliseconds.clamp(12, 999));
-      await Future.delayed(const Duration(milliseconds: 120));
+    final s = AppStrings(isPersian);
+    final activeSession = session;
+    if (activeSession == null) {
+      errorMessage = s.speedTestSignInRequired;
+      notifyListeners();
+      return;
     }
 
-    final avgLatency = (samples.reduce((a, b) => a + b) / samples.length).round();
-    final minVal = samples.reduce((a, b) => a < b ? a : b);
-    final maxVal = samples.reduce((a, b) => a > b ? a : b);
-    final jitter = ((maxVal - minVal) / 2).round().clamp(1, 200);
-    final estMbps = (1800 / (avgLatency + 18)).clamp(6.5, 180.0);
-
-    lastSpeedTest = SpeedTestResult(
-      latencyMs: avgLatency,
-      jitterMs: jitter,
-      downloadMbps: double.parse(estMbps.toStringAsFixed(1)),
-      measuredAt: DateTime.now(),
-    );
-    runningSpeedTest = false;
+    runningSpeedTest = true;
+    errorMessage = null;
     notifyListeners();
+
+    try {
+      final samples = <int>[];
+      for (int i = 0; i < 4; i++) {
+        final sw = Stopwatch()..start();
+        final ok = await api.checkHealth();
+        sw.stop();
+        if (ok) {
+          samples.add(sw.elapsedMilliseconds < 1 ? 1 : sw.elapsedMilliseconds);
+        }
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+      if (samples.isEmpty) {
+        throw const ApiException(0, 'Health probe unreachable');
+      }
+
+      final avgLatency =
+          (samples.reduce((a, b) => a + b) / samples.length).round();
+      final minVal = samples.reduce((a, b) => a < b ? a : b);
+      final maxVal = samples.reduce((a, b) => a > b ? a : b);
+      final jitter = ((maxVal - minVal) / 2).round().clamp(0, 500);
+
+      final download = await api.downloadSpeedFile(
+        accessToken: session?.accessToken ?? activeSession.accessToken,
+        sizeMb: 2,
+      );
+      if (download.bytes <= 0) {
+        throw const ApiException(0, 'Empty speedfile response');
+      }
+
+      lastSpeedTest = SpeedTestResult(
+        latencyMs: avgLatency,
+        jitterMs: jitter,
+        downloadMbps: double.parse(download.downloadMbps.toStringAsFixed(2)),
+        bytesDownloaded: download.bytes,
+        isMeasured: true,
+        measuredAt: DateTime.now(),
+      );
+    } catch (_) {
+      errorMessage = s.speedTestFailed;
+    } finally {
+      runningSpeedTest = false;
+      notifyListeners();
+    }
   }
 
-  Future<void> startCheckout(SubscriptionPlan plan) async {
+  Future<void> startCheckout(
+    SubscriptionPlan plan, {
+    String? discountCode,
+  }) async {
     final activeSession = session;
     if (activeSession == null) return;
     busy = true;
     errorMessage = null;
     notifyListeners();
     try {
-      final url = await api.createCheckoutUrl(
+      final order = await api.createOrder(
         accessToken: activeSession.accessToken,
         planId: plan.id,
+        discountCode: discountCode,
       );
+      pendingOrderId = order.id;
+      final url = order.paymentUrl;
       if (url != null && url.isNotEmpty) {
         final uri = Uri.parse(url);
         await launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -409,7 +529,45 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> handlePaymentReturn(Uri uri) async {
+    final activeSession = session;
+    if (activeSession == null) return;
+    final orderId = uri.queryParameters['order_id'] ?? pendingOrderId;
+    final s = AppStrings(isPersian);
+
+    if (orderId != null && orderId.isNotEmpty) {
+      for (int attempt = 0; attempt < 4; attempt++) {
+        try {
+          final status = await api.getOrderStatus(
+            accessToken: session?.accessToken ?? activeSession.accessToken,
+            orderId: orderId,
+          );
+          if (status.isPaid) {
+            pendingOrderId = null;
+            infoMessage = s.paymentConfirmed;
+            await refreshUserData();
+            return;
+          }
+        } catch (_) {
+          break;
+        }
+        await Future.delayed(const Duration(seconds: 2));
+      }
+      infoMessage = s.paymentPending;
+    }
+    await refreshUserData();
+  }
+
   Future<void> signOut() async {
+    final activeSession = session;
+    if (activeSession != null) {
+      try {
+        await api.logout(
+          accessToken: activeSession.accessToken,
+          refreshToken: activeSession.refreshToken,
+        );
+      } catch (_) {}
+    }
     await nativeBridge.disconnectVpn();
     await storage.clearSession();
     vpnPhase = VpnConnectionPhase.disconnected;
@@ -417,6 +575,7 @@ class AppController extends ChangeNotifier {
     session = null;
     servers = const [];
     selectedServer = null;
+    pendingOrderId = null;
     otpRequested = false;
     notifyListeners();
   }

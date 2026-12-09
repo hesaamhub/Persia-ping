@@ -1,0 +1,14 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Copyright (c) 2026 Persia Ping Contributors
+
+This project is distributed under the GNU General Public License v3.0 or later
+(GPL-3.0-or-later), consistent with the Android client bundling the official
+SagerNet/sing-box `libbox` core (licensed under GPL-3.0-or-later).
+
+Full license terms are published at:
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+Third-party notices:
+- SagerNet/sing-box (`libbox.aar`): GPL-3.0-or-later
+  https://github.com/SagerNet/sing-box

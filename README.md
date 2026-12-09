@@ -1,10 +1,6 @@
-# Persia Ping (پرشیا پینگ) — Complete Stack (Phases 1, 2 & 3)
+# Persia Ping (پرشیا پینگ)
 
-Persia Ping is a full-stack Android VPN platform (RTL-first Persian + English, sing-box core, FastAPI backend, isolated 2FA Admin Console, and hardened Android release pipeline):
-
-- **Phase 1 (Complete):** FastAPI backend (`/backend`), PostgreSQL + Alembic migrations, Redis rate limiting & cache, upstream panel v5.6.0 integration with 3 probe users & circuit breaker, Tetra98 v1 payment gateway adapter, isolated Admin 2FA web console (including editable Telegram support URL), Nginx TLS 1.2+ deployment stack (`/deploy`), and unit + integration tests.
-- **Phase 2 (Complete):** Flutter Android app (`/app`) with RTL-first Persian/English localization, Light Sky & Obsidian Dark themes, 4-slide onboarding, Google Sign-In & Email OTP login, animated full-world vector map centered on real IP/VPN destination, pinned Deep-Sapphire Earth-Horizon Locations directory with un-zoomed 4:3 flags & per-city ping, Plans & Devices management, Telegram-linked Settings, and sing-box `libbox` `VpnService`.
-- **Phase 3 (Complete):** R8/ProGuard obfuscation & log stripping, dual-layer TLS SPKI pinning (`network_security_config.xml` + Dart `SpkiPinValidator`), Play Integrity `cloudProjectNumber` wiring + soft hooking/root/emulator risk signals, strict URL validation, expanded backend/Flutter/Web test suites, and automated release build script (`deploy/scripts/build_release_apk.sh`).
+Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/English Flutter client, sing-box `libbox` VPN service, FastAPI backend, isolated 2FA Admin Console, Nginx reverse proxy stack, and a Next.js showcase/preview web app.
 
 ---
 
@@ -12,103 +8,193 @@ Persia Ping is a full-stack Android VPN platform (RTL-first Persian + English, s
 
 ```text
 /backend
-  ├── Dockerfile
-  ├── requirements.txt
-  ├── alembic/
-  ├── admin_web/index.html         # Isolated Admin 2FA UI (Users, Orders, Plans & Trial, Telegram Support Link, Category Rules)
+  ├── Dockerfile                     # Runtime-only Python 3.12 image (migrations run via deploy/scripts/migrate.sh)
+  ├── requirements.txt               # Pinned production runtime dependencies
+  ├── requirements-dev.txt           # Dev/CI/test dependencies (pytest, aiosqlite, fakeredis, pip-audit)
+  ├── alembic/                       # Async SQLAlchemy migrations (tested forward & backward)
+  ├── admin_web/                     # Isolated vanilla-JS Admin 2FA Console (served by Nginx)
   ├── app/
-  │   ├── main.py                  # FastAPI app, locked CORS, security headers, 10m probe loop
-  │   ├── core/                    # Typed env settings, secret-redacting logs, Redis rate limiter, TOTP/OTP/PBKDF2
-  │   ├── db/ & models/            # Async SQLAlchemy engine, 14 ORM tables, idempotent seeder
-  │   ├── services/                # Circuit breaker, server normalizer, panel client, Tetra98 HMAC-SHA256, auth, provisioning
+  │   ├── main.py                    # FastAPI app, fail-closed Redis check, X-Request-ID, lifecycle sweepers
+  │   ├── cli.py                     # Break-glass CLI (`python -m app.cli reset-admin-2fa`)
+  │   ├── core/                      # Typed config, secret-redacting logs, Redis rate limiter, TOTP/backup codes
+  │   ├── db/ & models/              # Async SQLAlchemy engine, ORM models, idempotent seeder
+  │   ├── services/                  # Circuit breaker, server normalizer, panel client, Tetra98 HMAC, security policy, provisioning
   │   └── api/
-  │       ├── v1/routes.py         # /v1/* client API (including support_telegram_url on /v1/me)
-  │       └── admin/routes.py      # /admin/api/* with mandatory TOTP 2FA & /admin/api/settings/support
+  │       ├── v1/routes.py           # /v1/* client API (explicit /v1/devices/bind, read-only /v1/servers, /v1/speedfile)
+  │       └── admin/routes.py        # /admin/api/* with mandatory TOTP 2FA, backup codes & RBAC
   └── tests/
-      ├── test_unit_core.py        # Pure Python unittest suite
-      └── test_api_integration.py  # Full async pytest integration suite
-/app                               # Flutter Android Client
+      ├── test_unit_core.py          # Pure Python unittest suite (normalizer, crypto, IP trust, rate limit, integrity)
+      ├── test_client_contract.py    # Flutter ApiClient <-> FastAPI OpenAPI contract verification
+      └── test_api_integration.py    # Full async pytest integration suite (auth, trial, promos, lifecycle, RBAC)
+/flutter_app                         # Flutter 3.50.2 Android Client (applicationId: com.persiaping.app)
   ├── pubspec.yaml
+  ├── analysis_options.yaml          # Strict analyzer (`flutter analyze --fatal-infos`)
+  ├── scripts/build_libbox.sh        # Compiles official SagerNet/sing-box v1.11.15 libbox.aar
   ├── android/app/
-  │   ├── build.gradle.kts         # minSdk 24, targetSdk 35, R8 minification & resource shrinking
-  │   ├── proguard-rules.pro       # R8 keep rules (Flutter, libbox, Play Integrity, Tink) + release log stripping
-  │   └── src/main/
-  │       ├── AndroidManifest.xml  # allowBackup=false, usesCleartextTraffic=false, verified App Links
-  │       ├── res/xml/network_security_config.xml  # Global HTTPS-only + SPKI pin-set
-  │       └── kotlin/com/persiaping/app/
-  │           ├── MainActivity.kt          # VPN/Security channels, FLAG_SECURE, Play Integrity, Frida/Xposed/root risk signals
-  │           └── PersiaPingVpnService.kt  # sing-box libbox VpnService, IPv6 TUN protection, DoH, network-switch reset
+  │   ├── build.gradle.kts           # AGP 9 new DSL, keystore signing, build-time API_DOMAIN & SPKI_PINS injection
+  │   ├── proguard-rules.pro         # R8 keep rules + release log stripping
+  │   └── src/main/kotlin/com/persiaping/app/
+  │       ├── MainActivity.kt        # Pinned OkHttp bridge (httpRequest/downloadBytes), Play Integrity, risk signals
+  │       └── PersiaVpnService.kt    # Fail-closed sing-box libbox VpnService
   ├── lib/
-  │   ├── core/
-  │   │   ├── config/app_config.dart       # --dart-define API_DOMAIN, SPKI pins, Play Integrity project number, URL validators
-  │   │   ├── network/spki_pinning.dart    # Dart-side TLS & SPKI pin validator + hardened Dio adapter
-  │   │   ├── network/api_client.dart      # First-party /v1/* client with serialized JWT refresh & ETag encrypted cache
-  │   │   ├── security/security_channel.dart
-  │   │   └── vpn/singbox_config_builder.dart
-  │   ├── features/                        # Onboarding, Login/OTP, Home (animated world map), Locations, Plans, Settings
-  │   └── shared/widgets/                  # WorldMapCanvas, CountryFlagWidget, PersiaPingLogo, GlassSurface
-  └── test/
-      ├── singbox_config_builder_test.dart
-      └── security_hardening_test.dart
+  │   ├── core/                      # AppEnv, RTL Persian/English AppStrings, PersiaTheme
+  │   ├── data/                      # ApiClient (serialized 401 refresh), NativeBridge, Models, SingboxConfigBuilder
+  │   ├── state/app_controller.dart  # Auth, device bind, maintenance/force-update gates, real /v1/speedfile speed test
+  │   └── ui/                        # Onboarding, Login, Home, Locations, SpeedTest, Account, Settings
+  └── test/app_test.dart             # Unit & widget test suite
 /deploy
-  ├── docker-compose.yml           # postgres:16, redis:7, backend, nginx:1.27
-  ├── .env.example
-  ├── nginx/                       # TLS 1.2+, privacy-minimal logs, isolated api/admin vhosts
+  ├── docker-compose.yml           # postgres:16, redis:7, backend, one-shot migrate profile, nginx:1.27 (subnet 172.30.0.0/24)
+  ├── .env.example                   # Single source of truth for all backend & deployment environment variables
+  ├── nginx/                         # TLS 1.2+, privacy-minimal logs, CGNAT-safe auth & admin rate limits
   └── scripts/
-      ├── backup_db.sh             # AES-256 GPG encrypted pg_dump cron backup
-      └── build_release_apk.sh     # Phase 3 hardened release build, secret scan, R8 obfuscation & SHA-256 sums
+      ├── migrate.sh                 # Explicit one-shot Alembic upgrade helper
+      ├── backup_db.sh               # AES-256 GPG encrypted pg_dump backup script
+      └── build_release_apk.sh       # Hardened Android AAB/APK build with build-time SPKI pins
+/scripts
+  └── test-all.sh                    # Single command verifying backend, web, and Flutter test suites
+/app, /components, /lib              # Next.js 15 showcase/preview app + TypeScript unit tests (`npm test`)
 ```
+
+---
+
+## Environment Configuration
+
+All backend and deployment variables are documented in **`deploy/.env.example`** (root `.env.example` points there). Never commit `.env`, keystores, TLS private keys, or domain-specific SPKI hashes.
+
+Key production invariants enforced at startup:
+- `JWT_SECRET_KEY` and `ADMIN_JWT_SECRET_KEY` must be strong (>= 32 chars) and distinct.
+- `FIELD_ENCRYPTION_KEY` must be a valid Fernet key (`python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`).
+- `TRUSTED_PROXY_CIDRS` must include your reverse proxy subnet (default Docker Compose internal subnet: `127.0.0.1/32,::1/128,172.30.0.0/24`). Loopback-only CIDRs fail closed in production.
+- `REQUIRE_REDIS_IN_PRODUCTION=true` fails closed if Redis is unreachable at startup in production.
 
 ---
 
 ## Quick Start — Backend Deployment (Docker Compose)
 
-1. **Configure environment variables:**
+1. **Create your environment file:**
    ```bash
    cp deploy/.env.example deploy/.env
    ```
-   Fill in all `CHANGE_ME` values (`API_DOMAIN`, `ADMIN_DOMAIN`, `ALLOWED_CORS_ORIGINS`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET_KEY`, `ADMIN_JWT_SECRET_KEY`, `HASH_PEPPER`, `FIELD_ENCRYPTION_KEY`, `ADMIN_BOOTSTRAP_*`, `GOOGLE_CLIENT_ID`, `SMTP_*`, `PANEL_*`, `TETRA98_*`, `SUPPORT_TELEGRAM_URL`).
+   Populate all required secrets and domains (`API_DOMAIN`, `ADMIN_DOMAIN`, `ALLOWED_CORS_ORIGINS`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET_KEY`, `ADMIN_JWT_SECRET_KEY`, `HASH_PEPPER`, `FIELD_ENCRYPTION_KEY`, `ADMIN_BOOTSTRAP_*`, `GOOGLE_CLIENT_ID`, `PANEL_*`, `TETRA98_*`, `TRUSTED_PROXY_CIDRS`).
 
-2. **Place TLS certificates** in `deploy/certs/` (`api.fullchain.pem`, `api.privkey.pem`, `admin.fullchain.pem`, `admin.privkey.pem`) and update `server_name` in `deploy/nginx/conf.d/*.conf`.
+2. **Install TLS certificates** into `deploy/certs/` (`api.fullchain.pem`, `api.privkey.pem`, `admin.fullchain.pem`, `admin.privkey.pem`) and update `server_name` in `deploy/nginx/conf.d/api.conf` and `deploy/nginx/conf.d/admin.conf`.
 
-3. **Start the stack (runs Alembic migrations automatically):**
+3. **Start PostgreSQL & Redis, run explicit migrations, then start backend & Nginx:**
    ```bash
-   cd deploy && docker compose up -d --build
+   cd deploy
+   docker compose up -d postgres redis
+   ./scripts/migrate.sh
+   docker compose up -d --build backend nginx
    ```
 
-4. **Enroll Admin 2FA & Configure Support Link:**
-   Open `https://<ADMIN_DOMAIN>`, enroll mandatory TOTP 2FA on first sign-in, and configure your Telegram support link under **Plans & Trial → Telegram Support Link**.
+4. **Enroll Admin 2FA:**
+   Open `https://<ADMIN_DOMAIN>`, enroll mandatory TOTP 2FA on first sign-in, and store the 8 one-time recovery backup codes in an offline password manager.
 
 ---
 
-## Phase 3 — Android Production Release Checklist
+## Android Build & Release
 
-1. **Extract primary + backup SHA-256 SPKI pins** for your production `API_DOMAIN`:
+Android pinning uses a **single build-time source of truth**: Gradle reads `API_DOMAIN` and `SPKI_PINS` (minimum 2 CA SPKI SHA-256 hashes), injects them into `BuildConfig` for OkHttp (`MainActivity.kt`), and generates `network_security_config.xml` for release builds. Debug builds keep pinning disabled for local inspection.
+
+```bash
+# 1. Build sing-box v1.11.15 core
+./flutter_app/scripts/build_libbox.sh
+
+# 2. Build signed, obfuscated AAB + split APKs
+API_DOMAIN="api.yourdomain.com" \
+SPKI_PINS="sha256/<PRIMARY_CA_PIN>,sha256/<BACKUP_CA_PIN>" \
+GOOGLE_WEB_CLIENT_ID="<WEB_CLIENT_ID>" \
+PP_KEYSTORE_PATH="/secure/persiaping-release.jks" \
+PP_KEYSTORE_PASSWORD="..." \
+PP_KEY_ALIAS="persiaping" \
+PP_KEY_PASSWORD="..." \
+./deploy/scripts/build_release_apk.sh
+```
+
+In GitHub Actions (`.github/workflows/build-android-apk.yml`):
+- Pull requests run `flutter analyze --fatal-infos` and `flutter test` via the `flutter-check` job.
+- Required secrets for signed APK builds: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `GOOGLE_WEB_CLIENT_ID`, `API_BASE_URL` (or `workflow_dispatch` input), and `SPKI_PINS`.
+- GitHub Releases are published **only** on manual `workflow_dispatch` or `v*` version tags (never automatically on push to `main`).
+
+---
+
+## Running All Tests Locally
+
+Run one command from the repository root:
+
+```bash
+./scripts/test-all.sh
+```
+
+Or run individual suites directly:
+- **Backend unit + contract + integration tests:**
+  ```bash
+  cd backend
+  python -m compileall -q app tests
+  python -m unittest discover -s tests -p "test_unit_*.py" -v
+  python -m pytest -v
+  ```
+- **Next.js web lint, typecheck & TS unit tests:**
+  ```bash
+  npm run lint && npx tsc --noEmit && npm test
+  ```
+- **Flutter analysis & tests:**
+  ```bash
+  cd flutter_app && flutter analyze --fatal-infos && flutter test -r expanded
+  ```
+
+---
+
+## Operational Runbooks
+
+### 1. Encrypted PostgreSQL Backup & Restore (`.sql.gz.gpg`)
+- **Backup:** Run `deploy/scripts/backup_db.sh` via cron (uses `BACKUP_GPG_PASSPHRASE` from `deploy/.env` to write `persiaping_<timestamp>.sql.gz.gpg`). Copy encrypted artifacts to off-host storage.
+- **Restore drill (recommended monthly on a staging instance):**
+  ```bash
+  # Stop backend writes first
+  cd deploy && docker compose stop backend
+
+  # Decrypt, decompress, and restore into PostgreSQL
+  gpg --batch --yes --passphrase "$BACKUP_GPG_PASSPHRASE" -d /path/to/persiaping_YYYYMMDD.sql.gz.gpg \
+    | gunzip -c \
+    | docker compose exec -T postgres psql -U "${POSTGRES_USER:-persiaping}" -d "${POSTGRES_DB:-persiaping}"
+
+  # Verify schema revision and restart backend
+  ./scripts/migrate.sh
+  docker compose start backend
+  ```
+
+### 2. Rotating `FIELD_ENCRYPTION_KEY`
+`FIELD_ENCRYPTION_KEY` encrypts `AdminUser.totp_secret_encrypted` and `PanelAccount.encrypted_sub_url`.
+1. Generate a new Fernet key: `NEW_KEY=$(python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')`.
+2. Take a fresh encrypted DB backup before rotating.
+3. Put the service in brief maintenance mode via Admin Console (`Remote Config -> Maintenance Mode`) or stop `backend`.
+4. Run a one-shot re-encryption script inside the backend container using `cryptography.fernet.MultiFernet([Fernet(NEW_KEY), Fernet(OLD_KEY)])` calling `.rotate(token)` on every non-null `admin_users.totp_secret_encrypted` and `panel_accounts.encrypted_sub_url`.
+5. Update `FIELD_ENCRYPTION_KEY=$NEW_KEY` in `deploy/.env`, restart `backend`, verify admin login + `GET /v1/servers`, and discard `$OLD_KEY`.
+
+### 3. Admin 2FA Recovery (Lost Authenticator Device)
+1. **Primary path (no SSH required):** Sign in on `https://<ADMIN_DOMAIN>` using one of the 8 single-use backup codes generated during TOTP enrollment (`XXXX-XXXX`).
+2. **Break-glass CLI path (if all backup codes are lost):** Admin 2FA can **never** be disabled over HTTP. From the server host with `ADMIN_2FA_RESET_SECRET` set in `deploy/.env`:
    ```bash
-   openssl s_client -servername api.yourdomain.com -connect api.yourdomain.com:443 </dev/null \
-     | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der \
+   cd deploy
+   docker compose exec backend python -m app.cli reset-admin-2fa \
+     --username <admin_username> \
+     --secret "$ADMIN_2FA_RESET_SECRET"
+   ```
+   This clears the old TOTP secret and backup codes and logs an `admin.2fa_reset_cli` audit entry. The operator must re-enroll TOTP 2FA on their very next login.
+
+### 4. Rotating Android CA SPKI Pins (`SPKI_PINS`)
+Always pin **CA / intermediate SPKI hashes** (never leaf certificates) and keep at least two pins active (`current CA` + `backup CA`).
+1. Compute the base64 SHA-256 SPKI hash of the upcoming CA certificate:
+   ```bash
+   openssl x509 -in new-ca.pem -pubkey -noout \
+     | openssl pkey -pubin -outform der \
      | openssl dgst -sha256 -binary | openssl enc -base64
    ```
-   Update both pins and the domain inside `app/android/app/src/main/res/xml/network_security_config.xml`.
+2. Update the `SPKI_PINS` repository secret to include **both** the existing CA pin and the new CA pin (`sha256/<OLD_CA>,sha256/<NEW_CA>`), and bump `SPKI_PIN_EXPIRATION`.
+3. Ship a new Android release and wait for active clients to upgrade (use `min_supported_version` / `force_update` in Admin Remote Config if an emergency rotation is required).
+4. Only after old clients have upgraded should you switch TLS certificates on Nginx and remove the retired pin in a subsequent release.
 
-2. **Bundle `libbox.aar`** (sing-box Android core) inside `app/android/app/libs/libbox.aar`.
-
-3. **Run the hardened release build script:**
-   ```bash
-   chmod +x deploy/scripts/build_release_apk.sh
-   API_DOMAIN="api.yourdomain.com" \
-   SPKI_PIN_PRIMARY="<PRIMARY_BASE64_PIN>" \
-   SPKI_PIN_BACKUP="<BACKUP_BASE64_PIN>" \
-   PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER="<GCP_PROJECT_NUMBER>" \
-   PP_KEYSTORE_PATH="/secure/persiaping-release.jks" \
-   PP_KEYSTORE_PASSWORD="..." \
-   PP_KEY_ALIAS="persiaping" \
-   PP_KEY_PASSWORD="..." \
-   ./deploy/scripts/build_release_apk.sh
-   ```
-
-4. **Verify all automated test suites:**
-   - **Backend pure-Python unit tests:** `python3 -m unittest discover -s backend/tests -p "test_unit_*.py" -v`
-   - **Backend async integration tests:** `cd backend && pytest -v tests/ && pip-audit -r requirements.txt`
-   - **Web / Preview unit tests:** `npx --yes tsx --test lib/world-map-math.test.ts lib/normalizer.test.ts`
-   - **Flutter client tests:** `cd app && flutter analyze --fatal-infos && flutter test`
+### 5. Rotating Upstream Panel & Payment Gateway API Keys
+- **Upstream Panel (`PANEL_API_KEY`, `PANEL_ADMIN_PASSWORD`):** Create or rotate the API credential on the panel, update `deploy/.env`, restart `backend`, and trigger `POST /admin/api/servers/probe` (or click **Refresh Probe** in Admin Console) to verify the circuit breaker stays `closed`.
+- **Tetra98 (`TETRA98_API_KEY`, `TETRA98_WEBHOOK_SECRET`):** Rotate credentials in the gateway dashboard during a low-traffic window, update `deploy/.env`, restart `backend`, and run a small sandbox/test checkout verifying webhook signature verification and order fulfillment in `AuditLog`.

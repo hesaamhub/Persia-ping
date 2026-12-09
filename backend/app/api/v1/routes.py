@@ -8,13 +8,14 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse, StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     AuthContext,
     get_client_ip,
     get_current_auth,
+    get_integrity_verifier,
     get_panel_client,
     get_payment_provider,
     get_rate_limiter,
@@ -43,6 +44,7 @@ from app.models import (
     Order,
     PanelAccount,
     Plan,
+    PromoCode,
     RefreshToken,
     Subscription,
     TrialClaim,
@@ -53,6 +55,8 @@ from app.schemas.api import (
     AppConfigResponse,
     AttestNonceResponse,
     AuthTokenResponse,
+    AuthUserSummary,
+    BindDeviceResponse,
     CreateOrderRequest,
     DeviceResponse,
     EmailOtpRequest,
@@ -68,6 +72,7 @@ from app.schemas.api import (
 from app.services.auth_service import (
     AuthError,
     FieldEncryptor,
+    PlayIntegrityVerifier,
     create_access_token,
     send_otp_email,
     verify_google_id_token,
@@ -84,12 +89,14 @@ from app.services.panel_client import PanelClient
 from app.services.payment_provider import PaymentProvider, PaymentProviderError
 from app.services.provisioning import (
     ProvisioningError,
+    bind_device_slot,
     claim_free_trial,
     delete_user_account,
     fulfill_paid_order_idempotently,
     get_trial_settings,
     remove_device_slot,
 )
+from app.services.security_policy import get_security_policy
 from app.services.tetra98_crypto import (
     validate_tetra98_settlement,
     verify_tetra98_webhook_signature,
@@ -166,6 +173,7 @@ async def _upsert_device_and_issue_tokens(
         access_token=access_token,
         refresh_token=raw_refresh,
         expires_in_seconds=settings.JWT_ACCESS_TTL_MINUTES * 60,
+        user=AuthUserSummary(id=user.id, email=user.email, display_name=None),
     )
 
 
@@ -175,8 +183,11 @@ async def _check_attestation(
     integrity_token: Optional[str],
     integrity_nonce: Optional[str],
     settings: Settings,
+    enforce: Optional[bool] = None,
+    verifier: Optional[PlayIntegrityVerifier] = None,
 ) -> dict[str, Any]:
-    if settings.PLAY_INTEGRITY_ENFORCE:
+    is_enforced = settings.PLAY_INTEGRITY_ENFORCE if enforce is None else bool(enforce)
+    if is_enforced:
         if not integrity_nonce or not await limiter.consume_nonce(integrity_nonce):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or expired attestation nonce")
     try:
@@ -184,6 +195,8 @@ async def _check_attestation(
             integrity_token=integrity_token,
             expected_nonce=integrity_nonce,
             settings=settings,
+            enforce=is_enforced,
+            verifier=verifier,
         )
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
@@ -270,11 +283,19 @@ async def auth_google(
     request: Request,
     db: AsyncSession = Depends(get_db),
     limiter: RateLimiter = Depends(get_rate_limiter),
+    verifier: Optional[PlayIntegrityVerifier] = Depends(get_integrity_verifier),
     settings: Settings = Depends(get_settings),
 ) -> AuthTokenResponse:
+    sec_policy = await get_security_policy(db, settings)
+    login_limit = max(3, int(sec_policy.get("rate_limit_login_per_5m", 10)))
+
     ip = get_client_ip(request)
+    ip_hash = hash_identifier(ip, settings.HASH_PEPPER)
+    device_hash = hash_identifier(body.device_id, settings.HASH_PEPPER)
     try:
-        await limiter.hit(f"auth_google:{ip}", limit=15, window_seconds=300)
+        # Composite IP+device key avoids penalizing innocent mobile users behind carrier CGNAT
+        await limiter.hit(f"auth_google:{ip_hash}:{device_hash}", limit=login_limit, window_seconds=300)
+        await limiter.hit(f"auth_google_ip:{ip_hash}", limit=max(60, login_limit * 6), window_seconds=300)
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
 
@@ -283,6 +304,8 @@ async def auth_google(
         integrity_token=body.integrity_token,
         integrity_nonce=body.integrity_nonce,
         settings=settings,
+        enforce=bool(sec_policy.get("play_integrity_enforce", settings.PLAY_INTEGRITY_ENFORCE)),
+        verifier=verifier,
     )
 
     try:
@@ -291,7 +314,7 @@ async def auth_google(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
 
     email = g_info["email"]
-    if is_disposable_email(email):
+    if bool(sec_policy.get("block_disposable_emails", True)) and is_disposable_email(email):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email domain is not allowed")
 
     user = await db.scalar(select(User).where(User.email == email))
@@ -325,8 +348,9 @@ async def auth_email_request(
     limiter: RateLimiter = Depends(get_rate_limiter),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    sec_policy = await get_security_policy(db, settings)
     email = normalize_email(str(body.email))
-    if is_disposable_email(email):
+    if bool(sec_policy.get("block_disposable_emails", True)) and is_disposable_email(email):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Disposable email addresses are not allowed")
 
     ip = get_client_ip(request)
@@ -335,10 +359,10 @@ async def auth_email_request(
     device_hash = hash_identifier(body.device_id, settings.HASH_PEPPER)
 
     try:
-        # Enforce resend cooldown (1 / 60s per email) + per-IP / per-email / per-device limits
+        # Enforce resend cooldown (1 / 60s per email) + composite IP+email / per-device limits (CGNAT-safe)
         await limiter.hit(f"otp_cd:{email_hash}", limit=1, window_seconds=60)
         await limiter.hit(f"otp_email:{email_hash}", limit=5, window_seconds=3600)
-        await limiter.hit(f"otp_ip:{ip_hash}", limit=10, window_seconds=3600)
+        await limiter.hit(f"otp_ip_dev:{ip_hash}:{device_hash}", limit=10, window_seconds=3600)
         await limiter.hit(f"otp_dev:{device_hash}", limit=8, window_seconds=3600)
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
@@ -367,12 +391,18 @@ async def auth_email_verify(
     request: Request,
     db: AsyncSession = Depends(get_db),
     limiter: RateLimiter = Depends(get_rate_limiter),
+    verifier: Optional[PlayIntegrityVerifier] = Depends(get_integrity_verifier),
     settings: Settings = Depends(get_settings),
 ) -> AuthTokenResponse:
+    sec_policy = await get_security_policy(db, settings)
+    login_limit = max(3, int(sec_policy.get("rate_limit_login_per_5m", 10)))
+
     email = normalize_email(str(body.email))
     ip = get_client_ip(request)
+    ip_hash = hash_identifier(ip, settings.HASH_PEPPER)
+    email_hash = hash_identifier(email, settings.HASH_PEPPER)
     try:
-        await limiter.hit(f"otp_verify:{ip}", limit=20, window_seconds=600)
+        await limiter.hit(f"otp_verify:{ip_hash}:{email_hash}", limit=login_limit, window_seconds=300)
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
 
@@ -381,6 +411,8 @@ async def auth_email_verify(
         integrity_token=body.integrity_token,
         integrity_nonce=body.integrity_nonce,
         settings=settings,
+        enforce=bool(sec_policy.get("play_integrity_enforce", settings.PLAY_INTEGRITY_ENFORCE)),
+        verifier=verifier,
     )
 
     now = datetime.now(timezone.utc)
@@ -509,6 +541,7 @@ async def auth_refresh(
         access_token=access_token,
         refresh_token=new_raw_refresh,
         expires_in_seconds=settings.JWT_ACCESS_TTL_MINUTES * 60,
+        user=AuthUserSummary(id=user.id, email=user.email, display_name=None),
     )
 
 
@@ -671,6 +704,23 @@ async def list_devices(
     ]
 
 
+@router.post("/devices/bind", response_model=BindDeviceResponse)
+async def bind_device(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+) -> BindDeviceResponse:
+    """Explicitly and idempotently bind the current device to an available subscription slot."""
+    try:
+        panel_acc = await bind_device_slot(db=db, user=auth.user, device=auth.device)
+    except ProvisioningError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    return BindDeviceResponse(
+        bound=True,
+        device_id=auth.device.id,
+        slot_index=panel_acc.slot_index,
+    )
+
+
 @router.delete("/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
 async def delete_device(
     device_id: str,
@@ -744,19 +794,19 @@ async def get_servers(
         for r in db_rules
     ]
 
-    # Fetch probe mapping (tag -> group_id metadata ONLY; never handed to users as credentials!)
+    # Fetch probe mapping from cache (tag -> group_id metadata ONLY; never handed to users as credentials!)
     probe_servers: list[RawProbeServer] = []
     stale = False
     updated_at: Optional[str] = None
     try:
-        probe_servers, stale, updated_at = await panel_client.refresh_probe_catalog()
+        probe_servers, stale, updated_at = await panel_client.get_cached_probe_catalog()
     except Exception:
         stale = True
     tag_to_group: dict[str, int] = {
         str(p.raw_entry.get("tag", "")): p.group_id for p in probe_servers
     }
 
-    # Fetch user's bound device slot subscription to embed real user credentials
+    # Strictly read-only: require the device to have an explicitly bound slot (via POST /v1/devices/bind)
     panel_acc = await db.scalar(
         select(PanelAccount).where(
             PanelAccount.user_id == auth.user.id,
@@ -765,32 +815,9 @@ async def get_servers(
         )
     )
     if panel_acc is None:
-        # Auto-bind an unbound slot if available and not in 24h cooldown
-        unbound = await db.scalar(
-            select(PanelAccount)
-            .where(
-                PanelAccount.user_id == auth.user.id,
-                PanelAccount.device_id.is_(None),
-                PanelAccount.status == "active",
-            )
-            .order_by(PanelAccount.slot_index.asc())
-        )
-        if unbound:
-            if unbound.last_rebound_at and (now - unbound.last_rebound_at) < timedelta(hours=24):
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Device slot can only be re-bound once every 24 hours",
-                )
-            unbound.device_id = auth.device.id
-            auth.device.slot_index = unbound.slot_index
-            auth.device.slot_bound_at = now
-            await db.commit()
-            panel_acc = unbound
-
-    if panel_acc is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="No active device slot available. Remove an existing device to free a slot.",
+            detail="Device is not bound to an active slot. Call POST /v1/devices/bind first.",
         )
 
     if not panel_acc.encrypted_sub_url:
@@ -849,14 +876,18 @@ async def claim_trial(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
     limiter: RateLimiter = Depends(get_rate_limiter),
+    verifier: Optional[PlayIntegrityVerifier] = Depends(get_integrity_verifier),
     panel_client: PanelClient = Depends(get_panel_client),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    sec_policy = await get_security_policy(db, settings)
     await _check_attestation(
         limiter=limiter,
         integrity_token=body.integrity_token,
         integrity_nonce=body.integrity_nonce,
         settings=settings,
+        enforce=bool(sec_policy.get("play_integrity_enforce", settings.PLAY_INTEGRITY_ENFORCE)),
+        verifier=verifier,
     )
 
     try:
@@ -928,7 +959,41 @@ async def create_order(
 
     now = datetime.now(timezone.utc)
     order_code = generate_order_code()
-    amount_toman = int(plan.price_toman)
+    base_amount_toman = int(plan.price_toman)
+    discount_toman = 0
+    bonus_days = 0
+    promo_code_id: Optional[str] = None
+
+    if body.discount_code:
+        normalized_code = body.discount_code.strip().upper()
+        promo = await db.scalar(select(PromoCode).where(PromoCode.code == normalized_code))
+        if not promo or not promo.is_active:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive promo code")
+        if promo.expires_at is not None and promo.expires_at <= now:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Promo code has expired")
+
+        # Atomic usage increment prevents oversubscription under concurrent checkouts
+        claim_promo = await db.execute(
+            update(PromoCode)
+            .where(
+                PromoCode.id == promo.id,
+                PromoCode.is_active.is_(True),
+                PromoCode.used_count < PromoCode.max_uses,
+            )
+            .values(used_count=PromoCode.used_count + 1)
+        )
+        if (claim_promo.rowcount or 0) != 1:
+            await db.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Promo code usage limit reached")
+
+        promo_code_id = promo.id
+        if promo.kind == "percent":
+            pct = max(1, min(90, int(promo.value)))
+            discount_toman = (base_amount_toman * pct) // 100
+        elif promo.kind == "bonus_days":
+            bonus_days = max(1, min(90, int(promo.value)))
+
+    amount_toman = max(1000, base_amount_toman - discount_toman)
     amount_rial = amount_toman * 10  # Tetra98 v1 requires IRR (Rials)
 
     callback_url = f"https://{settings.API_DOMAIN}/v1/payments/callback"
@@ -944,6 +1009,7 @@ async def create_order(
             customer_email=auth.user.email,
         )
     except PaymentProviderError as exc:
+        await db.rollback()
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Gateway error: {exc.code}")
 
     expires_at = now + timedelta(minutes=30)
@@ -959,6 +1025,9 @@ async def create_order(
         plan_id=plan.id,
         amount_toman=amount_toman,
         amount_rial=amount_rial,
+        promo_code_id=promo_code_id,
+        discount_toman=discount_toman,
+        bonus_days=bonus_days,
         currency="IRR",
         status="pending",
         gateway_provider="tetra98",
@@ -976,6 +1045,8 @@ async def create_order(
         plan_id=order.plan_id,
         amount_toman=order.amount_toman,
         amount_rial=order.amount_rial,
+        discount_toman=order.discount_toman,
+        bonus_days=order.bonus_days,
         currency=order.currency,
         status=order.status,
         payment_url=order.payment_url,
@@ -1041,6 +1112,8 @@ async def get_order_status(
         plan_id=order.plan_id,
         amount_toman=order.amount_toman,
         amount_rial=order.amount_rial,
+        discount_toman=order.discount_toman,
+        bonus_days=order.bonus_days,
         currency=order.currency,
         status=order.status,
         payment_url=order.payment_url,

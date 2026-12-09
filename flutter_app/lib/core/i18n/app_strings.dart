@@ -24,7 +24,21 @@ class AppStrings {
   String get getStartedBtn => fa ? 'شروع کنید' : 'Get Started';
   String get skipBtn => fa ? 'رد کردن' : 'Skip';
 
-  // Login
+  // Maintenance & Force Update
+  String get maintenanceTitle =>
+      fa ? 'سرویس در حال به‌روزرسانی است' : 'Service Under Maintenance';
+  String get maintenanceDefaultBody => fa
+      ? 'پرشیا پینگ در حال انجام تعمیرات برنامه‌ریزی‌شده است. لطفاً کمی بعد دوباره تلاش کنید.'
+      : 'Persia Ping is undergoing scheduled maintenance. Please try again shortly.';
+  String get retryBtn => fa ? 'تلاش مجدد' : 'Retry';
+  String get updateRequiredTitle =>
+      fa ? 'به‌روزرسانی برنامه الزامی است' : 'App Update Required';
+  String get updateRequiredBody => fa
+      ? 'این نسخه از پرشیا پینگ دیگر پشتیبانی نمی‌شود. لطفاً آخرین نسخه را نصب کنید.'
+      : 'This version of Persia Ping is no longer supported. Please install the latest release.';
+  String get updateNowBtn => fa ? 'دریافت نسخه جدید' : 'Get Latest Version';
+
+  // Login & Session
   String get loginTitle => fa ? 'ورود به پرشیا پینگ' : 'Sign in to Persia Ping';
   String get loginSubtitle => fa
       ? 'برای فعال‌سازی اشتراک، سهمیه رایگان و همگام‌سازی دستگاه‌ها وارد شوید.'
@@ -39,6 +53,9 @@ class AppStrings {
   String get apiMissingError => fa
       ? 'آدرس API_BASE_URL هنگام ساخت برنامه تنظیم نشده است.'
       : 'API_BASE_URL was not supplied at build time.';
+  String get sessionExpiredMessage => fa
+      ? 'نشست شما منقضی شده است. لطفاً دوباره وارد شوید.'
+      : 'Your session expired. Please sign in again.';
 
   // Navigation
   String get navHome => fa ? 'خانه' : 'Home';
@@ -76,6 +93,14 @@ class AppStrings {
   String get latencyLabel => fa ? 'پینگ' : 'Latency';
   String get downloadLabel => fa ? 'دانلود' : 'Download';
   String get jitterLabel => fa ? 'جیتر' : 'Jitter';
+  String get measuredThroughput =>
+      fa ? 'سرعت واقعی دانلود اندازه‌گیری‌شده' : 'Measured download throughput';
+  String get speedTestFailed => fa
+      ? 'اندازه‌گیری سرعت دانلود ناموفق بود. اتصال خود را بررسی کنید.'
+      : 'Could not measure download throughput. Check your connection.';
+  String get speedTestSignInRequired => fa
+      ? 'برای اندازه‌گیری سرعت دانلود وارد حساب خود شوید.'
+      : 'Sign in to measure download throughput.';
 
   // Account & Plans
   String get accountTitle => fa ? 'حساب کاربری و پلن‌ها' : 'Account & Plans';
@@ -83,6 +108,13 @@ class AppStrings {
   String get availablePlans => fa ? 'پلن‌های اشتراک' : 'Available Plans';
   String get buyPlan => fa ? 'خرید اشتراک' : 'Subscribe';
   String get signOut => fa ? 'خروج از حساب' : 'Sign Out';
+  String get tomanCurrency => fa ? 'تومان' : 'Toman';
+  String get paymentConfirmed => fa
+      ? 'پرداخت تأیید شد و اشتراک شما فعال است.'
+      : 'Payment confirmed and your subscription is active.';
+  String get paymentPending => fa
+      ? 'پرداخت هنوز در انتظار تأیید درگاه است.'
+      : 'Payment is still awaiting gateway confirmation.';
 
   // Settings
   String get settingsTitle => fa ? 'تنظیمات' : 'Settings';

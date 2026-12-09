@@ -2,60 +2,103 @@
 set -euo pipefail
 
 # ==============================================================================
-# Persia Ping — Phase 3 Hardened Android Release Build Script
+# Persia Ping — Hardened Android Release Build Script
 # ==============================================================================
 # Required environment variables:
 #   API_DOMAIN                         e.g. api.persiaping.example
-#   SPKI_PIN_PRIMARY                   base64 SHA-256 SPKI pin of active cert
-#   SPKI_PIN_BACKUP                    base64 SHA-256 SPKI pin of backup CA
+#   SPKI_PINS                          comma-separated base64 SHA-256 SPKI pins (>= 2)
 #   PP_KEYSTORE_PATH                   absolute path to upload/release .jks
 #   PP_KEYSTORE_PASSWORD               keystore password
 #   PP_KEY_ALIAS                       signing key alias
 #   PP_KEY_PASSWORD                    key password
 # Optional:
+#   SPKI_PIN_EXPIRATION                ISO date YYYY-MM-DD (default: 2027-12-31)
 #   PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER  Google Cloud project number (int)
 #   SHOW_NO_LOGS_CLAIM                   true|false (default: true)
 # ==============================================================================
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-APP_DIR="${ROOT_DIR}/app"
-NSC_FILE="${APP_DIR}/android/app/src/main/res/xml/network_security_config.xml"
+APP_DIR="${ROOT_DIR}/flutter_app"
+KEY_PROPS="${APP_DIR}/android/key.properties"
 
-for var in API_DOMAIN SPKI_PIN_PRIMARY SPKI_PIN_BACKUP PP_KEYSTORE_PATH PP_KEYSTORE_PASSWORD PP_KEY_ALIAS PP_KEY_PASSWORD; do
+cleanup() {
+  rm -f "${KEY_PROPS}"
+}
+trap cleanup EXIT
+
+for var in API_DOMAIN SPKI_PINS PP_KEYSTORE_PATH PP_KEYSTORE_PASSWORD PP_KEY_ALIAS PP_KEY_PASSWORD; do
   if [[ -z "${!var:-}" ]]; then
     echo "ERROR: Required environment variable ${var} is not set." >&2
     exit 1
   fi
 done
 
-echo "[1/6] Verifying SPKI pins & Network Security Config..."
-if grep -qE "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=|api\.example\.com" "${NSC_FILE}"; then
-  echo "ERROR: ${NSC_FILE} still contains placeholder domain or SPKI pins. Replace them before release." >&2
+if [[ ! -f "${PP_KEYSTORE_PATH}" ]]; then
+  echo "ERROR: Keystore file not found at ${PP_KEYSTORE_PATH}." >&2
+  exit 1
+fi
+
+echo "[1/6] Validating API_DOMAIN and SPKI_PINS..."
+if [[ "${API_DOMAIN}" == *"example"* || "${API_DOMAIN}" == *"localhost"* ]]; then
+  echo "ERROR: API_DOMAIN must be a real production hostname, got '${API_DOMAIN}'." >&2
+  exit 1
+fi
+
+IFS=',' read -r -a PIN_ARRAY <<< "${SPKI_PINS}"
+VALID_PINS=0
+for raw_pin in "${PIN_ARRAY[@]}"; do
+  pin="$(echo "${raw_pin}" | tr -d '[:space:]')"
+  if [[ -z "${pin}" ]]; then
+    continue
+  fi
+  if [[ "${pin}" == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" || "${pin}" == "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=" ]]; then
+    echo "ERROR: SPKI_PINS contains a placeholder pin." >&2
+    exit 1
+  fi
+  if [[ ! "${pin}" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+    echo "ERROR: Invalid base64 SHA-256 SPKI pin format: '${pin}'." >&2
+    exit 1
+  fi
+  VALID_PINS=$((VALID_PINS + 1))
+done
+if (( VALID_PINS < 2 )); then
+  echo "ERROR: SPKI_PINS must contain at least 2 pins (primary + backup), found ${VALID_PINS}." >&2
   exit 1
 fi
 
 echo "[2/6] Verifying sing-box native core (libbox.aar) presence..."
 if ! ls "${APP_DIR}/android/app/libs/"*.aar >/dev/null 2>&1; then
-  echo "ERROR: libbox.aar not found in app/android/app/libs/. Bundle compiled sing-box libbox.aar before release." >&2
+  echo "ERROR: libbox.aar not found in flutter_app/android/app/libs/. Bundle compiled sing-box libbox.aar before release." >&2
   exit 1
 fi
 
 echo "[3/6] Static security & brand hygiene scan on Flutter client..."
-if grep -rnE "echVPN|X-Api-Key|TETRA98_|PANEL_API_KEY|\xF0\x9F\x87\xAE\xF0\x9F\x87\xB7" "${APP_DIR}/lib" >/dev/null 2>&1; then
-  echo "ERROR: Forbidden upstream string, secret, or flag detected inside app/lib!" >&2
+if grep -rnE "echVPN|X-Api-Key|TETRA98_|PANEL_API_KEY|api\.echshop\.dpdns\.org|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" "${APP_DIR}/lib" "${APP_DIR}/android/app/src" >/dev/null 2>&1; then
+  echo "ERROR: Forbidden upstream string, hardcoded domain, placeholder pin, or secret detected inside flutter_app!" >&2
   exit 1
 fi
 
 echo "[4/6] Running Flutter analyzer and unit tests..."
-cd "${APP_DIR}"
-flutter pub get
-flutter analyze --fatal-infos
-flutter test
+(
+  cd "${APP_DIR}"
+  flutter pub get
+  flutter analyze --fatal-infos
+  flutter test
+)
 
+cat > "${KEY_PROPS}" <<EOF
+storeFile=${PP_KEYSTORE_PATH}
+storePassword=${PP_KEYSTORE_PASSWORD}
+keyAlias=${PP_KEY_ALIAS}
+keyPassword=${PP_KEY_PASSWORD}
+EOF
+chmod 600 "${KEY_PROPS}"
+
+SPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION:-2027-12-31}"
 DART_DEFINES=(
   "--dart-define=API_DOMAIN=${API_DOMAIN}"
-  "--dart-define=SPKI_PIN_PRIMARY=${SPKI_PIN_PRIMARY}"
-  "--dart-define=SPKI_PIN_BACKUP=${SPKI_PIN_BACKUP}"
+  "--dart-define=SPKI_PINS=${SPKI_PINS}"
+  "--dart-define=SPKI_PIN_EXPIRATION=${SPKI_PIN_EXPIRATION}"
   "--dart-define=SHOW_NO_LOGS_CLAIM=${SHOW_NO_LOGS_CLAIM:-true}"
 )
 if [[ -n "${PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER:-}" ]]; then
@@ -64,21 +107,30 @@ fi
 
 echo "[5/6] Building obfuscated Android App Bundle (AAB) & split APKs..."
 mkdir -p "${APP_DIR}/build/symbols"
-flutter build appbundle --release \
-  --obfuscate \
-  --split-debug-info="${APP_DIR}/build/symbols" \
-  -PAPI_DOMAIN="${API_DOMAIN}" \
-  "${DART_DEFINES[@]}"
+(
+  cd "${APP_DIR}"
+  flutter build appbundle --release \
+    --obfuscate \
+    --split-debug-info="${APP_DIR}/build/symbols" \
+    -PAPI_DOMAIN="${API_DOMAIN}" \
+    -PSPKI_PINS="${SPKI_PINS}" \
+    -PSPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION}" \
+    "${DART_DEFINES[@]}"
 
-flutter build apk --release \
-  --split-per-abi \
-  --obfuscate \
-  --split-debug-info="${APP_DIR}/build/symbols" \
-  -PAPI_DOMAIN="${API_DOMAIN}" \
-  "${DART_DEFINES[@]}"
+  flutter build apk --release \
+    --split-per-abi \
+    --obfuscate \
+    --split-debug-info="${APP_DIR}/build/symbols" \
+    -PAPI_DOMAIN="${API_DOMAIN}" \
+    -PSPKI_PINS="${SPKI_PINS}" \
+    -PSPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION}" \
+    "${DART_DEFINES[@]}"
+)
 
 echo "[6/6] Generating SHA-256 release checksums..."
-cd "${APP_DIR}/build/app/outputs"
-sha256sum bundle/release/app-release.aab flutter-apk/app-*-release.apk > SHA256SUMS.txt
-cat SHA256SUMS.txt
-echo "Release build complete. Archive app/build/symbols/ for crash stacktrace de-obfuscation."
+(
+  cd "${APP_DIR}/build/app/outputs"
+  sha256sum bundle/release/app-release.aab flutter-apk/app-*-release.apk > SHA256SUMS.txt
+  cat SHA256SUMS.txt
+)
+echo "Release build complete. Archive flutter_app/build/symbols/ for crash stacktrace de-obfuscation."

@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     # Database & Redis
     DATABASE_URL: str = "postgresql+asyncpg://persiaping:persiaping@localhost:5432/persiaping"
     REDIS_URL: str = "redis://localhost:6379/0"
+    REQUIRE_REDIS_IN_PRODUCTION: bool = True
 
     # Security & JWT
     JWT_SECRET_KEY: str = ""
@@ -81,6 +82,7 @@ class Settings(BaseSettings):
     ADMIN_JWT_SECRET_KEY: str = ""
     ADMIN_BOOTSTRAP_USERNAME: str = "admin"
     ADMIN_BOOTSTRAP_PASSWORD: str = ""
+    ADMIN_2FA_RESET_SECRET: str = ""
 
     # Google Sign-In & Android Play Integrity
     GOOGLE_CLIENT_ID: str = ""
@@ -134,7 +136,7 @@ class Settings(BaseSettings):
         return self
 
     def validate_startup_secrets(self) -> None:
-        """Fail fast at startup in production when critical secrets are missing or weak."""
+        """Fail fast at startup in production when critical secrets or proxy trust are misconfigured."""
         if not self.is_production:
             return
 
@@ -169,6 +171,13 @@ class Settings(BaseSettings):
         if bootstrap_pw and _is_weak_secret(bootstrap_pw, min_length=12):
             errors.append("ADMIN_BOOTSTRAP_PASSWORD must be >= 12 chars and not a placeholder/weak password")
 
+        if self.has_only_loopback_trusted_proxies:
+            errors.append(
+                "TRUSTED_PROXY_CIDRS only contains loopback addresses; behind nginx/Docker every user would "
+                "share one peer IP and exhaust IP rate limits globally. Add your reverse proxy subnet "
+                "(e.g. 127.0.0.1/32,::1/128,172.30.0.0/24)."
+            )
+
         if errors:
             raise RuntimeError("Invalid production startup secrets: " + "; ".join(errors))
 
@@ -190,6 +199,13 @@ class Settings(BaseSettings):
             except ValueError:
                 continue
         return networks
+
+    @property
+    def has_only_loopback_trusted_proxies(self) -> bool:
+        nets = self.trusted_proxy_networks
+        if not nets:
+            return True
+        return all(net.is_loopback for net in nets)
 
     @property
     def active_tetra98_base_url(self) -> str:

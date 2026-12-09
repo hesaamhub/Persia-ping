@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -47,18 +48,25 @@ class MainActivity : FlutterActivity() {
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
 
-        // Release builds enforce CA/SPKI certificate pinning (never leaf cert).
-        // Debug builds leave pinning OFF for local inspection.
         if (!BuildConfig.DEBUG) {
-            val pinner = CertificatePinner.Builder()
-                .add("api.echshop.dpdns.org", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=") // Let's Encrypt YE1
-                .add("api.echshop.dpdns.org", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=") // Let's Encrypt Root YE
-                .add("api.echshop.dpdns.org", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=") // ISRG Root X2
-                .add("api.echshop.dpdns.org", "sha256/C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=") // Backup ISRG Root X1
-                .add("api.echshop.dpdns.org", "sha256/NYbU7645c230c02v55z1k1rH89M1k1n7+5o8/3Q6J6g=") // Backup E5
-                .add("api.echshop.dpdns.org", "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=") // Backup E6
-                .build()
-            builder.certificatePinner(pinner)
+            val apiDomain = BuildConfig.API_DOMAIN.trim()
+            val pins = BuildConfig.SPKI_PINS
+                .split(",")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { if (it.startsWith("sha256/")) it else "sha256/$it" }
+
+            if (apiDomain.isEmpty() || pins.size < 2) {
+                throw IllegalStateException(
+                    "Release build missing API_DOMAIN or at least two SPKI_PINS."
+                )
+            }
+
+            val pinnerBuilder = CertificatePinner.Builder()
+            for (pin in pins) {
+                pinnerBuilder.add(apiDomain, pin)
+            }
+            builder.certificatePinner(pinnerBuilder.build())
         }
         builder.build()
     }
@@ -89,6 +97,7 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "httpRequest" -> handleHttpRequest(call.arguments as? Map<*, *>, result)
+                    "downloadBytes" -> handleDownloadBytes(call.arguments as? Map<*, *>, result)
                     "requestIntegrityToken" -> {
                         val nonce = call.argument<String>("nonce") ?: ""
                         requestIntegrityToken(nonce, result)
@@ -184,6 +193,57 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun handleDownloadBytes(args: Map<*, *>?, result: MethodChannel.Result) {
+        val url = args?.get("url") as? String ?: run {
+            result.error("INVALID_URL", "Missing URL", null)
+            return
+        }
+        val headersMap = (args["headers"] as? Map<*, *>)?.entries?.associate {
+            it.key.toString() to (it.value?.toString() ?: "")
+        } ?: emptyMap()
+
+        ioExecutor.execute {
+            try {
+                val parsed = URI(url)
+                if (!BuildConfig.DEBUG && parsed.scheme?.lowercase() != "https") {
+                    runOnUiThread {
+                        result.error("INSECURE_SCHEME", "Release builds require HTTPS", null)
+                    }
+                    return@execute
+                }
+                val headersBuilder = Headers.Builder()
+                headersMap.forEach { (k, v) -> headersBuilder.add(k, v) }
+                val request = Request.Builder()
+                    .url(url)
+                    .headers(headersBuilder.build())
+                    .get()
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    var totalBytes = 0L
+                    val stream = response.body?.byteStream()
+                    if (stream != null) {
+                        val buffer = ByteArray(16384)
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            totalBytes += read
+                        }
+                    }
+                    val payload = mapOf(
+                        "statusCode" to response.code,
+                        "bytes" to totalBytes
+                    )
+                    runOnUiThread { result.success(payload) }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    result.error("HTTP_ERROR", e.message ?: "Download error", e.javaClass.simpleName)
+                }
+            }
+        }
+    }
+
     private fun requestIntegrityToken(nonce: String, result: MethodChannel.Result) {
         if (nonce.isBlank()) {
             result.success(mapOf("available" to false, "token" to null, "reason" to "empty_nonce"))
@@ -224,7 +284,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun collectRiskSignals(): Map<String, Any> {
+    private fun collectRiskSignals(): Map<String, Boolean> {
         val suPaths = listOf(
             "/system/bin/su",
             "/system/xbin/su",
@@ -246,14 +306,18 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             false
         }
+        val debuggerAttached = Debug.isDebuggerConnected() || Debug.waitingForDebugger() || adbEnabled
+        val hookingDetected = listOf(
+            "/data/local/tmp/frida-server",
+            "/system/framework/XposedBridge.jar",
+            "/sbin/.magisk"
+        ).any { File(it).exists() }
+
         return mapOf(
-            "rooted" to rooted,
-            "emulator" to emulator,
-            "adb_enabled" to adbEnabled,
-            "debug_build" to BuildConfig.DEBUG,
-            "sdk_int" to Build.VERSION.SDK_INT,
-            "manufacturer" to (Build.MANUFACTURER ?: "unknown"),
-            "model" to (Build.MODEL ?: "unknown")
+            "is_rooted" to rooted,
+            "is_emulator" to emulator,
+            "is_debugger_attached" to debuggerAttached,
+            "is_hooking_detected" to hookingDetected
         )
     }
 
@@ -306,10 +370,6 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /**
-     * Dispatches ACTION_CONNECT to PersiaVpnService and resolves `result` ONLY after
-     * PersiaVpnService confirms either `connected` (sing-box + TUN live) or `error`.
-     */
     private fun startVpnAndAwaitRealOutcome(
         args: Map<String, Any?>,
         result: MethodChannel.Result

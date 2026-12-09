@@ -1,17 +1,24 @@
 name: Build & Release Signed Android APK
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'flutter_app/**'
+      - '.github/workflows/build-android-apk.yml'
   push:
     branches: [main, 'fixes-*']
+    tags:
+      - 'v*'
     paths:
       - 'flutter_app/**'
       - '.github/workflows/build-android-apk.yml'
   workflow_dispatch:
     inputs:
       api_base_url:
-        description: 'Backend API Base URL (passed via --dart-define=API_BASE_URL)'
-        required: true
-        default: 'https://api.echshop.dpdns.org'
+        description: 'Backend API Base URL (defaults to repository secret API_BASE_URL)'
+        required: false
+        default: ''
       build_variant:
         description: 'APK variant to build and publish'
         required: true
@@ -32,8 +39,36 @@ env:
   ANDROID_NDK_VERSION: '28.0.13004108'
 
 jobs:
+  flutter-check:
+    name: Flutter Analyze & Unit/Widget Tests (PR + Push)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: flutter_app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter (3.50.2)
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.2'
+          channel: 'stable'
+          cache: true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Run Flutter static analysis (--fatal-infos)
+        run: flutter analyze --fatal-infos
+
+      - name: Run Flutter unit & widget tests
+        run: flutter test -r expanded
+
   build-libbox:
     name: Build official sing-box libbox.aar (v1.11.15)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
 
     steps:
@@ -110,7 +145,8 @@ jobs:
 
   build-android-apk:
     name: Build & Sign Flutter Android APK (flutter_app)
-    needs: build-libbox
+    if: github.event_name != 'pull_request'
+    needs: [flutter-check, build-libbox]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -130,6 +166,18 @@ jobs:
               missing=1
             fi
           done
+          EFFECTIVE_API_URL="${INPUT_API_BASE_URL:-$SECRET_API_BASE_URL}"
+          if [ -z "$EFFECTIVE_API_URL" ]; then
+            echo "::error::Missing API_BASE_URL (provide workflow_dispatch input or repository secret API_BASE_URL)"
+            missing=1
+          fi
+          VARIANT="${INPUT_BUILD_VARIANT:-release}"
+          if [ "$VARIANT" = "release" ] || [ "$VARIANT" = "both" ]; then
+            if [ -z "$SPKI_PINS" ]; then
+              echo "::error::Release builds require SPKI_PINS repository secret (comma-separated sha256/... pins, minimum 2)"
+              missing=1
+            fi
+          fi
           if [ "$missing" -ne 0 ]; then
             exit 1
           fi
@@ -138,6 +186,10 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
+          SECRET_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          SPKI_PINS: ${{ secrets.SPKI_PINS }}
+          INPUT_API_BASE_URL: ${{ inputs.api_base_url }}
+          INPUT_BUILD_VARIANT: ${{ inputs.build_variant }}
 
       - name: Download built libbox.aar into flutter_app/android/app/libs
         uses: actions/download-artifact@v4
@@ -197,20 +249,18 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Run Flutter static analysis
-        run: flutter analyze --no-fatal-infos
-
-      - name: Run Flutter unit & widget tests
-        run: flutter test -r expanded
-
       - name: Build signed APK(s)
         shell: bash
         run: |
-          API_URL="${{ inputs.api_base_url || 'https://api.echshop.dpdns.org' }}"
-          VARIANT="${{ inputs.build_variant || 'release' }}"
+          API_URL="${INPUT_API_BASE_URL:-$SECRET_API_BASE_URL}"
+          API_DOMAIN="$(python3 -c 'from urllib.parse import urlparse; import sys; print(urlparse(sys.argv[1]).hostname or "")' "$API_URL")"
+          VARIANT="${INPUT_BUILD_VARIANT:-release}"
           mkdir -p dist-apks
 
           if [ "$VARIANT" = "release" ] || [ "$VARIANT" = "both" ]; then
+            API_DOMAIN="${API_DOMAIN}" \
+            SPKI_PINS="${SPKI_PINS}" \
+            SPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION:-2028-06-01}" \
             flutter build apk --release \
               --dart-define="API_BASE_URL=${API_URL}" \
               --dart-define="GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}"
@@ -225,6 +275,11 @@ jobs:
           fi
         env:
           GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
+          SECRET_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          SPKI_PINS: ${{ secrets.SPKI_PINS }}
+          SPKI_PIN_EXPIRATION: ${{ secrets.SPKI_PIN_EXPIRATION }}
+          INPUT_API_BASE_URL: ${{ inputs.api_base_url }}
+          INPUT_BUILD_VARIANT: ${{ inputs.build_variant }}
 
       - name: Verify APK signature & print SHA-1 certificate fingerprint
         shell: bash
@@ -243,22 +298,26 @@ jobs:
           path: flutter_app/dist-apks/*.apk
           retention-days: 30
 
-      - name: Publish direct-download APK to GitHub Release
+      - name: Publish direct-download APK to GitHub Release (manual dispatch or v* tag only)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          TAG="android-v1.0.0-b${{ github.run_number }}"
-          TITLE="Persia Ping Android Build #${{ github.run_number }}"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="android-v1.0.0-b${{ github.run_number }}"
+          fi
+          TITLE="Persia Ping Android ${TAG}"
           NOTES="Direct-download signed Android APK (signed with keystore alias \`${ANDROID_KEY_ALIAS}\`).
           sing-box core: \`${SINGBOX_VERSION}\` (official libbox.aar)
-          API Base URL: \`${{ inputs.api_base_url || 'https://api.echshop.dpdns.org' }}\`
           Variant: \`${{ inputs.build_variant || 'release' }}\`
-          Branch: \`${{ github.ref_name }}\`
+          Ref: \`${{ github.ref_name }}\`
           Commit: \`${{ github.sha }}\`"
 
-          if [ "${{ github.ref_name }}" = "main" ]; then
+          if [[ "${{ github.ref }}" == refs/tags/v* ]] || [ "${{ github.ref_name }}" = "main" ]; then
             gh release create "$TAG" dist-apks/*.apk \
               --title "$TITLE" \
               --notes "$NOTES" \

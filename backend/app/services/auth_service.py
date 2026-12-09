@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Optional
 
 import aiosmtplib
+import httpx
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
 from google.auth.transport import requests as google_requests
@@ -40,15 +43,91 @@ class FieldEncryptor:
             raise AuthError("Failed to decrypt protected field") from exc
 
 
+class PlayIntegrityVerifier:
+    """
+    Async-safe Play Integrity verifier with cached service-account credentials
+    (refreshed off the event loop via asyncio.to_thread) and a shared httpx.AsyncClient.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        http_client: Optional[httpx.AsyncClient] = None,
+        credentials: Any = None,
+    ) -> None:
+        self._settings = settings
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(timeout=10.0)
+        self._credentials = credentials
+        self._cred_lock = asyncio.Lock()
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def _get_access_token(self) -> str:
+        async with self._cred_lock:
+            if self._credentials is None:
+                if not self._settings.GOOGLE_PLAY_INTEGRITY_CREDENTIALS_JSON:
+                    raise AuthError("Play Integrity service account credentials are not configured")
+                from google.oauth2 import service_account
+
+                creds_info = json.loads(self._settings.GOOGLE_PLAY_INTEGRITY_CREDENTIALS_JSON)
+                self._credentials = service_account.Credentials.from_service_account_info(
+                    creds_info,
+                    scopes=["https://www.googleapis.com/auth/playintegrity"],
+                )
+
+            if not getattr(self._credentials, "valid", False) or not getattr(self._credentials, "token", None):
+                from google.auth.transport.requests import Request as GoogleAuthRequest
+
+                await asyncio.to_thread(self._credentials.refresh, GoogleAuthRequest())
+
+            token = getattr(self._credentials, "token", None)
+            if not token:
+                raise AuthError("Failed to obtain Play Integrity access token")
+            return str(token)
+
+    async def decode_token(self, integrity_token: str) -> dict[str, Any]:
+        access_token = await self._get_access_token()
+        url = f"https://playintegrity.googleapis.com/v1/{self._settings.ANDROID_PACKAGE_NAME}:decodeIntegrityToken"
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                resp = await self._client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    json={"integrity_token": integrity_token},
+                )
+                if resp.status_code >= 500 and attempt == 0:
+                    await asyncio.sleep(0.2)
+                    continue
+                if resp.status_code != 200:
+                    raise AuthError("Play Integrity verification failed")
+                body = resp.json()
+                return body.get("tokenPayloadExternal", {}) if isinstance(body, dict) else {}
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.2)
+                    continue
+                raise AuthError("Play Integrity verification temporarily unavailable") from exc
+        raise AuthError("Play Integrity verification failed") from last_exc
+
+
 def create_access_token(
     *,
     user_id: str,
     device_id: str,
     settings: Settings,
     role: str = "user",
+    ttl_minutes: Optional[int] = None,
 ) -> str:
     now = datetime.now(timezone.utc)
-    exp = now + timedelta(minutes=settings.JWT_ACCESS_TTL_MINUTES)
+    effective_ttl = ttl_minutes if ttl_minutes is not None else settings.JWT_ACCESS_TTL_MINUTES
+    exp = now + timedelta(minutes=max(1, int(effective_ttl)))
     secret = settings.ADMIN_JWT_SECRET_KEY if role == "admin" else settings.JWT_SECRET_KEY
     payload = {
         "sub": user_id,
@@ -144,12 +223,15 @@ async def verify_play_integrity(
     integrity_token: Optional[str],
     expected_nonce: Optional[str],
     settings: Settings,
+    enforce: Optional[bool] = None,
+    verifier: Optional[PlayIntegrityVerifier] = None,
 ) -> dict[str, Any]:
     """
     Verify Android Play Integrity verdict via Google Play Integrity API.
-    Returns verdict metadata; enforces strict checks when PLAY_INTEGRITY_ENFORCE=true.
+    Returns verdict metadata; enforces strict checks when `enforce` (or PLAY_INTEGRITY_ENFORCE) is true.
     """
-    if not settings.PLAY_INTEGRITY_ENFORCE:
+    is_enforced = settings.PLAY_INTEGRITY_ENFORCE if enforce is None else bool(enforce)
+    if not is_enforced:
         return {
             "verified": True,
             "verdict": "SOFT_TOKEN_RECEIVED" if integrity_token else "DEV_BYPASS",
@@ -159,31 +241,17 @@ async def verify_play_integrity(
     if not integrity_token or not expected_nonce:
         raise AuthError("Play Integrity attestation token and nonce are required")
 
-    if not settings.GOOGLE_PLAY_INTEGRITY_CREDENTIALS_JSON:
-        raise AuthError("Play Integrity service account credentials are not configured")
+    owned_verifier: Optional[PlayIntegrityVerifier] = None
+    active_verifier = verifier
+    if active_verifier is None:
+        owned_verifier = PlayIntegrityVerifier(settings)
+        active_verifier = owned_verifier
 
-    import json
-    import httpx
-    from google.oauth2 import service_account
-    from google.auth.transport.requests import Request
-
-    creds_info = json.loads(settings.GOOGLE_PLAY_INTEGRITY_CREDENTIALS_JSON)
-    creds = service_account.Credentials.from_service_account_info(
-        creds_info,
-        scopes=["https://www.googleapis.com/auth/playintegrity"],
-    )
-    creds.refresh(Request())
-
-    url = f"https://playintegrity.googleapis.com/v1/{settings.ANDROID_PACKAGE_NAME}:decodeIntegrityToken"
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        resp = await client.post(
-            url,
-            headers={"Authorization": f"Bearer {creds.token}"},
-            json={"integrity_token": integrity_token},
-        )
-        if resp.status_code != 200:
-            raise AuthError("Play Integrity verification failed")
-        payload = resp.json().get("tokenPayloadExternal", {})
+    try:
+        payload = await active_verifier.decode_token(integrity_token)
+    finally:
+        if owned_verifier is not None:
+            await owned_verifier.close()
 
     req_details = payload.get("requestDetails", {})
     app_integrity = payload.get("appIntegrity", {})

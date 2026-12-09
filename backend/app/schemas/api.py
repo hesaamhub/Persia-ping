@@ -63,11 +63,18 @@ class LogoutRequest(BaseModel):
     refresh_token: Optional[str] = Field(default=None, max_length=256)
 
 
+class AuthUserSummary(BaseModel):
+    id: str
+    email: str
+    display_name: Optional[str] = None
+
+
 class AuthTokenResponse(BaseModel):
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
     expires_in_seconds: int
+    user: AuthUserSummary
 
 
 class TrialClaimRequest(BaseModel):
@@ -82,6 +89,7 @@ class CreateOrderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     plan_id: str = Field(min_length=1, max_length=64)
+    discount_code: Optional[str] = Field(default=None, min_length=3, max_length=32)
 
 
 class OrderResponse(BaseModel):
@@ -90,11 +98,19 @@ class OrderResponse(BaseModel):
     plan_id: str
     amount_toman: int
     amount_rial: int
+    discount_toman: int = 0
+    bonus_days: int = 0
     currency: str
     status: str
     payment_url: Optional[str]
     expires_at: datetime
     paid_at: Optional[datetime]
+
+
+class BindDeviceResponse(BaseModel):
+    bound: bool = True
+    device_id: str
+    slot_index: int
 
 
 class PlanResponse(BaseModel):
@@ -153,6 +169,7 @@ class AdminLoginRequest(BaseModel):
     username: str = Field(min_length=2, max_length=64)
     password: str = Field(min_length=6, max_length=128)
     totp_code: Optional[str] = Field(default=None, pattern=r"^\d{6}$")
+    backup_code: Optional[str] = Field(default=None, min_length=8, max_length=24)
 
 
 class AdminConfirmTotpRequest(BaseModel):
@@ -303,7 +320,6 @@ class AdminRemoteConfigUpdate(BaseModel):
 class AdminSecurityPolicyUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    enforce_admin_2fa: bool = True
     play_integrity_enforce: bool = True
     max_devices_per_account: int = Field(default=2, ge=1, le=5)
     admin_session_ttl_minutes: int = Field(default=30, ge=5, le=240)

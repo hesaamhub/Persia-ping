@@ -17,11 +17,14 @@ from app.core.config import Settings, get_settings
 from app.core.rate_limit import RateLimitExceeded, RateLimiter
 from app.core.security_primitives import (
     build_totp_uri,
+    generate_backup_codes,
     generate_totp_secret,
+    hash_backup_code,
     hash_password,
     normalize_email,
+    verify_backup_code,
     verify_password,
-    verify_totp_code,
+    verify_totp_code_with_step,
 )
 from app.db.session import get_db
 from app.models import (
@@ -67,7 +70,17 @@ from app.services.normalizer import (
     normalize_server_catalog,
 )
 from app.services.panel_client import PanelClient
-from app.services.provisioning import _ensure_panel_slots, get_trial_settings
+from app.services.provisioning import (
+    _ensure_panel_slots,
+    get_trial_settings,
+    normalize_trial_settings,
+    retry_failed_panel_revocations,
+)
+from app.services.security_policy import (
+    enforce_admin_ip_allowlist,
+    get_security_policy,
+    parse_cidrs,
+)
 
 router = APIRouter(prefix="/admin/api", tags=["admin"])
 
@@ -82,18 +95,6 @@ DEFAULT_REMOTE_CONFIG: dict[str, Any] = {
     "broadcast_banner_fa": "",
     "broadcast_banner_en": "",
 }
-
-
-def _default_security_policy(settings: Settings) -> dict[str, Any]:
-    return {
-        "enforce_admin_2fa": True,
-        "play_integrity_enforce": bool(settings.PLAY_INTEGRITY_ENFORCE),
-        "max_devices_per_account": 2,
-        "admin_session_ttl_minutes": int(settings.JWT_ACCESS_TTL_MINUTES),
-        "rate_limit_login_per_5m": 10,
-        "block_disposable_emails": True,
-        "allowed_admin_cidrs": "",
-    }
 
 
 def _require_roles(admin: AdminUser, *allowed_roles: str) -> None:
@@ -132,12 +133,17 @@ async def admin_login(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     ip = get_client_ip(request)
+    sec_policy = await get_security_policy(db, settings)
+    enforce_admin_ip_allowlist(ip, sec_policy)
+    login_limit = max(3, int(sec_policy.get("rate_limit_login_per_5m", 10)))
+    admin_ttl = max(5, int(sec_policy.get("admin_session_ttl_minutes", settings.JWT_ACCESS_TTL_MINUTES)))
+
     username = body.username.strip()
     username_key = username.lower()
     try:
-        await limiter.hit(f"admin_login:{ip}", limit=10, window_seconds=300)
+        await limiter.hit(f"admin_login:{ip}", limit=login_limit, window_seconds=300)
         if username_key:
-            await limiter.hit(f"admin_login_user:{username_key}", limit=10, window_seconds=300)
+            await limiter.hit(f"admin_login_user:{username_key}", limit=login_limit, window_seconds=300)
     except RateLimitExceeded as exc:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -166,10 +172,10 @@ async def admin_login(
             "totp_uri": build_totp_uri(raw_secret, admin.username),
         }
 
-    if not body.totp_code:
+    if not body.totp_code and not body.backup_code:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="2FA code is required")
 
-    # Tight per-IP and per-account TOTP verification rate limit (prevents 6-digit brute force)
+    # Tight per-IP and per-account TOTP verification rate limit (prevents brute force)
     try:
         await limiter.hit(f"admin_totp_ip:{ip}", limit=5, window_seconds=300)
         await limiter.hit(f"admin_totp_user:{username_key}", limit=5, window_seconds=300)
@@ -180,29 +186,52 @@ async def admin_login(
             headers={"Retry-After": str(exc.retry_after_seconds)},
         )
 
-    raw_secret = encryptor.decrypt(admin.totp_secret_encrypted or "")
-    if not verify_totp_code(raw_secret, body.totp_code):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid 2FA code")
+    audit_action = "admin.login"
+    if body.backup_code:
+        stored_hashes = list(admin.backup_codes_hashes or [])
+        matched_idx = verify_backup_code(body.backup_code, stored_hashes, settings.HASH_PEPPER)
+        if matched_idx is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid backup recovery code")
+        stored_hashes.pop(matched_idx)
+        admin.backup_codes_hashes = stored_hashes
+        audit_action = "admin.login_backup_code"
+    else:
+        raw_secret = encryptor.decrypt(admin.totp_secret_encrypted or "")
+        matched_step = verify_totp_code_with_step(raw_secret, body.totp_code or "")
+        if matched_step is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid 2FA code")
+        if admin.totp_last_step is not None and matched_step <= admin.totp_last_step:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="2FA code already used; wait for the next 30-second code",
+            )
+        admin.totp_last_step = matched_step
 
     admin.last_login_at = datetime.now(timezone.utc)
     db.add(
         AuditLog(
             actor_type="admin",
             actor_id=admin.id,
-            action="admin.login",
+            action=audit_action,
             target_type="admin",
             target_id=admin.id,
-            metadata_json={},
+            metadata_json={"backup_codes_remaining": len(admin.backup_codes_hashes or [])},
         )
     )
     await db.commit()
 
-    token = create_access_token(user_id=admin.id, device_id="admin-web", settings=settings, role="admin")
+    token = create_access_token(
+        user_id=admin.id,
+        device_id="admin-web",
+        settings=settings,
+        role="admin",
+        ttl_minutes=admin_ttl,
+    )
     return {
         "totp_setup_required": False,
         "access_token": token,
         "token_type": "bearer",
-        "expires_in_seconds": settings.JWT_ACCESS_TTL_MINUTES * 60,
+        "expires_in_seconds": admin_ttl * 60,
         "admin": _serialize_admin(admin),
     }
 
@@ -216,6 +245,10 @@ async def admin_confirm_totp(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     ip = get_client_ip(request)
+    sec_policy = await get_security_policy(db, settings)
+    enforce_admin_ip_allowlist(ip, sec_policy)
+    admin_ttl = max(5, int(sec_policy.get("admin_session_ttl_minutes", settings.JWT_ACCESS_TTL_MINUTES)))
+
     username = body.username.strip()
     username_key = username.lower()
     try:
@@ -241,10 +274,14 @@ async def admin_confirm_totp(
 
     encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
     raw_secret = encryptor.decrypt(admin.totp_secret_encrypted)
-    if not verify_totp_code(raw_secret, body.totp_code):
+    matched_step = verify_totp_code_with_step(raw_secret, body.totp_code)
+    if matched_step is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid 2FA verification code")
 
+    backup_codes = generate_backup_codes(count=8)
     admin.totp_enabled = True
+    admin.totp_last_step = matched_step
+    admin.backup_codes_hashes = [hash_backup_code(c, settings.HASH_PEPPER) for c in backup_codes]
     admin.last_login_at = datetime.now(timezone.utc)
     db.add(
         AuditLog(
@@ -253,17 +290,24 @@ async def admin_confirm_totp(
             action="admin.totp_enabled",
             target_type="admin",
             target_id=admin.id,
-            metadata_json={},
+            metadata_json={"backup_codes_issued": len(backup_codes)},
         )
     )
     await db.commit()
 
-    token = create_access_token(user_id=admin.id, device_id="admin-web", settings=settings, role="admin")
+    token = create_access_token(
+        user_id=admin.id,
+        device_id="admin-web",
+        settings=settings,
+        role="admin",
+        ttl_minutes=admin_ttl,
+    )
     return {
         "totp_enabled": True,
         "access_token": token,
         "token_type": "bearer",
-        "expires_in_seconds": settings.JWT_ACCESS_TTL_MINUTES * 60,
+        "expires_in_seconds": admin_ttl * 60,
+        "backup_codes": backup_codes,
         "admin": _serialize_admin(admin),
     }
 
@@ -750,13 +794,16 @@ async def admin_update_trial_settings(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     _require_roles(admin, "finance", "operations")
-    payload = {
-        "trial_enabled": body.trial_enabled,
-        "trial_days": body.trial_days,
-        "trial_data_gb": body.trial_data_gb,
-        "trial_group_ids": [1, 6],  # Strictly Global+ (1) and Iran Gateway (6); Gaming (7) paid-only
-        "show_no_logs_claim": body.show_no_logs_claim,
-    }
+    payload = normalize_trial_settings(
+        {
+            "trial_enabled": body.trial_enabled,
+            "trial_days": body.trial_days,
+            "trial_data_gb": body.trial_data_gb,
+            "trial_group_ids": [1, 6],  # Strictly Global+ (1) and Iran Gateway (6); Gaming (7) paid-only
+            "show_no_logs_claim": body.show_no_logs_claim,
+        },
+        default_show_no_logs=body.show_no_logs_claim,
+    )
     row = await db.get(AppSetting, "trial")
     if row:
         row.value_json = payload
@@ -1335,9 +1382,9 @@ async def admin_probe_upstream(
     probe_status = "skipped_no_panel_url"
     if settings.PANEL_BASE_URL:
         try:
-            catalog = await panel_client.refresh_probe_catalog()
+            catalog, stale, _ = await panel_client.refresh_probe_catalog()
             probed_count = len(catalog) if isinstance(catalog, list) else 0
-            probe_status = "ok"
+            probe_status = "stale" if stale else "ok"
         except Exception as exc:
             probe_status = f"error:{type(exc).__name__}"
     db.add(
@@ -1357,6 +1404,28 @@ async def admin_probe_upstream(
         "circuit": panel_client.circuit_state,
         "probed_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@router.post("/panel/retry-revocations")
+async def admin_retry_panel_revocations(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+) -> dict[str, Any]:
+    _require_roles(admin, "operations")
+    summary = await retry_failed_panel_revocations(db=db, panel_client=panel_client)
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.panel_revocations_retried",
+            target_type="panel",
+            target_id="revocations",
+            metadata_json=summary,
+        )
+    )
+    await db.commit()
+    return summary
 
 
 # -------------------- Promo Codes --------------------
@@ -1535,11 +1604,7 @@ async def admin_get_security_policy(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     _ = admin
-    base = _default_security_policy(settings)
-    row = await db.get(AppSetting, "security_policy")
-    if row and isinstance(row.value_json, dict):
-        return {**base, **row.value_json}
-    return base
+    return await get_security_policy(db, settings)
 
 
 @router.put("/settings/security")
@@ -1549,7 +1614,16 @@ async def admin_update_security_policy(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     _require_roles(admin)  # super_admin only
-    payload = body.model_dump()
+    if body.allowed_admin_cidrs.strip():
+        try:
+            parse_cidrs(body.allowed_admin_cidrs)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    payload = {
+        **body.model_dump(),
+        "enforce_admin_2fa": True,  # Immutable mandatory security invariant
+    }
     row = await db.get(AppSetting, "security_policy")
     if row:
         row.value_json = payload
@@ -1562,7 +1636,13 @@ async def admin_update_security_policy(
             action="admin.security_policy_updated",
             target_type="settings",
             target_id="security_policy",
-            metadata_json={"play_integrity_enforce": payload["play_integrity_enforce"]},
+            metadata_json={
+                "play_integrity_enforce": payload["play_integrity_enforce"],
+                "max_devices_per_account": payload["max_devices_per_account"],
+                "admin_session_ttl_minutes": payload["admin_session_ttl_minutes"],
+                "rate_limit_login_per_5m": payload["rate_limit_login_per_5m"],
+                "block_disposable_emails": payload["block_disposable_emails"],
+            },
         )
     )
     await db.commit()
@@ -1576,7 +1656,7 @@ async def admin_list_operators(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    _ = admin
+    _require_roles(admin)  # super_admin only
     ops = (await db.scalars(select(AdminUser).order_by(AdminUser.created_at.asc()))).all()
     return [_serialize_admin(op) for op in ops]
 

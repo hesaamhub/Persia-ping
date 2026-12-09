@@ -55,6 +55,23 @@ class SpeedTestScreen extends StatelessWidget {
                   s.downloadLabel,
                   style: Theme.of(context).textTheme.bodyMedium,
                 ),
+                if (result != null && result.isMeasured) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '${s.measuredThroughput} (${(result.bytesDownloaded / (1024 * 1024)).toStringAsFixed(1)} MB)',
+                    style: Theme.of(context).textTheme.bodySmall,
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+                if (controller.errorMessage != null &&
+                    controller.errorMessage!.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    controller.errorMessage!,
+                    style: const TextStyle(color: PersiaColors.dangerRed),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
                 const SizedBox(height: 24),
                 Row(
                   children: [

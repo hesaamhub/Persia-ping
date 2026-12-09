@@ -13,40 +13,138 @@ class ApiException implements Exception {
   String toString() => 'ApiException($statusCode): $message';
 }
 
+class SpeedFileDownload {
+  final int bytes;
+  final int elapsedMs;
+  const SpeedFileDownload({required this.bytes, required this.elapsedMs});
+
+  double get downloadMbps {
+    if (bytes <= 0 || elapsedMs <= 0) return 0;
+    final seconds = elapsedMs / 1000.0;
+    return (bytes * 8.0) / seconds / 1000000.0;
+  }
+}
+
+typedef SessionGetter = AuthSession? Function();
+typedef DeviceIdGetter = Future<String> Function();
+typedef SessionUpdatedCallback = Future<void> Function(AuthSession session);
+typedef SessionExpiredCallback = Future<void> Function();
+
 class ApiClient {
   final NativeBridge _nativeBridge;
   final http.Client _fallbackHttp;
   final String _baseUrl;
 
+  SessionGetter? _sessionGetter;
+  DeviceIdGetter? _deviceIdGetter;
+  SessionUpdatedCallback? _onSessionUpdated;
+  SessionExpiredCallback? _onSessionExpired;
+  Future<AuthSession?>? _inFlightRefresh;
+
   ApiClient({
     NativeBridge? nativeBridge,
     http.Client? httpClient,
     String? baseUrlOverride,
+    SessionGetter? sessionGetter,
+    DeviceIdGetter? deviceIdGetter,
+    SessionUpdatedCallback? onSessionUpdated,
+    SessionExpiredCallback? onSessionExpired,
   })  : _nativeBridge = nativeBridge ?? NativeBridge(),
         _fallbackHttp = httpClient ?? http.Client(),
-        _baseUrl = (baseUrlOverride ?? AppEnv.normalizedApiBaseUrl).trim();
+        _baseUrl = (baseUrlOverride ?? AppEnv.normalizedApiBaseUrl).trim(),
+        _sessionGetter = sessionGetter,
+        _deviceIdGetter = deviceIdGetter,
+        _onSessionUpdated = onSessionUpdated,
+        _onSessionExpired = onSessionExpired;
+
+  void configureSessionLifecycle({
+    required SessionGetter sessionGetter,
+    required DeviceIdGetter deviceIdGetter,
+    required SessionUpdatedCallback onSessionUpdated,
+    required SessionExpiredCallback onSessionExpired,
+  }) {
+    _sessionGetter = sessionGetter;
+    _deviceIdGetter = deviceIdGetter;
+    _onSessionUpdated = onSessionUpdated;
+    _onSessionExpired = onSessionExpired;
+  }
 
   bool get isConfigured => _baseUrl.isNotEmpty;
+
+  Future<AuthSession?> _refreshSessionOnce() async {
+    final existing = _inFlightRefresh;
+    if (existing != null) {
+      return existing;
+    }
+    final future = _performRefresh();
+    _inFlightRefresh = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightRefresh, future)) {
+        _inFlightRefresh = null;
+      }
+    }
+  }
+
+  Future<AuthSession?> _performRefresh() async {
+    final current = _sessionGetter?.call();
+    final deviceIdGetter = _deviceIdGetter;
+    if (current == null ||
+        current.refreshToken.isEmpty ||
+        deviceIdGetter == null) {
+      return null;
+    }
+    final deviceId = await deviceIdGetter();
+    try {
+      final refreshed = await refreshToken(
+        refreshToken: current.refreshToken,
+        deviceId: deviceId,
+      );
+      final merged = refreshed.copyWith(
+        userId: refreshed.userId.isNotEmpty ? refreshed.userId : current.userId,
+        email: refreshed.email.isNotEmpty ? refreshed.email : current.email,
+        displayName: refreshed.displayName ?? current.displayName,
+      );
+      if (_onSessionUpdated != null) {
+        await _onSessionUpdated!(merged);
+      }
+      return merged;
+    } on ApiException catch (e) {
+      if (e.statusCode == 401 || e.statusCode == 403) {
+        if (_onSessionExpired != null) {
+          await _onSessionExpired!();
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<Map<String, dynamic>> _request(
     String method,
     String path, {
     Map<String, dynamic>? body,
     String? accessToken,
+    Map<String, String>? extraHeaders,
+    bool retryOnAuthError = true,
   }) async {
     if (!isConfigured) {
       throw const ApiException(0, 'API_BASE_URL is not configured');
     }
+    final effectiveToken = accessToken ??
+        (retryOnAuthError ? _sessionGetter?.call()?.accessToken : null);
     final url = '$_baseUrl$path';
     final headers = <String, String>{
       'Accept': 'application/json',
       'Content-Type': 'application/json',
-      if (accessToken != null && accessToken.isNotEmpty)
-        'Authorization': 'Bearer $accessToken',
+      if (effectiveToken != null && effectiveToken.isNotEmpty)
+        'Authorization': 'Bearer $effectiveToken',
+      if (extraHeaders != null) ...extraHeaders,
     };
     final encodedBody = body != null ? jsonEncode(body) : null;
 
-    // Prefer Android native OkHttp client so release builds enforce CA SPKI pinning.
     final nativeResp = await _nativeBridge.httpRequest(
       method: method,
       url: url,
@@ -79,6 +177,23 @@ class ApiClient {
       rawBody = resp.body;
     }
 
+    if (statusCode == 401 &&
+        retryOnAuthError &&
+        effectiveToken != null &&
+        effectiveToken.isNotEmpty) {
+      final refreshed = await _refreshSessionOnce();
+      if (refreshed != null && refreshed.accessToken.isNotEmpty) {
+        return _request(
+          method,
+          path,
+          body: body,
+          accessToken: refreshed.accessToken,
+          extraHeaders: extraHeaders,
+          retryOnAuthError: false,
+        );
+      }
+    }
+
     Map<String, dynamic> decoded = {};
     if (rawBody.trim().isNotEmpty) {
       try {
@@ -104,29 +219,28 @@ class ApiClient {
 
   Future<RemoteAppConfig> fetchRemoteConfig() async {
     try {
-      final data = await _request('GET', '/v1/config');
+      final data = await _request('GET', '/v1/config', retryOnAuthError: false);
       return RemoteAppConfig.fromJson(data);
     } catch (_) {
-      // Safe fail-closed default: Email OTP remains hidden until backend explicitly enables it.
       return const RemoteAppConfig(emailOtpEnabled: false);
     }
   }
 
   Future<bool> checkHealth() async {
     try {
-      await _request('GET', '/v1/health');
+      await _request('GET', '/v1/health', retryOnAuthError: false);
       return true;
     } catch (_) {
       return false;
     }
   }
 
-  Future<String?> requestAttestNonce(String deviceId) async {
+  Future<String?> requestAttestNonce() async {
     try {
       final data = await _request(
         'POST',
         '/v1/attest/nonce',
-        body: {'device_id': deviceId},
+        retryOnAuthError: false,
       );
       return data['nonce']?.toString();
     } catch (_) {
@@ -134,9 +248,9 @@ class ApiClient {
     }
   }
 
-  Future<Map<String, dynamic>> _collectIntegrityPayload(String deviceId) async {
+  Future<Map<String, dynamic>> _collectAttestationPayload() async {
     final riskSignals = await _nativeBridge.getRiskSignals();
-    final nonce = await requestAttestNonce(deviceId);
+    final nonce = await requestAttestNonce();
     String? token;
     if (nonce != null && nonce.isNotEmpty) {
       final integrity = await _nativeBridge.requestIntegrityToken(nonce);
@@ -145,34 +259,44 @@ class ApiClient {
       }
     }
     return {
-      'device_id': deviceId,
       if (nonce != null) 'integrity_nonce': nonce,
       if (token != null) 'integrity_token': token,
-      'risk_signals': riskSignals,
+      'risk_signals': NativeBridge.normalizeRiskSignals(riskSignals),
     };
   }
 
   Future<AuthSession> signInWithGoogle({
     required String idToken,
     required String deviceId,
+    String deviceLabel = 'Android Device',
   }) async {
-    final integrity = await _collectIntegrityPayload(deviceId);
+    final attestation = await _collectAttestationPayload();
     final data = await _request(
       'POST',
       '/v1/auth/google',
+      retryOnAuthError: false,
       body: {
         'id_token': idToken,
-        ...integrity,
+        'device_id': deviceId,
+        'device_label': deviceLabel,
+        ...attestation,
       },
     );
     return AuthSession.fromJson(data);
   }
 
-  Future<void> requestEmailOtp({required String email}) async {
+  Future<void> requestEmailOtp({
+    required String email,
+    required String deviceId,
+  }) async {
     await _request(
       'POST',
-      '/v1/auth/email/request-otp',
-      body: {'email': email.trim()},
+      '/v1/auth/email/request',
+      retryOnAuthError: false,
+      body: {
+        'email': email.trim(),
+        'device_id': deviceId,
+      },
     );
   }
 
@@ -180,43 +304,85 @@ class ApiClient {
     required String email,
     required String code,
     required String deviceId,
+    String deviceLabel = 'Android Device',
   }) async {
-    final integrity = await _collectIntegrityPayload(deviceId);
+    final attestation = await _collectAttestationPayload();
     final data = await _request(
       'POST',
-      '/v1/auth/email/verify-otp',
+      '/v1/auth/email/verify',
+      retryOnAuthError: false,
       body: {
         'email': email.trim(),
         'code': code.trim(),
-        ...integrity,
+        'device_id': deviceId,
+        'device_label': deviceLabel,
+        ...attestation,
       },
     );
     return AuthSession.fromJson(data);
   }
 
+  Future<AuthSession> refreshToken({
+    required String refreshToken,
+    required String deviceId,
+  }) async {
+    final data = await _request(
+      'POST',
+      '/v1/auth/refresh',
+      retryOnAuthError: false,
+      body: {
+        'refresh_token': refreshToken,
+        'device_id': deviceId,
+      },
+    );
+    return AuthSession.fromJson(data);
+  }
+
+  Future<void> logout({
+    required String accessToken,
+    String? refreshToken,
+  }) async {
+    await _request(
+      'POST',
+      '/v1/auth/logout',
+      accessToken: accessToken,
+      retryOnAuthError: false,
+      body: {
+        if (refreshToken != null && refreshToken.isNotEmpty)
+          'refresh_token': refreshToken,
+      },
+    );
+  }
+
   Future<UserEntitlement> fetchEntitlement(String accessToken) async {
     final data = await _request('GET', '/v1/me', accessToken: accessToken);
-    final ent = (data['entitlement'] as Map<String, dynamic>?) ?? data;
-    return UserEntitlement.fromJson(ent);
+    return UserEntitlement.fromJson(data);
+  }
+
+  Future<int> bindDevice(String accessToken) async {
+    final data = await _request(
+      'POST',
+      '/v1/devices/bind',
+      accessToken: accessToken,
+    );
+    return (data['slot_index'] as num?)?.toInt() ?? 1;
   }
 
   Future<UserEntitlement> claimFreeTrial({
     required String accessToken,
-    required String deviceId,
   }) async {
-    final integrity = await _collectIntegrityPayload(deviceId);
+    final attestation = await _collectAttestationPayload();
     final data = await _request(
       'POST',
       '/v1/trial/claim',
       accessToken: accessToken,
-      body: integrity,
+      body: attestation,
     );
-    final ent = (data['entitlement'] as Map<String, dynamic>?) ?? data;
-    return UserEntitlement.fromJson(ent);
+    return UserEntitlement.fromJson(data);
   }
 
   Future<List<SubscriptionPlan>> fetchPlans() async {
-    final data = await _request('GET', '/v1/plans');
+    final data = await _request('GET', '/v1/plans', retryOnAuthError: false);
     final list = (data['plans'] as List?) ??
         (data['items'] as List?) ??
         (data['data'] as List?) ??
@@ -227,8 +393,6 @@ class ApiClient {
         .toList();
   }
 
-  /// Fetches real VPN server nodes (with sing-box outbound/endpoint configs) from backend.
-  /// Never substitutes fake servers without real proxy credentials.
   Future<List<VpnServerNode>> fetchServers(String accessToken) async {
     final data = await _request('GET', '/v1/servers', accessToken: accessToken);
     final list = (data['servers'] as List?) ??
@@ -241,19 +405,86 @@ class ApiClient {
         .toList();
   }
 
-  Future<String?> createCheckoutUrl({
+  Future<OrderInfo> createOrder({
     required String accessToken,
     required String planId,
+    String? discountCode,
   }) async {
+    final trimmedCode = discountCode?.trim();
     final data = await _request(
       'POST',
-      '/v1/payments/checkout',
+      '/v1/orders',
       accessToken: accessToken,
       body: {
         'plan_id': planId,
-        'return_url': 'persiaping://payment/return',
+        if (trimmedCode != null && trimmedCode.isNotEmpty)
+          'discount_code': trimmedCode,
       },
     );
-    return data['checkout_url']?.toString() ?? data['url']?.toString();
+    return OrderInfo.fromJson(data);
+  }
+
+  Future<OrderInfo> getOrderStatus({
+    required String accessToken,
+    required String orderId,
+  }) async {
+    final data = await _request(
+      'GET',
+      '/v1/orders/$orderId',
+      accessToken: accessToken,
+    );
+    return OrderInfo.fromJson(data);
+  }
+
+  Future<SpeedFileDownload> downloadSpeedFile({
+    required String accessToken,
+    int sizeMb = 2,
+    bool retryOnAuthError = true,
+  }) async {
+    if (!isConfigured) {
+      throw const ApiException(0, 'API_BASE_URL is not configured');
+    }
+    final url = '$_baseUrl/v1/speedfile?size_mb=$sizeMb';
+    final headers = <String, String>{
+      'Accept': 'application/octet-stream',
+      'Authorization': 'Bearer $accessToken',
+    };
+
+    final sw = Stopwatch()..start();
+    final nativeResp = await _nativeBridge.httpDownloadBytes(
+      url: url,
+      headers: headers,
+    );
+
+    int statusCode;
+    int bytes;
+    if (nativeResp != null) {
+      statusCode = nativeResp.statusCode;
+      bytes = nativeResp.bytes;
+    } else {
+      final resp = await _fallbackHttp.get(Uri.parse(url), headers: headers);
+      statusCode = resp.statusCode;
+      bytes = resp.bodyBytes.length;
+    }
+    sw.stop();
+
+    if (statusCode == 401 && retryOnAuthError) {
+      final refreshed = await _refreshSessionOnce();
+      if (refreshed != null && refreshed.accessToken.isNotEmpty) {
+        return downloadSpeedFile(
+          accessToken: refreshed.accessToken,
+          sizeMb: sizeMb,
+          retryOnAuthError: false,
+        );
+      }
+    }
+
+    if (statusCode < 200 || statusCode >= 300) {
+      throw ApiException(statusCode, 'Speed test download failed ($statusCode)');
+    }
+    return SpeedFileDownload(
+      bytes: bytes,
+      elapsedMs: sw.elapsedMilliseconds < 1 ? 1 : sw.elapsedMilliseconds,
+    );
   }
 }

@@ -15,9 +15,3 @@ pyotp==2.9.0
 aiosmtplib==3.0.2
 google-auth==2.37.0
 python-multipart==0.0.20
-
-# Dev / Testing (install in CI or local venv)
-pytest==8.3.4
-pytest-asyncio==0.25.2
-aiosqlite==0.20.0
-pip-audit==2.7.3

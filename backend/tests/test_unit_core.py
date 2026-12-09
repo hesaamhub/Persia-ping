@@ -376,7 +376,22 @@ class TestClientIpAndStartupSecrets(unittest.TestCase):
         self.assertIn("TETRA98_WEBHOOK_SECRET", msg)
         self.assertIn("ADMIN_BOOTSTRAP_PASSWORD", msg)
 
-        # Strong distinct secrets + valid Fernet key must pass
+        # Loopback-only TRUSTED_PROXY_CIDRS in production must fail closed
+        with self.assertRaises(RuntimeError) as ctx_proxy:
+            Settings(
+                APP_ENV="production",
+                JWT_SECRET_KEY=secrets.token_urlsafe(48),
+                ADMIN_JWT_SECRET_KEY=secrets.token_urlsafe(48),
+                HASH_PEPPER=secrets.token_urlsafe(32),
+                FIELD_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+                TETRA98_API_KEY="live_key_123",
+                TETRA98_WEBHOOK_SECRET="whsec_" + secrets.token_urlsafe(32),
+                ADMIN_BOOTSTRAP_PASSWORD="UltraStrongAdminPass!2026",
+                TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128",
+            ).validate_startup_secrets()
+        self.assertIn("TRUSTED_PROXY_CIDRS", str(ctx_proxy.exception))
+
+        # Strong distinct secrets + valid Fernet key + proxy CIDR must pass
         Settings(
             APP_ENV="production",
             JWT_SECRET_KEY=secrets.token_urlsafe(48),
@@ -386,8 +401,138 @@ class TestClientIpAndStartupSecrets(unittest.TestCase):
             TETRA98_API_KEY="live_key_123",
             TETRA98_WEBHOOK_SECRET="whsec_" + secrets.token_urlsafe(32),
             ADMIN_BOOTSTRAP_PASSWORD="UltraStrongAdminPass!2026",
+            TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128,172.30.0.0/24",
         ).validate_startup_secrets()
+
+    def test_extract_client_ip_trusts_docker_internal_subnet(self) -> None:
+        import ipaddress
+        from app.api.deps import extract_client_ip
+
+        trusted = [
+            ipaddress.ip_network("127.0.0.1/32"),
+            ipaddress.ip_network("172.30.0.0/24"),
+        ]
+        resolved = extract_client_ip(
+            peer_ip="172.30.0.10",
+            x_forwarded_for="1.2.3.4, 198.51.100.42",
+            x_real_ip="198.51.100.42",
+            trusted_networks=trusted,
+        )
+        self.assertEqual(resolved, "198.51.100.42")
+
+
+class TestLogFilterPlayIntegrityAndRedisRateLimit(unittest.IsolatedAsyncioTestCase):
+    def test_sensitive_data_filter_redacts_exception_tracebacks(self) -> None:
+        import logging
+        from app.core.logging import SensitiveDataFilter
+
+        flt = SensitiveDataFilter()
+        try:
+            raise RuntimeError(
+                "Upstream failed with Bearer eyJhbGciOiJIUzI1NiJ9.aaa.bbb and https://panel.example.com/sub/topsecret999/sing_box otp=654321"
+            )
+        except RuntimeError:
+            exc_info = sys.exc_info()
+
+        record = logging.LogRecord(
+            name="test.logger",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="request failed",
+            args=(),
+            exc_info=exc_info,
+        )
+        self.assertTrue(flt.filter(record))
+        self.assertIsNone(record.exc_info)
+        self.assertIsNotNone(record.exc_text)
+        assert record.exc_text is not None
+        self.assertNotIn("eyJhbGci", record.exc_text)
+        self.assertNotIn("topsecret999", record.exc_text)
+        self.assertNotIn("654321", record.exc_text)
+
+    async def test_play_integrity_verifier_retries_503_and_checks_nonce(self) -> None:
+        import httpx
+        from app.core.config import Settings
+        from app.services.auth_service import AuthError, PlayIntegrityVerifier, verify_play_integrity
+
+        class _FakeCreds:
+            valid = True
+            token = "ya29.fake-access-token"
+
+            def refresh(self, _req: object) -> None:
+                self.valid = True
+
+        attempts = {"count": 0}
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return httpx.Response(503, json={"error": "temporary"})
+            return httpx.Response(
+                200,
+                json={
+                    "tokenPayloadExternal": {
+                        "requestDetails": {
+                            "nonce": "expected-nonce-123",
+                            "requestPackageName": "com.persiaping.app",
+                        },
+                        "appIntegrity": {"appRecognitionVerdict": "PLAY_RECOGNIZED"},
+                        "deviceIntegrity": {
+                            "deviceRecognitionVerdict": ["MEETS_DEVICE_INTEGRITY"]
+                        },
+                    }
+                },
+            )
+
+        settings = Settings(APP_ENV="test", ANDROID_PACKAGE_NAME="com.persiaping.app", PLAY_INTEGRITY_ENFORCE=True)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            verifier = PlayIntegrityVerifier(settings, http_client=client, credentials=_FakeCreds())
+            verdict = await verify_play_integrity(
+                integrity_token="tok-ok",
+                expected_nonce="expected-nonce-123",
+                settings=settings,
+                enforce=True,
+                verifier=verifier,
+            )
+            self.assertTrue(verdict["verified"])
+            self.assertEqual(attempts["count"], 2)
+
+            # Nonce mismatch must fail closed
+            with self.assertRaises(AuthError):
+                await verify_play_integrity(
+                    integrity_token="tok-ok",
+                    expected_nonce="wrong-nonce",
+                    settings=settings,
+                    enforce=True,
+                    verifier=verifier,
+                )
+
+    async def test_rate_limiter_with_fakeredis_exact_limit_and_nonces(self) -> None:
+        import fakeredis.aioredis
+        from app.core.rate_limit import RateLimitExceeded, RateLimiter
+
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        limiter = RateLimiter(fake_redis)
+
+        # Allow exactly 3 hits
+        await limiter.hit("test:user1", limit=3, window_seconds=60)
+        await limiter.hit("test:user1", limit=3, window_seconds=60)
+        await limiter.hit("test:user1", limit=3, window_seconds=60)
+
+        # 4th hit is rejected and removed from the sorted set (no window pollution)
+        with self.assertRaises(RateLimitExceeded) as ctx:
+            await limiter.hit("test:user1", limit=3, window_seconds=60)
+        self.assertGreaterEqual(ctx.exception.retry_after_seconds, 1)
+        self.assertEqual(await fake_redis.zcard("pp:rl:test:user1"), 3)
+
+        # Single-use attestation nonce
+        await limiter.set_nonce("nonce-xyz-1", ttl_seconds=60)
+        self.assertTrue(await limiter.consume_nonce("nonce-xyz-1"))
+        self.assertFalse(await limiter.consume_nonce("nonce-xyz-1"))
+        await fake_redis.aclose()
 
 
 if __name__ == "__main__":
     unittest.main()
+

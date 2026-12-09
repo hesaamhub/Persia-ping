@@ -162,6 +162,9 @@ class Order(Base):
     plan_id: Mapped[str] = mapped_column(ForeignKey("plans.id", ondelete="RESTRICT"), nullable=False)
     amount_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
     amount_rial: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    promo_code_id: Mapped[Optional[str]] = mapped_column(ForeignKey("promo_codes.id", ondelete="SET NULL"), nullable=True)
+    discount_toman: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    bonus_days: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     currency: Mapped[str] = mapped_column(String(8), default="IRR", nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)  # pending | paid | expired | failed | cancelled
     gateway_provider: Mapped[str] = mapped_column(String(32), default="tetra98", nullable=False)
@@ -267,6 +270,8 @@ class AdminUser(Base):
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     totp_secret_encrypted: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    totp_last_step: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    backup_codes_hashes: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)

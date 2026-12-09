@@ -3,6 +3,6 @@
 # Dev / Testing / Security auditing
 pytest==9.2.0
 pytest-asyncio==1.5.0
-aiosqlite==0.20.0
-fakeredis==2.26.2
-pip-audit==2.7.3
+aiosqlite==0.22.1
+fakeredis==2.41.0
+pip-audit==2.10.1

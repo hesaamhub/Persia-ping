@@ -1289,8 +1289,10 @@ async def create_order(
     amount_toman = max(1000, base_amount_toman - discount_toman)
     amount_rial = amount_toman * 10  # Tetra98 v1 requires IRR (Rials)
 
-    callback_url = f"https://{settings.API_DOMAIN}/v1/payments/callback"
-    webhook_url = f"https://{settings.API_DOMAIN}/v1/payments/webhook"
+    # PAYMENT_BASE_URL exists because Tetra98 only accepts a callback/webhook host
+    # that matches the gateway's registered website (422 INVALID_CALLBACK).
+    callback_url = f"{settings.payment_public_base_url}/v1/payments/callback"
+    webhook_url = f"{settings.payment_public_base_url}/v1/payments/webhook"
 
     try:
         gw = await payment_provider.create_payment(

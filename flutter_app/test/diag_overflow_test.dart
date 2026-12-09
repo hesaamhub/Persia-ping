@@ -36,6 +36,14 @@ void main() {
       ),
     };
 
+    FlutterError.onError = (details) {
+      // ignore: avoid_print
+      print('--- DETAILS ---');
+      // ignore: avoid_print
+      print(details.toString());
+    };
+    addTearDown(() => FlutterError.onError = FlutterError.presentError);
+
     for (final entry in cases.entries) {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -57,7 +65,7 @@ void main() {
       print(ex == null ? 'no exception' : '$ex');
       if (ex is FlutterError) {
         // ignore: avoid_print
-        print(ex.toStringDeep());
+        print('(FlutterError)');
       }
     }
   });

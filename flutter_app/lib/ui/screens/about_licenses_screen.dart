@@ -168,38 +168,16 @@ class AboutLicensesScreen extends StatelessWidget {
                             const SizedBox(height: 14),
                             const Divider(height: 1),
                             const SizedBox(height: 12),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  s.appLicenseLabel,
-                                  style: Theme.of(context).textTheme.bodyMedium,
-                                ),
-                                Text(
-                                  s.appLicenseValue,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodyMedium
-                                      ?.copyWith(fontWeight: FontWeight.w700),
-                                ),
-                              ],
+                            _KeyValueRow(
+                              label: s.appLicenseLabel,
+                              value: s.appLicenseValue,
+                              valueWeight: FontWeight.w700,
                             ),
                             const SizedBox(height: 8),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  s.vpnCoreLabel,
-                                  style: Theme.of(context).textTheme.bodyMedium,
-                                ),
-                                Text(
-                                  '${ver.coreEngine} ${ver.coreVersion}',
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodyMedium
-                                      ?.copyWith(fontWeight: FontWeight.w600),
-                                ),
-                              ],
+                            _KeyValueRow(
+                              label: s.vpnCoreLabel,
+                              value: '${ver.coreEngine} ${ver.coreVersion}',
+                              valueWeight: FontWeight.w600,
                             ),
                             const SizedBox(height: 12),
                             Text(
@@ -218,7 +196,9 @@ class AboutLicensesScreen extends StatelessWidget {
                         padding: EdgeInsets.zero,
                         child: Column(
                           children: [
-                            ListTile(
+                            Material(
+                              type: MaterialType.transparency,
+                              child: ListTile(
                               key: const Key('about_singbox_link'),
                               leading: const SquircleIconWell(
                                 icon: Icons.hub_outlined,
@@ -245,13 +225,16 @@ class AboutLicensesScreen extends StatelessWidget {
                               ),
                               onTap: () =>
                                   _openExternalUrl(AppEnv.singboxRepoUrl),
+                              ),
                             ),
                             const Divider(height: 1),
-                            ListTile(
+                            Material(
+                              type: MaterialType.transparency,
+                              child: ListTile(
                               key: const Key('about_source_link'),
                               leading: const SquircleIconWell(
                                 icon: Icons.code_rounded,
-                                tone: SquircleTone.teal,
+                                tone: SquircleTone.sky,
                                 size: 38,
                                 iconSize: 19,
                                 radius: 11,
@@ -274,6 +257,7 @@ class AboutLicensesScreen extends StatelessWidget {
                               ),
                               onTap: () =>
                                   _openExternalUrl(AppEnv.sourceRepoUrl),
+                              ),
                             ),
                           ],
                         ),
@@ -298,7 +282,9 @@ class AboutLicensesScreen extends StatelessWidget {
                           children: [
                             for (int i = 0; i < _components.length; i++) ...[
                               if (i > 0) const Divider(height: 1),
-                              ListTile(
+                              Material(
+                                type: MaterialType.transparency,
+                                child: ListTile(
                                 title: Text(
                                   _components[i].name,
                                   style: const TextStyle(
@@ -320,6 +306,7 @@ class AboutLicensesScreen extends StatelessWidget {
                                     ? () =>
                                         _openExternalUrl(_components[i].url!)
                                     : null,
+                                ),
                               ),
                             ],
                           ],
@@ -352,6 +339,42 @@ class AboutLicensesScreen extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Label/value pair for the license summary card. Long localized labels must
+/// never overflow a narrow (390dp) card, so the label flexes and the value
+/// keeps its intrinsic width.
+class _KeyValueRow extends StatelessWidget {
+  final String label;
+  final String value;
+  final FontWeight valueWeight;
+
+  const _KeyValueRow({
+    required this.label,
+    required this.value,
+    this.valueWeight = FontWeight.w600,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: Text(label, style: textTheme.bodyMedium),
+        ),
+        const SizedBox(width: 12),
+        Flexible(
+          child: Text(
+            value,
+            textAlign: TextAlign.end,
+            style: textTheme.bodyMedium?.copyWith(fontWeight: valueWeight),
+          ),
+        ),
+      ],
     );
   }
 }

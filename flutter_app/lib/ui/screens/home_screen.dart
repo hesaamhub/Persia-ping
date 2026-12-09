@@ -577,24 +577,34 @@ class _HomeScreenState extends State<HomeScreen> {
                                     mainAxisAlignment:
                                         MainAxisAlignment.spaceBetween,
                                     children: [
-                                      Text(
-                                        c.isPersian
-                                            ? '${PersiaFormatters.formatDataCompact(ent.dailyUsedMb)} از ${PersiaFormatters.formatDataCompact(ent.dailyLimitMb)} مصرف امروز'
-                                            : '${PersiaFormatters.formatDataCompact(ent.dailyUsedMb)} of ${PersiaFormatters.formatDataCompact(ent.dailyLimitMb)} used',
-                                        style: TextStyle(
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: isExhausted
-                                              ? PersiaColors.dangerRed
-                                              : muted,
+                                      Expanded(
+                                        child: Text(
+                                          c.isPersian
+                                              ? '${PersiaFormatters.formatDataCompact(ent.dailyUsedMb)} از ${PersiaFormatters.formatDataCompact(ent.dailyLimitMb)} مصرف امروز'
+                                              : '${PersiaFormatters.formatDataCompact(ent.dailyUsedMb)} of ${PersiaFormatters.formatDataCompact(ent.dailyLimitMb)} used',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: isExhausted
+                                                ? PersiaColors.dangerRed
+                                                : muted,
+                                          ),
                                         ),
                                       ),
-                                      Text(
-                                        ent.localizedPlanName(c.isPersian),
-                                        style: TextStyle(
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: muted,
+                                      const SizedBox(width: 8),
+                                      Flexible(
+                                        child: Text(
+                                          ent.localizedPlanName(c.isPersian),
+                                          maxLines: 1,
+                                          textAlign: TextAlign.end,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: muted,
+                                          ),
                                         ),
                                       ),
                                     ],

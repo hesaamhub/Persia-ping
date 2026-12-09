@@ -28,6 +28,7 @@ class _SheetChrome extends StatelessWidget {
   final double maxHeightFactor;
 
   const _SheetChrome({
+    super.key,
     required this.child,
     this.maxHeightFactor = 0.86,
   });

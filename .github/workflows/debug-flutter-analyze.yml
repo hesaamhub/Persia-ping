@@ -51,3 +51,11 @@ jobs:
           echo "TOTAL_WARNINGS=$(grep -cE '^WARNING\|' /tmp/analyze.txt)"
           echo "TOTAL_INFOS=$(grep -cE '^INFO\|' /tmp/analyze.txt)"
           exit 0
+
+      - name: Upload analyze log
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: flutter-analyze-debug
+          path: /tmp/analyze.txt
+          if-no-files-found: warn

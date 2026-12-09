@@ -266,6 +266,33 @@ if [[ -n "${API_DOMAIN:-}" ]]; then
   esac
 fi
 
+step "5b/5  Certificate inventory"
+
+CERT_DIR="${DEPLOY_DIR}/certs"
+for prefix in api admin; do
+  f="${CERT_DIR}/${prefix}.fullchain.pem"
+  [[ -f "$f" ]] || { warn "${prefix}.fullchain.pem is missing"; continue; }
+  SUBJ="$(openssl x509 -in "$f" -noout -subject 2>/dev/null | sed 's/^subject= *//')"
+  ISS="$(openssl x509 -in "$f" -noout -issuer 2>/dev/null | sed 's/^issuer= *//' | tr ',' '\n' | grep -E 'O = |CN = ' | tr -d ' ' | paste -sd' ' -)"
+  END="$(openssl x509 -in "$f" -noout -enddate 2>/dev/null | cut -d= -f2)"
+  info "${prefix}: ${SUBJ} | ${ISS} | until ${END}"
+
+  # A new CA means every Android client's SPKI pins stop matching.
+  if grep -qi "Let's Encrypt" <<<"${ISS}"; then
+    ok "${prefix}: Let's Encrypt public CA (matches the app's SPKI pins)"
+    warn "${prefix}: auto-renewal is NOT configured — re-issue before ${END}"
+  else
+    warn "${prefix}: issuer is not Let's Encrypt (${ISS})"
+    warn "${prefix}: if this CA differs from the one pinned in the APK, every client breaks — rebuild + republish the app"
+  fi
+
+  if openssl x509 -in "$f" -noout -checkend 1209600 >/dev/null 2>&1; then
+    ok "${prefix}: valid for at least 14 more days"
+  else
+    warn "${prefix}: expires within 14 days"
+  fi
+done
+
 printf '\n%sServer is ready.%s\n' "${C_BOLD}" "${C_RESET}"
 printf '  alembic: %s\n' "${ALEMBIC_VERSION:-?}"
 printf '  next:    switch DNS (lower TTL first), then keep the old host up for 24h\n'

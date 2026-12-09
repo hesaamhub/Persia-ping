@@ -206,11 +206,15 @@ if [[ -n "${BACKUP_FILE}" ]]; then
   if [[ ${DRY_RUN} -eq 1 ]]; then
     info "would verify and restore $(basename "${BACKUP_FILE}")"
   else
-    # verify the archive before we wipe anything: decrypt + gzip -t
-    if ! gpg --batch --quiet --pinentry-mode loopback --passphrase-file \
-        "${BACKUP_PASSPHRASE_FILE:-/root/.persia-ping-backup-pass}" -d "${BACKUP_FILE}" 2>/dev/null \
-        | gzip -t 2>/dev/null; then
-      die "backup archive failed its integrity check — do not continue (passphrase file missing/wrong?)"
+    # verify the archive before we wipe anything: decrypt + gzip -t.
+    # The passphrase may come from deploy/.env (BACKUP_ENCRYPTION_PASSPHRASE)
+    # or from a file (/root/.persia-ping-backup-pass) — _env_gpg.sh handles both.
+    # shellcheck source=deploy/scripts/_env_gpg.sh
+    source "${SCRIPT_DIR}/_env_gpg.sh"
+    env_load_file "${ENV_FILE}"
+    env_resolve_passphrase
+    if ! gpg_decrypt "${BACKUP_FILE}" 2>/dev/null | gzip -t 2>/dev/null; then
+      die "backup archive failed its integrity check — do not continue (passphrase missing/wrong?)"
     fi
     ok "backup archive verified"
   fi

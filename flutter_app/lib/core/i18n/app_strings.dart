@@ -127,6 +127,8 @@ class AppStrings {
   String get statusProtected => fa ? 'اتصال شما ایمن است' : 'You are protected';
   String get pillOff => fa ? 'محافظت غیرفعال' : 'Protection Off';
   String get pillConnecting => fa ? 'در حال همگام‌سازی' : 'Syncing';
+  String get pillVerifying => fa ? 'در حال بررسی ترافیک' : 'Verifying traffic';
+  String get pillDegraded => fa ? 'بدون عبور ترافیک' : 'No traffic';
   String get pillOn => fa ? 'محافظت فعال' : 'Protected';
   String get quickConnect => fa ? 'اتصال سریع' : 'Quick Connect';
   String get disconnect => fa ? 'قطع اتصال' : 'Disconnect';

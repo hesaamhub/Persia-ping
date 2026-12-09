@@ -207,12 +207,12 @@ class AppController extends ChangeNotifier {
       lastConnectedCoreVersion = event.coreVersion;
     }
     if (event.connected && event.state == 'connected') {
-      vpnPhase = VpnConnectionPhase.connected;
-      connectedSince =
-          event.connectedSinceMs != null && event.connectedSinceMs! > 0
-              ? DateTime.fromMillisecondsSinceEpoch(event.connectedSinceMs!)
-              : (connectedSince ?? DateTime.now());
-      errorMessage = null;
+      // Native confirms a live TUN, not working traffic. Stay in "verifying"
+      // until the API answers through the tunnel (see toggleVpnConnection).
+      if (vpnPhase != VpnConnectionPhase.connected) {
+        vpnPhase = VpnConnectionPhase.verifying;
+        connectedSince = null;
+      }
     } else if (event.state == 'connecting') {
       vpnPhase = VpnConnectionPhase.connecting;
     } else if (event.state == 'error') {
@@ -577,21 +577,60 @@ class AppController extends ChangeNotifier {
     );
 
     if (result.connected && result.state == 'connected') {
-      vpnPhase = VpnConnectionPhase.connected;
-      connectedSince =
-          result.connectedSinceMs != null && result.connectedSinceMs! > 0
-              ? DateTime.fromMillisecondsSinceEpoch(result.connectedSinceMs!)
-              : DateTime.now();
       if (result.coreVersion != null && result.coreVersion!.isNotEmpty) {
         lastConnectedCoreVersion = result.coreVersion;
       }
-      errorMessage = null;
-      await _recordRecentServer(target.id);
+
+      // A live TUN interface is NOT proof of connectivity. Ask the API through
+      // the tunnel before we ever claim "connected" — otherwise the UI shows a
+      // green state while all traffic is still dropped.
+      vpnPhase = VpnConnectionPhase.verifying;
+      notifyListeners();
+
+      final verified = await _verifyTunnelWithRetry();
+      if (verified) {
+        vpnPhase = VpnConnectionPhase.connected;
+        connectedSince = result.connectedSinceMs != null &&
+                result.connectedSinceMs! > 0
+            ? DateTime.fromMillisecondsSinceEpoch(result.connectedSinceMs!)
+            : DateTime.now();
+        errorMessage = null;
+        await _recordRecentServer(target.id);
+      } else {
+        // Fail honest: keep the tunnel object alive (the user can retry or pick
+        // another server) but never show it as a working connection.
+        vpnPhase = VpnConnectionPhase.degraded;
+        connectedSince = null;
+        errorMessage = isPersian
+            ? 'اتصال برقرار شد ولی ترافیکی عبور نمی‌کند. سرور دیگری انتخاب کنید.'
+            : 'Tunnel started but no traffic flows through it. Try another server.';
+      }
     } else {
       vpnPhase = VpnConnectionPhase.disconnected;
       connectedSince = null;
       errorMessage = result.displayError;
     }
+    notifyListeners();
+  }
+
+  /// Probe the API through the live tunnel, a few times, to absorb route setup.
+  Future<bool> _verifyTunnelWithRetry() async {
+    for (var attempt = 0; attempt < 4; attempt++) {
+      if (await api.verifyTunnelConnectivity()) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+    }
+    return false;
+  }
+
+  /// Re-check an existing tunnel (called from the UI when the app resumes).
+  Future<void> revalidateVpnConnection() async {
+    if (vpnPhase != VpnConnectionPhase.connected) return;
+    if (await _verifyTunnelWithRetry()) return;
+    vpnPhase = VpnConnectionPhase.degraded;
+    connectedSince = null;
+    errorMessage = isPersian
+        ? 'اتصال قطع شده است.'
+        : 'The tunnel stopped carrying traffic.';
     notifyListeners();
   }
 

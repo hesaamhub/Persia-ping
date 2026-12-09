@@ -712,5 +712,13 @@ class DeviceInfo {
 enum VpnConnectionPhase {
   disconnected,
   connecting,
+
+  /// sing-box reported a live TUN interface, but traffic has not been proven yet.
+  /// The UI must NOT show "connected" in this state: a tunnel can come up and
+  /// still carry nothing (blocked exit node, wrong protocol, dead server).
+  verifying,
   connected,
+
+  /// The tunnel came up but the connectivity probe never succeeded.
+  degraded,
 }

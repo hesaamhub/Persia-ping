@@ -88,11 +88,14 @@ class _FakeApiClient extends ApiClient {
   final RemoteAppConfig configToReturn;
   final bool healthOk;
   final SpeedFileDownload? speedDownload;
+  final bool tunnelVerified;
+  int tunnelProbes = 0;
 
   _FakeApiClient({
     required this.configToReturn,
     this.healthOk = true,
     this.speedDownload,
+    this.tunnelVerified = true,
   }) : super(
           nativeBridge: _FakeNativeBridge(),
           baseUrlOverride: 'https://api.persiaping.test',
@@ -106,6 +109,12 @@ class _FakeApiClient extends ApiClient {
 
   @override
   Future<bool> checkHealth() async => healthOk;
+
+  @override
+  Future<bool> verifyTunnelConnectivity() async {
+    tunnelProbes += 1;
+    return tunnelVerified;
+  }
 
   @override
   Future<SpeedFileDownload> downloadSpeedFile({
@@ -397,6 +406,35 @@ void main() {
     expect(controller.vpnPhase, VpnConnectionPhase.connected);
     expect(controller.connectedSince, isNotNull);
     expect(controller.errorMessage, isNull);
+  });
+
+  test('AppController never reports connected when the tunnel carries no traffic', () async {
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final fakeApi = _FakeApiClient(
+      configToReturn: const RemoteAppConfig(),
+      tunnelVerified: false,
+    );
+    final controller = AppController(
+      api: fakeApi,
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    await controller.toggleVpnConnection();
+
+    // native said "connected", but the probe through the tunnel never succeeded
+    expect(fakeNative.connectCalls, 1);
+    expect(fakeApi.tunnelProbes, greaterThan(0));
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
+    expect(controller.connectedSince, isNull);
+    expect(controller.errorMessage, isNotNull);
   });
 
   testWidgets('HomeScreen displays real VPN error banner when connection fails closed',

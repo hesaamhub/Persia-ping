@@ -139,7 +139,9 @@ class _HomeScreenState extends State<HomeScreen> {
         final muted = isDark ? PersiaColors.mutedDark : PersiaColors.mutedLight;
         final ent = c.entitlement;
         final isConnected = c.vpnPhase == VpnConnectionPhase.connected;
-        final isConnecting = c.vpnPhase == VpnConnectionPhase.connecting;
+        final isConnecting = c.vpnPhase == VpnConnectionPhase.connecting ||
+            c.vpnPhase == VpnConnectionPhase.verifying;
+        final isDegraded = c.vpnPhase == VpnConnectionPhase.degraded;
         final isExhausted = ent.isAllowanceExhausted && !isConnected;
         final activeServer = c.selectedServer ?? c.fastestAvailableServer;
         final recent = c.recentServers;
@@ -156,19 +158,26 @@ class _HomeScreenState extends State<HomeScreen> {
 
         final cardHeadline = isConnected && activeServer != null
             ? '${activeServer.localizedCity(c.isPersian)}, ${activeServer.localizedCountry(c.isPersian)}'
-            : isConnecting
-                ? handshakeHeadline
-                : isExhausted
-                    ? s.limitReachedTitle
-                    : s.statusUnprotected;
+            : isDegraded
+                ? (c.isPersian ? 'ترافیک عبور نمی‌کند' : 'Traffic is not flowing')
+                : isConnecting
+                    ? handshakeHeadline
+                    : isExhausted
+                        ? s.limitReachedTitle
+                        : s.statusUnprotected;
 
         final cardSubtitle = isConnected && activeServer != null
             ? (activeServer.latencyMs > 0
                 ? '${s.encryptedTunnelActive} · ${activeServer.latencyMs} ms'
                 : '${s.encryptedTunnelActive} · ${activeServer.protocolLabel}')
-            : isConnecting
-                ? s.statusConnecting
-                : isExhausted
+            : isDegraded
+                ? (c.errorMessage ??
+                    (c.isPersian
+                        ? 'سرور دیگری انتخاب کنید یا دوباره تلاش کنید.'
+                        : 'Pick another server or try again.'))
+                : isConnecting
+                    ? s.statusConnecting
+                    : isExhausted
                     ? s.limitReachedSub
                     : activeServer != null
                         ? (c.autoMode
@@ -182,7 +191,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 ? s.claimTrial
                 : isConnected
                     ? s.disconnect
-                    : isConnecting
+                    : isDegraded
+                        ? (c.isPersian ? 'تلاش دوباره' : 'Retry')
+                        : isConnecting
                         ? s.cancelConnect
                         : s.quickConnect;
 
@@ -1123,21 +1134,31 @@ class _ExpandableStatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isConnected = phase == VpnConnectionPhase.connected;
-    final isConnecting = phase == VpnConnectionPhase.connecting;
+    // "verifying" is still in-flight; "degraded" means the tunnel exists but
+    // carries nothing, so it must read as not-protected.
+    final isBusy = phase == VpnConnectionPhase.connecting ||
+        phase == VpnConnectionPhase.verifying;
+    final isDegraded = phase == VpnConnectionPhase.degraded;
 
     final dotColor = isConnected
         ? PersiaColors.emeraldBright
-        : isConnecting
-            ? PersiaColors.lightSky
-            : PersiaColors.dangerSoft;
+        : isDegraded
+            ? PersiaColors.dangerSoft
+            : isBusy
+                ? PersiaColors.lightSky
+                : PersiaColors.dangerSoft;
 
     final pillLabel = isExhausted
         ? s.exhaustedBadge
         : isConnected
             ? s.pillOn
-            : isConnecting
-                ? s.pillConnecting
-                : s.pillOff;
+            : phase == VpnConnectionPhase.verifying
+                ? s.pillVerifying
+                : isDegraded
+                    ? s.pillDegraded
+                    : isBusy
+                        ? s.pillConnecting
+                        : s.pillOff;
 
     return GestureDetector(
       onTap: onToggle,

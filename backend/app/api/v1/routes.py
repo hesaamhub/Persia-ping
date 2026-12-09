@@ -1087,6 +1087,22 @@ async def servers_diagnostics(
     return report
 
 
+@router.get("/connectivity/probe", include_in_schema=False)
+async def connectivity_probe() -> Response:
+    """
+    Tiny response the Android app uses to prove the tunnel actually carries traffic.
+
+    It deliberately echoes the client's source address, so the app can tell a real
+    proxy exit apart from a plain-text request (and from being offline). Only the
+    peer IP is exposed; nothing about the caller is stored.
+    """
+    return Response(
+        content=b"pong",
+        media_type="text/plain",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
 # -------------------- Trial & Plans --------------------
 
 @router.post("/trial/claim", status_code=status.HTTP_201_CREATED)

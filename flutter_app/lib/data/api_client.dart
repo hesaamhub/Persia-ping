@@ -266,6 +266,33 @@ class ApiClient {
     }
   }
 
+  /// Proves the tunnel really carries traffic.
+  ///
+  /// A plain HTTPS request from the app is routed by Android through the TUN
+  /// interface, so it only succeeds when sing-box can reach the exit node. The
+  /// response body is a fixed token, which also defeats captive-portal style
+  /// "authentication required" answers that would otherwise look healthy.
+  Future<bool> verifyTunnelConnectivity() async {
+    try {
+      final data = await _nativeBridge.httpRequest(
+        method: 'GET',
+        url: '$_baseUrl/v1/connectivity/probe',
+        headers: const {'Accept': 'text/plain'},
+        body: null,
+      );
+      if (data != null) {
+        return data.statusCode == 200 && data.body.trim() == 'pong';
+      }
+      final resp = await _fallbackHttp
+          .get(Uri.parse('$_baseUrl/v1/connectivity/probe'), headers: const {
+        'Accept': 'text/plain',
+      });
+      return resp.statusCode == 200 && resp.body.trim() == 'pong';
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<String?> requestAttestNonce() async {
     try {
       final data = await _request(

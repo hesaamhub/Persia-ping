@@ -112,4 +112,4 @@ jobs:
 
       - name: Verify .env.example and deploy/.env.example variable parity
         working-directory: .
-        run: ./scripts/check-env-parity.sh
+        run: bash scripts/check-env-parity.sh

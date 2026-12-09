@@ -14,7 +14,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 echo "=== [0/3] Environment template parity check ==="
-"${ROOT_DIR}/scripts/check-env-parity.sh"
+bash "${ROOT_DIR}/scripts/check-env-parity.sh"
 
 echo "=== [1/3] Backend verification ==="
 (

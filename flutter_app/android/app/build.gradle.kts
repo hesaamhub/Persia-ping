@@ -4,6 +4,73 @@ import java.io.FileInputStream
 import java.net.URI
 import java.util.Properties
 
+/**
+ * Generates `res/xml/network_security_config.xml` for the release variant from the
+ * API domain + CA SPKI pins resolved at configuration time.
+ *
+ * AGP 9 refuses `Provider<Directory>` values in the AndroidSourceSet API, so the output
+ * is wired through the Variant API (`SourceDirectories.addGeneratedSourceDirectory`)
+ * instead — that also carries the task dependency into `mergeReleaseResources`
+ * automatically, which the old `tasks.configureEach { dependsOn(...) }` hack had to fake.
+ */
+abstract class GenerateNetworkSecurityConfigTask : DefaultTask() {
+    @get:Input
+    abstract val apiDomain: Property<String>
+
+    @get:Input
+    abstract val spkiPins: ListProperty<String>
+
+    @get:Input
+    abstract val pinExpiration: Property<String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        val domain = apiDomain.get()
+        val pins = spkiPins.get()
+        val expiration = pinExpiration.get()
+
+        if (domain.isBlank() || domain.equals("api.example.com", ignoreCase = true)) {
+            throw GradleException(
+                "Release builds require -PAPI_DOMAIN=<your-api-host> (or API_DOMAIN env var). " +
+                    "Placeholder or empty domains are rejected."
+            )
+        }
+        if (pins.size < 2) {
+            throw GradleException(
+                "Release builds require at least two CA SPKI pins via -PSPKI_PINS=sha256/...,sha256/... " +
+                    "(or SPKI_PIN_PRIMARY + SPKI_PIN_BACKUP) to allow safe rotation."
+            )
+        }
+
+        val xmlDir = outputDir.get().asFile.resolve("xml")
+        xmlDir.mkdirs()
+        val pinLines = pins.joinToString("\n") { pin ->
+            val digest = pin.removePrefix("sha256/")
+            "            <pin digest=\"SHA-256\">$digest</pin>"
+        }
+        val xmlContent = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <network-security-config>
+                <base-config cleartextTrafficPermitted="false">
+                    <trust-anchors>
+                        <certificates src="system" />
+                    </trust-anchors>
+                </base-config>
+                <domain-config cleartextTrafficPermitted="false">
+                    <domain includeSubdomains="false">$domain</domain>
+                    <pin-set expiration="$expiration">
+            $pinLines
+                    </pin-set>
+                </domain-config>
+            </network-security-config>
+        """.trimIndent() + "\n"
+        xmlDir.resolve("network_security_config.xml").writeText(xmlContent)
+    }
+}
+
 plugins {
     id("com.android.application")
     // AGP 9 uses the new ApplicationExtension DSL and Kotlin compilerOptions;
@@ -59,8 +126,6 @@ val resolvedPinExpiration: String = resolveBuildParam("SPKI_PIN_EXPIRATION").ifE
 fun escapeBuildConfigString(value: String): String =
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
-val generatedReleaseResDir = layout.buildDirectory.dir("generated/res/networkSecurityConfig/release")
-
 extensions.configure<ApplicationExtension> {
     namespace = "com.persiaping.app"
     compileSdk = 36
@@ -72,12 +137,6 @@ extensions.configure<ApplicationExtension> {
 
     buildFeatures {
         buildConfig = true
-    }
-
-    sourceSets {
-        getByName("release") {
-            res.srcDir(generatedReleaseResDir)
-        }
     }
 
     defaultConfig {
@@ -162,65 +221,24 @@ val verifyLibboxAar = tasks.register("verifyLibboxAar") {
     }
 }
 
-val generateReleaseNetworkSecurityConfig = tasks.register("generateReleaseNetworkSecurityConfig") {
-    val outputDir = generatedReleaseResDir
-    inputs.property("apiDomain", resolvedApiDomain)
-    inputs.property("spkiPins", resolvedSpkiPins.joinToString(","))
-    inputs.property("pinExpiration", resolvedPinExpiration)
-    outputs.dir(outputDir)
+val generateReleaseNetworkSecurityConfig =
+    tasks.register<GenerateNetworkSecurityConfigTask>("generateReleaseNetworkSecurityConfig") {
+        apiDomain.set(resolvedApiDomain)
+        spkiPins.set(resolvedSpkiPins)
+        pinExpiration.set(resolvedPinExpiration)
+    }
 
-    doLast {
-        if (resolvedApiDomain.isBlank() ||
-            resolvedApiDomain.equals("api.example.com", ignoreCase = true)
-        ) {
-            throw GradleException(
-                "Release builds require -PAPI_DOMAIN=<your-api-host> (or API_DOMAIN env var). " +
-                    "Placeholder or empty domains are rejected."
-            )
-        }
-        if (resolvedSpkiPins.size < 2) {
-            throw GradleException(
-                "Release builds require at least two CA SPKI pins via -PSPKI_PINS=sha256/...,sha256/... " +
-                    "(or SPKI_PIN_PRIMARY + SPKI_PIN_BACKUP) to allow safe rotation."
-            )
-        }
-        val xmlDir = outputDir.get().asFile.resolve("xml")
-        xmlDir.mkdirs()
-        val pinLines = resolvedSpkiPins.joinToString("\n") { pin ->
-            val digest = pin.removePrefix("sha256/")
-            "            <pin digest=\"SHA-256\">$digest</pin>"
-        }
-        val xmlContent = """
-            <?xml version="1.0" encoding="utf-8"?>
-            <network-security-config>
-                <base-config cleartextTrafficPermitted="false">
-                    <trust-anchors>
-                        <certificates src="system" />
-                    </trust-anchors>
-                </base-config>
-                <domain-config cleartextTrafficPermitted="false">
-                    <domain includeSubdomains="false">$resolvedApiDomain</domain>
-                    <pin-set expiration="$resolvedPinExpiration">
-            $pinLines
-                    </pin-set>
-                </domain-config>
-            </network-security-config>
-        """.trimIndent() + "\n"
-        xmlDir.resolve("network_security_config.xml").writeText(xmlContent)
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.sources.res?.addGeneratedSourceDirectory(
+            generateReleaseNetworkSecurityConfig,
+            GenerateNetworkSecurityConfigTask::outputDir
+        )
     }
 }
 
 tasks.named("preBuild") {
     dependsOn(verifyLibboxAar)
-}
-
-tasks.configureEach {
-    if (name == "preReleaseBuild" ||
-        name == "generateReleaseResources" ||
-        name == "mergeReleaseResources"
-    ) {
-        dependsOn(generateReleaseNetworkSecurityConfig)
-    }
 }
 
 dependencies {

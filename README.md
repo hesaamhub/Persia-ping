@@ -203,9 +203,9 @@ Or run individual suites directly:
   cd deploy && docker compose stop backend
 
   # 3. Restore (pass --force only when intentionally replacing an existing non-empty database)
-  ./scripts/restore_db.sh --force /path/to/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
+  ./deploy/scripts/restore_db.sh --force /path/to/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
 
-  # 4. Run any pending migrations and restart backend
+  # 4. Run any pending migrations and restart backend (still inside deploy/)
   ./scripts/migrate.sh
   docker compose start backend
   ```

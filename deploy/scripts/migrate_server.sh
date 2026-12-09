@@ -66,8 +66,7 @@ ENV_FILE="${DEPLOY_DIR}/.env"
 # ---------------------------------------------------------------- 1. preflight
 step "1/5  Preflight"
 
-[[ -d "${REPO_DIR}/.git" ]] || die "${REPO_DIR} is not a git repository"
-[[ -f "${COMPOSE_FILE}" ]] || die "compose file not found: ${COMPOSE_FILE}"
+[[ -f "${COMPOSE_FILE}" ]] || die "compose file not found: ${COMPOSE_FILE} (run from a repo checkout)"
 command -v docker >/dev/null || die "docker not installed"
 docker compose version >/dev/null 2>&1 || die "docker compose plugin not available"
 command -v gpg >/dev/null || die "gpg not installed"
@@ -96,7 +95,7 @@ DF_AVAIL_MB="$(df -Pm "${REPO_DIR}" | awk 'NR==2 {print $4}')"
 info "disk available: ${DF_AVAIL_MB} MiB"
 [[ "${DF_AVAIL_MB}" -gt 3000 ]] || warn "less than 3 GiB free; the build may run out of space"
 
-if [[ -n "$(git -C "${REPO_DIR}" status --porcelain)" ]]; then
+if [[ -d "${REPO_DIR}/.git" ]] && [[ -n "$(git -C "${REPO_DIR}" status --porcelain)" ]]; then
   warn "working tree is dirty:"
   git -C "${REPO_DIR}" status --short | sed 's/^/      /'
   confirm || die "aborted by user"
@@ -132,6 +131,21 @@ if [[ ${DRY_RUN} -eq 0 ]]; then
     fi
   else
     die "bundle does not contain deploy/.env — refusing to continue"
+  fi
+fi
+
+# code: repo.bundle (lets a fresh host run without GitHub credentials)
+if [[ -f "${WORK_DIR}/repo.bundle" ]]; then
+  if [[ ${DRY_RUN} -eq 1 ]]; then
+    info "bundle contains repo.bundle ($(du -h "${WORK_DIR}/repo.bundle" | awk '{print $1}')) — code can be cloned from it"
+  else
+    git -C "${WORK_DIR}" bundle verify "${WORK_DIR}/repo.bundle" >/dev/null 2>&1 \
+      || die "repo.bundle failed verification"
+    BUNDLE_TIP="$(git -C "${WORK_DIR}" bundle list-heads "${WORK_DIR}/repo.bundle" | awk '$2=="refs/heads/main"{print $1}')"
+    info "repo.bundle OK (main=${BUNDLE_TIP:0:7})"
+    if [[ ! -d "${REPO_DIR}/.git" ]]; then
+      warn "${REPO_DIR} is not a git checkout — leaving the tree as-is (run from a clone of repo.bundle to use it)"
+    fi
   fi
 fi
 

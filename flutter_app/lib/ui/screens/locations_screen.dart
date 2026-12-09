@@ -960,9 +960,13 @@ class _ServerCityRow extends StatelessWidget {
                           color: PersiaColors.skyAccent,
                         ),
                         const SizedBox(width: 4),
-                        Text(
-                          s.gamingOptimizedTag,
-                          style: TextStyle(fontSize: 10.5, color: muted),
+                        Flexible(
+                          child: Text(
+                            s.gamingOptimizedTag,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 10.5, color: muted),
+                          ),
                         ),
                       ],
                     ),

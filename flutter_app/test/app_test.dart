@@ -218,6 +218,21 @@ VpnServerNode _wireguardEndpointNode() => const VpnServerNode(
       },
     );
 
+/// Scrolls the nearest vertical scrollable until [finder] is on screen.
+/// `ensureVisible` only works for widgets that are already built; long lists
+/// build lazily, so the finder can still come back empty.
+Future<void> _ensureVisibleInList(WidgetTester tester, Finder finder) async {
+  if (finder.evaluate().isEmpty) {
+    await tester.scrollUntilVisible(
+      finder,
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+  }
+  await tester.ensureVisible(finder);
+  await tester.pumpAndSettle();
+}
+
 void main() {
   test('RemoteAppConfig defaults emailOtpEnabled to false', () {
     const cfg = RemoteAppConfig();
@@ -859,7 +874,7 @@ void main() {
 
     // Scroll to and tap Delete Account
     final deleteBtn = find.byKey(const Key('delete_account_btn'));
-    await tester.ensureVisible(deleteBtn);
+    await _ensureVisibleInList(tester, deleteBtn);
     await tester.tap(deleteBtn);
     await tester.pumpAndSettle();
 
@@ -922,7 +937,7 @@ void main() {
     );
 
     final deleteBtn = find.byKey(const Key('delete_account_btn'));
-    await tester.ensureVisible(deleteBtn);
+    await _ensureVisibleInList(tester, deleteBtn);
     await tester.tap(deleteBtn);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('delete_account_step1_confirm')));
@@ -1273,7 +1288,7 @@ void main() {
     await tester.pumpAndSettle();
 
     final tile = find.byKey(const Key('settings_about_licenses_tile'));
-    await tester.ensureVisible(tile);
+    await _ensureVisibleInList(tester, tile);
     await tester.tap(tile);
     await tester.pumpAndSettle();
 
@@ -1316,7 +1331,8 @@ void main() {
     });
     expect(gamingNode.isGaming, isTrue);
     expect(gamingNode.isIranGateway, isFalse);
-    expect(gamingNode.protocolLabel, 'WireGuard');
+    // The home screen badge renders the uppercase sing-box outbound type.
+    expect(gamingNode.protocolLabel, 'WIREGUARD');
   });
 
   testWidgets('OnboardingScreen walks through all 5 steps and persists selected preferences',
@@ -1529,7 +1545,7 @@ void main() {
     await tester.pumpAndSettle();
 
     final privacyBtn = find.byKey(const Key('settings_privacy_btn'));
-    await tester.ensureVisible(privacyBtn);
+    await _ensureVisibleInList(tester, privacyBtn);
     await tester.tap(privacyBtn);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('privacy_legal_sheet')), findsOneWidget);

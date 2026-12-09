@@ -9,6 +9,8 @@ import time
 from typing import Optional
 from urllib.parse import quote
 
+import segno
+
 # Curated disposable / throwaway email domain blocklist
 DISPOSABLE_EMAIL_DOMAINS: frozenset[str] = frozenset(
     {
@@ -240,6 +242,17 @@ def verify_backup_code(code: str, stored_hashes: list[str], pepper: str) -> Opti
 def build_totp_uri(secret_b32: str, username: str, issuer: str = "Persia Ping Admin") -> str:
     label = quote(f"{issuer}:{username}")
     return f"otpauth://totp/{label}?secret={secret_b32}&issuer={quote(issuer)}&digits=6&period=30"
+
+
+def build_totp_qr_svg(totp_uri: str, scale: int = 5) -> str:
+    """Render an otpauth URI as an inline SVG QR code for the enrollment screen.
+
+    Authenticator apps scan QR codes; they cannot read the raw URI, which is why
+    the enrollment box was impossible to complete before. Pure-python (segno),
+    no network access and no JS dependency.
+    """
+    qr = segno.make(totp_uri, error="m")
+    return qr.svg_inline(scale=scale, border=2)
 
 
 def compute_risk_score(signals: dict[str, object]) -> int:

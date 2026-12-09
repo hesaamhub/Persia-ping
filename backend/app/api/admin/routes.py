@@ -17,6 +17,7 @@ from app.api.deps import (
 from app.core.config import Settings, get_settings
 from app.core.rate_limit import RateLimitExceeded, RateLimiter
 from app.core.security_primitives import (
+    build_totp_qr_svg,
     build_totp_uri,
     generate_backup_codes,
     generate_totp_secret,
@@ -249,9 +250,14 @@ async def admin_login(
             await db.commit()
         else:
             raw_secret = encryptor.decrypt(admin.totp_secret_encrypted)
+        totp_uri = build_totp_uri(raw_secret, admin.username)
         return {
             "totp_setup_required": True,
-            "totp_uri": build_totp_uri(raw_secret, admin.username),
+            "totp_uri": totp_uri,
+            # A scannable QR is what most authenticator apps accept; the raw URI is
+            # unreadable to them and much easier to mistype when copied by hand.
+            "totp_qr_svg": build_totp_qr_svg(totp_uri),
+            "totp_secret": raw_secret,
         }
 
     if not body.totp_code and not body.backup_code:

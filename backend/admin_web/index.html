@@ -64,7 +64,9 @@
             <span class="btn-icon" data-icon="shield" aria-hidden="true"></span>
             <h2>Enroll 2FA Authenticator</h2>
           </div>
-          <p class="muted-sm">Add this otpauth URI to Google Authenticator, Aegis, or 1Password, enter the generated 6-digit code above, then confirm.</p>
+          <p class="muted-sm">Scan this QR code with Google Authenticator, Aegis, or 1Password (or copy the URI / type the secret manually), then enter the 6-digit code above and confirm.</p>
+          <div id="totpQr" class="totp-qr"></div>
+          <p class="muted-sm" id="totpSecretLine" style="display:none;">Manual secret: <code id="totpSecret"></code></p>
           <code id="totpUri" class="totp-uri"></code>
           <div class="row-gap">
             <button id="copyTotpUriBtn" type="button" class="btn btn-secondary">Copy URI</button>

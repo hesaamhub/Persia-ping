@@ -251,6 +251,17 @@ run docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" \
     up -d --build backend nginx
 [[ ${DRY_RUN} -eq 1 ]] || ok "containers started"
 
+# nginx ships with example.com placeholders; real server_name values come from .env.
+# Without this, nginx answers 404/rejects the Host header and every HTTPS check fails.
+if [[ -x "${DEPLOY_DIR}/scripts/render-domains.sh" ]]; then
+  run "${DEPLOY_DIR}/scripts/render-domains.sh"
+  [[ ${DRY_RUN} -eq 1 ]] || ok "server_name rendered from .env"
+  run docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" restart nginx
+  [[ ${DRY_RUN} -eq 1 ]] || ok "nginx reloaded with the rendered domains"
+else
+  warn "render-domains.sh missing or not executable — nginx keeps its placeholder server_name"
+fi
+
 # ---------------------------------------------------------------- 5. verify
 step "5/5  Verification"
 

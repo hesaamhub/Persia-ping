@@ -223,6 +223,13 @@ fi
 step "3/7  Fetch latest code"
 
 cd "${REPO_DIR}"
+# deploy/nginx/conf.d/*.conf are rendered from .env by render-domains.sh and then
+# show up as local modifications, which would make the hard reset below silently
+# undo the real server_name values. Pin them first so the pull keeps them.
+for conf in "${DEPLOY_DIR}"/nginx/conf.d/*.conf; do
+  [[ -f "${conf}" ]] || continue
+  git update-index --skip-worktree "${conf}" 2>/dev/null || true
+done
 run git fetch --prune origin
 run git checkout "${CURRENT_BRANCH}"
 TARGET_REF="origin/${TARGET_BRANCH:-${CURRENT_BRANCH}}"
@@ -240,6 +247,11 @@ else
   ROLLBACK_NEEDED=1
   run git reset --hard "${NEW_REF}"
   ok "code updated"
+  # the reset clears the skip-worktree flags, restore them (see the note above)
+  for conf in "${DEPLOY_DIR}"/nginx/conf.d/*.conf; do
+    [[ -f "${conf}" ]] || continue
+    [[ ${DRY_RUN} -eq 1 ]] || git update-index --skip-worktree "${conf}" 2>/dev/null || true
+  done
 fi
 
 # ---------------------------------------------------------------- 4. domains

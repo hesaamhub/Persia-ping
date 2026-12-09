@@ -4,6 +4,8 @@ import '../../core/config/app_env.dart';
 import '../../core/i18n/app_strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../state/app_controller.dart';
+import '../widgets/liquid_glass.dart';
+import '../widgets/persia_logo.dart';
 
 class _OpenSourceComponent {
   final String name;
@@ -88,216 +90,268 @@ class AboutLicensesScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = AppStrings(controller.isPersian);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? PersiaColors.mutedDark : PersiaColors.mutedLight;
     final ver = controller.appVersion;
 
     return Directionality(
       textDirection:
           controller.isPersian ? TextDirection.rtl : TextDirection.ltr,
       child: Scaffold(
-        appBar: AppBar(
-          title: Text(s.aboutLicensesTitle),
-        ),
-        body: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 14, 20, 40),
-          children: [
-            _AboutCard(
-              isDark: isDark,
-              child: Padding(
-                padding: const EdgeInsets.all(18),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: PersiaColors.primaryBlue
-                                .withValues(alpha: 0.14),
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          child: const Icon(
-                            Icons.shield_outlined,
-                            color: PersiaColors.primaryBlue,
-                          ),
-                        ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                s.appName,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .titleLarge
-                                    ?.copyWith(fontWeight: FontWeight.w700),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '${s.appVersionLabel}: ${ver.versionName} (${ver.versionCode})',
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    const Divider(height: 1),
-                    const SizedBox(height: 12),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          s.appLicenseLabel,
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                        Text(
-                          s.appLicenseValue,
+        backgroundColor: Colors.transparent,
+        body: AmbientBackdrop(
+          child: SafeArea(
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                  child: Row(
+                    children: [
+                      LiquidGlassOrb(
+                        size: 40,
+                        onTap: () => Navigator.of(context).maybePop(),
+                        child: const Icon(Icons.arrow_back_rounded, size: 20),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          s.aboutLicensesTitle,
                           style: Theme.of(context)
                               .textTheme
-                              .bodyMedium
-                              ?.copyWith(fontWeight: FontWeight.w600),
+                              .titleLarge
+                              ?.copyWith(fontWeight: FontWeight.w800),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          s.vpnCoreLabel,
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                        Text(
-                          '${ver.coreEngine} ${ver.coreVersion}',
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      s.trademarkNotice,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: isDark
-                                ? Colors.white70
-                                : const Color(0xFF475569),
-                          ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 14),
-            _AboutCard(
-              isDark: isDark,
-              child: Column(
-                children: [
-                  ListTile(
-                    key: const Key('about_singbox_link'),
-                    leading: const Icon(Icons.hub_outlined),
-                    title: Text(s.singboxCreditTitle),
-                    subtitle: Text(
-                      '${s.singboxCreditSubtitle}\n${AppEnv.singboxRepoUrl}',
-                    ),
-                    isThreeLine: true,
-                    trailing: const Icon(Icons.open_in_new_rounded, size: 18),
-                    onTap: () => _openExternalUrl(AppEnv.singboxRepoUrl),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    key: const Key('about_source_link'),
-                    leading: const Icon(Icons.code_rounded),
-                    title: Text(s.sourceCodeTitle),
-                    subtitle: Text(
-                      '${s.sourceCodeSubtitle}\n${AppEnv.sourceRepoUrl}',
-                    ),
-                    isThreeLine: true,
-                    trailing: const Icon(Icons.open_in_new_rounded, size: 18),
-                    onTap: () => _openExternalUrl(AppEnv.sourceRepoUrl),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 18),
-            Text(
-              s.openSourceComponentsTitle,
-              style: Theme.of(context)
-                  .textTheme
-                  .titleMedium
-                  ?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 10),
-            _AboutCard(
-              isDark: isDark,
-              child: Column(
-                children: [
-                  for (int i = 0; i < _components.length; i++) ...[
-                    if (i > 0) const Divider(height: 1),
-                    ListTile(
-                      title: Text(_components[i].name),
-                      subtitle: Text(
-                        '${_components[i].license} — ${_components[i].details}',
                       ),
-                      trailing: _components[i].url != null
-                          ? const Icon(Icons.open_in_new_rounded, size: 18)
-                          : null,
-                      onTap: _components[i].url != null
-                          ? () => _openExternalUrl(_components[i].url!)
-                          : null,
-                    ),
-                  ],
-                ],
-              ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
+                    children: [
+                      LiquidGlassCard(
+                        borderRadius: 26,
+                        padding: const EdgeInsets.all(18),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const PersiaLogo(size: 48),
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        s.appName,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleLarge
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        '${s.appVersionLabel}: ${ver.versionName} (${ver.versionCode})',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(color: muted),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+                            const Divider(height: 1),
+                            const SizedBox(height: 12),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(
+                                  s.appLicenseLabel,
+                                  style: Theme.of(context).textTheme.bodyMedium,
+                                ),
+                                Text(
+                                  s.appLicenseValue,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(fontWeight: FontWeight.w700),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(
+                                  s.vpnCoreLabel,
+                                  style: Theme.of(context).textTheme.bodyMedium,
+                                ),
+                                Text(
+                                  '${ver.coreEngine} ${ver.coreVersion}',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(fontWeight: FontWeight.w600),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              s.trademarkNotice,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(color: muted, height: 1.45),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      LiquidGlassCard(
+                        borderRadius: 24,
+                        padding: EdgeInsets.zero,
+                        child: Column(
+                          children: [
+                            ListTile(
+                              key: const Key('about_singbox_link'),
+                              leading: const SquircleIconWell(
+                                icon: Icons.hub_outlined,
+                                tone: SquircleTone.blue,
+                                size: 38,
+                                iconSize: 19,
+                                radius: 11,
+                              ),
+                              title: Text(
+                                s.singboxCreditTitle,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              subtitle: Text(
+                                '${s.singboxCreditSubtitle}\n${AppEnv.singboxRepoUrl}',
+                                style: TextStyle(fontSize: 11.5, color: muted),
+                              ),
+                              isThreeLine: true,
+                              trailing: const Icon(
+                                Icons.open_in_new_rounded,
+                                size: 18,
+                              ),
+                              onTap: () =>
+                                  _openExternalUrl(AppEnv.singboxRepoUrl),
+                            ),
+                            const Divider(height: 1),
+                            ListTile(
+                              key: const Key('about_source_link'),
+                              leading: const SquircleIconWell(
+                                icon: Icons.code_rounded,
+                                tone: SquircleTone.teal,
+                                size: 38,
+                                iconSize: 19,
+                                radius: 11,
+                              ),
+                              title: Text(
+                                s.sourceCodeTitle,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              subtitle: Text(
+                                '${s.sourceCodeSubtitle}\n${AppEnv.sourceRepoUrl}',
+                                style: TextStyle(fontSize: 11.5, color: muted),
+                              ),
+                              isThreeLine: true,
+                              trailing: const Icon(
+                                Icons.open_in_new_rounded,
+                                size: 18,
+                              ),
+                              onTap: () =>
+                                  _openExternalUrl(AppEnv.sourceRepoUrl),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Text(
+                          s.openSourceComponentsTitle,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                            color: muted,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      LiquidGlassCard(
+                        borderRadius: 24,
+                        padding: EdgeInsets.zero,
+                        child: Column(
+                          children: [
+                            for (int i = 0; i < _components.length; i++) ...[
+                              if (i > 0) const Divider(height: 1),
+                              ListTile(
+                                title: Text(
+                                  _components[i].name,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 13.5,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  '${_components[i].license} — ${_components[i].details}',
+                                  style: TextStyle(fontSize: 11.5, color: muted),
+                                ),
+                                trailing: _components[i].url != null
+                                    ? const Icon(
+                                        Icons.open_in_new_rounded,
+                                        size: 18,
+                                      )
+                                    : null,
+                                onTap: _components[i].url != null
+                                    ? () =>
+                                        _openExternalUrl(_components[i].url!)
+                                    : null,
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          key: const Key('about_flutter_licenses_btn'),
+                          onPressed: () {
+                            showLicensePage(
+                              context: context,
+                              applicationName: s.appName,
+                              applicationVersion:
+                                  '${ver.versionName} (${ver.versionCode})',
+                              applicationLegalese:
+                                  'GNU GPL v3.0 (flutter_app/ client). ${s.trademarkNotice}',
+                            );
+                          },
+                          icon: const Icon(Icons.description_outlined),
+                          label: Text(s.viewAllPackageLicensesBtn),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                key: const Key('about_flutter_licenses_btn'),
-                onPressed: () {
-                  showLicensePage(
-                    context: context,
-                    applicationName: s.appName,
-                    applicationVersion:
-                        '${ver.versionName} (${ver.versionCode})',
-                    applicationLegalese:
-                        'GNU GPL v3.0 (flutter_app/ client). ${s.trademarkNotice}',
-                  );
-                },
-                icon: const Icon(Icons.description_outlined),
-                label: Text(s.viewAllPackageLicensesBtn),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
-    );
-  }
-}
-
-class _AboutCard extends StatelessWidget {
-  final bool isDark;
-  final Widget child;
-
-  const _AboutCard({required this.isDark, required this.child});
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: isDark ? Colors.white.withValues(alpha: 0.06) : Colors.white,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(
-          color: isDark
-              ? Colors.white.withValues(alpha: 0.10)
-              : const Color(0xFFE2E8F0),
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: child,
     );
   }
 }

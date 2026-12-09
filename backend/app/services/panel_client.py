@@ -295,6 +295,36 @@ class PanelClient:
             (7, self._settings.PANEL_PROBE_USER_GROUP_7),
         ]
 
+    async def peek_probe_snapshot(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
+        """
+        Return the last known probe catalog from memory or Redis WITHOUT triggering
+        an upstream network refresh. Used by admin overview and catalog views so
+        status pages stay fast and never fabricate server availability.
+        """
+        refresh_ttl = max(30, self._settings.PANEL_PROBE_REFRESH_SECONDS)
+        now_mono = time.monotonic()
+
+        if self._last_good_probe_servers:
+            is_stale = (now_mono - self._last_good_probe_mono) >= refresh_ttl
+            return self._last_good_probe_servers, is_stale, self._last_good_probe_at
+
+        if self._redis is not None:
+            for key, stale_flag in (("pp:catalog:fresh", False), ("pp:catalog:last_good", True)):
+                raw_json = await self._redis.get(key)
+                if raw_json:
+                    parsed = json.loads(raw_json)
+                    restored = [
+                        RawProbeServer(
+                            group_id=item["group_id"],
+                            section=item["section"],
+                            raw_entry=item["raw_entry"],
+                        )
+                        for item in parsed.get("servers", [])
+                    ]
+                    return restored, stale_flag, parsed.get("updated_at")
+
+        return [], True, None
+
     async def get_cached_probe_catalog(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
         """
         Return the cached probe catalog if fresh within PANEL_PROBE_REFRESH_SECONDS.

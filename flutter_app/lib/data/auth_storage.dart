@@ -13,6 +13,11 @@ class AuthStorage {
   static const _kOnboardingSeen = 'pp_onboarding_seen';
   static const _kLangFa = 'pp_lang_fa';
   static const _kDarkMode = 'pp_dark_mode';
+  static const _kFavoriteServers = 'pp_favorite_servers';
+  static const _kRecentServers = 'pp_recent_servers';
+  static const _kOnboardingGoal = 'pp_onboarding_goal';
+  static const _kOnboardingNetwork = 'pp_onboarding_network';
+  static const _kPauseNotifications = 'pp_pause_notifications';
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
@@ -91,5 +96,85 @@ class AuthStorage {
   Future<void> saveIsDark(bool dark) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kDarkMode, dark);
+  }
+
+  Future<List<String>> readFavoriteServers() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getStringList(_kFavoriteServers) ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> saveFavoriteServers(List<String> ids) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_kFavoriteServers, ids);
+    } catch (_) {}
+  }
+
+  Future<List<String>> readRecentServers() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getStringList(_kRecentServers) ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> saveRecentServers(List<String> ids) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_kRecentServers, ids);
+    } catch (_) {}
+  }
+
+  Future<String> readOnboardingGoal() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_kOnboardingGoal) ?? 'social';
+    } catch (_) {
+      return 'social';
+    }
+  }
+
+  Future<void> saveOnboardingGoal(String goal) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kOnboardingGoal, goal);
+    } catch (_) {}
+  }
+
+  Future<String> readOnboardingNetwork() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_kOnboardingNetwork) ?? 'mci';
+    } catch (_) {
+      return 'mci';
+    }
+  }
+
+  Future<void> saveOnboardingNetwork(String network) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kOnboardingNetwork, network);
+    } catch (_) {}
+  }
+
+  Future<bool> readPauseNotifications() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_kPauseNotifications) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> savePauseNotifications(bool pause) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_kPauseNotifications, pause);
+    } catch (_) {}
   }
 }

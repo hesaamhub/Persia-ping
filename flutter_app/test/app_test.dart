@@ -19,13 +19,23 @@ import 'package:persia_ping/ui/screens/devices_screen.dart';
 import 'package:persia_ping/ui/screens/home_screen.dart';
 import 'package:persia_ping/ui/screens/locations_screen.dart';
 import 'package:persia_ping/ui/screens/login_screen.dart';
+import 'package:persia_ping/ui/screens/main_shell.dart';
+import 'package:persia_ping/ui/screens/onboarding_screen.dart';
 import 'package:persia_ping/ui/screens/settings_screen.dart';
+import 'package:persia_ping/ui/screens/speed_test_screen.dart';
+import 'package:persia_ping/ui/widgets/speed_gauge.dart';
+import 'package:persia_ping/ui/widgets/world_map_canvas.dart';
 
 class _FakeStorage extends AuthStorage {
   AuthSession? _session;
   bool _seen = true;
   bool _fa = true;
   bool _dark = false;
+  List<String> _favorites = const [];
+  List<String> _recent = const [];
+  String _goal = 'social';
+  String _network = 'mci';
+  bool _pauseNotifications = false;
   final String _deviceId = 'test-device-001';
 
   @override
@@ -48,13 +58,41 @@ class _FakeStorage extends AuthStorage {
   Future<bool> readIsDark() async => _dark;
   @override
   Future<void> saveIsDark(bool dark) async => _dark = dark;
+  @override
+  Future<List<String>> readFavoriteServers() async => _favorites;
+  @override
+  Future<void> saveFavoriteServers(List<String> ids) async =>
+      _favorites = List<String>.from(ids);
+  @override
+  Future<List<String>> readRecentServers() async => _recent;
+  @override
+  Future<void> saveRecentServers(List<String> ids) async =>
+      _recent = List<String>.from(ids);
+  @override
+  Future<String> readOnboardingGoal() async => _goal;
+  @override
+  Future<void> saveOnboardingGoal(String goal) async => _goal = goal;
+  @override
+  Future<String> readOnboardingNetwork() async => _network;
+  @override
+  Future<void> saveOnboardingNetwork(String network) async =>
+      _network = network;
+  @override
+  Future<bool> readPauseNotifications() async => _pauseNotifications;
+  @override
+  Future<void> savePauseNotifications(bool pause) async =>
+      _pauseNotifications = pause;
 }
 
 class _FakeApiClient extends ApiClient {
   final RemoteAppConfig configToReturn;
+  final bool healthOk;
+  final SpeedFileDownload? speedDownload;
 
   _FakeApiClient({
     required this.configToReturn,
+    this.healthOk = true,
+    this.speedDownload,
   }) : super(
           nativeBridge: _FakeNativeBridge(),
           baseUrlOverride: 'https://api.persiaping.test',
@@ -65,6 +103,17 @@ class _FakeApiClient extends ApiClient {
 
   @override
   Future<List<SubscriptionPlan>> fetchPlans() async => const [];
+
+  @override
+  Future<bool> checkHealth() async => healthOk;
+
+  @override
+  Future<SpeedFileDownload> downloadSpeedFile({
+    required String accessToken,
+    int sizeMb = 2,
+    bool retryOnAuthError = true,
+  }) async =>
+      speedDownload ?? const SpeedFileDownload(bytes: 2097152, elapsedMs: 260);
 }
 
 class _FakeNativeBridge extends NativeBridge {
@@ -1231,4 +1280,333 @@ void main() {
     expect(find.byType(AboutLicensesScreen), findsOneWidget);
     expect(find.byKey(const Key('about_singbox_link')), findsOneWidget);
   });
+
+  test('VpnServerNode.fromJson parses backend categories, icon_type, and Iran gateway metadata', () {
+    final iranNode = VpnServerNode.fromJson({
+      'id': 'ir-tehran-01',
+      'country_code': 'IR',
+      'country_en': 'Iran',
+      'country_fa': 'ایران',
+      'city_en': 'Tehran',
+      'city_fa': 'تهران',
+      'flag': null,
+      'icon_type': 'shield',
+      'subtitle_en': 'For Iranians abroad',
+      'subtitle_fa': 'ویژه ایرانیان خارج از کشور',
+      'categories': ['all', 'iran'],
+      'config_section': 'outbounds',
+      'outbound': {'type': 'vless', 'server': 'ir.example.com', 'server_port': 443},
+    });
+    expect(iranNode.isIranGateway, isTrue);
+    expect(iranNode.isGaming, isFalse);
+    expect(iranNode.iconType, 'shield');
+    expect(iranNode.localizedSubtitle(false), 'For Iranians abroad');
+    expect(iranNode.localizedSubtitle(true), 'ویژه ایرانیان خارج از کشور');
+
+    final gamingNode = VpnServerNode.fromJson({
+      'id': 'de-game-01',
+      'country_code': 'DE',
+      'country_en': 'Germany',
+      'country_fa': 'آلمان',
+      'city_en': 'Frankfurt Gaming',
+      'city_fa': 'فرانکفورت گیمینگ',
+      'categories': ['all', 'gaming'],
+      'config_section': 'outbounds',
+      'outbound': {'type': 'wireguard', 'server': 'g.example.com', 'server_port': 51820},
+    });
+    expect(gamingNode.isGaming, isTrue);
+    expect(gamingNode.isIranGateway, isFalse);
+    expect(gamingNode.protocolLabel, 'WireGuard');
+  });
+
+  testWidgets('OnboardingScreen walks through all 5 steps and persists selected preferences',
+      (tester) async {
+    final storage = _FakeStorage();
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.isPersian = false;
+    controller.onboardingSeen = false;
+
+    await tester.pumpWidget(
+      MaterialApp(home: OnboardingScreen(controller: controller)),
+    );
+    await tester.pumpAndSettle();
+
+    // Step 0 -> Step 1 (Security Architecture)
+    expect(find.byKey(const Key('onboarding_flow')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('onboarding_primary_cta')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('onboarding_security_architecture')), findsOneWidget);
+
+    // Step 1 -> Step 2 (Goal selection)
+    await tester.tap(find.byKey(const Key('onboarding_primary_cta')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('onboarding_goal_gaming')));
+    await tester.pumpAndSettle();
+
+    // Step 2 -> Step 3 (Network selection)
+    await tester.tap(find.byKey(const Key('onboarding_primary_cta')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('onboarding_network_irancell')));
+    await tester.pumpAndSettle();
+
+    // Step 3 -> Step 4 (Welcome Gift + Summary)
+    await tester.tap(find.byKey(const Key('onboarding_primary_cta')));
+    await tester.pumpAndSettle();
+
+    // Step 4 completion
+    await tester.tap(find.byKey(const Key('onboarding_primary_cta')));
+    await tester.pumpAndSettle();
+
+    expect(controller.onboardingSeen, isTrue);
+    expect(controller.onboardingGoal, 'gaming');
+    expect(controller.onboardingNetwork, 'irancell');
+  });
+
+  testWidgets('MainShell renders split floating Liquid Glass bottom nav and switches tabs',
+      (tester) async {
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.isPersian = false;
+    controller.servers = [_vlessNode()];
+    controller.selectedServer = _vlessNode();
+
+    await tester.pumpWidget(
+      MaterialApp(home: MainShell(controller: controller)),
+    );
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.byKey(const Key('nav_tab_settings')), findsOneWidget);
+    expect(find.byKey(const Key('nav_tab_home')), findsOneWidget);
+    expect(find.byKey(const Key('nav_tab_locations')), findsOneWidget);
+    expect(find.byKey(const Key('nav_tab_account')), findsOneWidget);
+    expect(find.byKey(const Key('world_map_canvas')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('nav_tab_locations')));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const Key('locations_filter_all')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('nav_tab_account')));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const Key('account_membership_card')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('nav_tab_settings')));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byKey(const Key('settings_killswitch_btn')), findsOneWidget);
+  });
+
+  testWidgets('LocationsScreen locks Gaming for trial users and renders Iran neutral Shield with no Iran flag',
+      (tester) async {
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.isPersian = false;
+    controller.entitlement = const UserEntitlement(planCode: 'trial', isPaid: false, isTrial: true);
+    const iranNode = VpnServerNode(
+      id: 'ir-01',
+      countryCode: 'IR',
+      countryName: 'Iran',
+      countryNameFa: 'ایران',
+      city: 'Tehran',
+      cityFa: 'تهران',
+      host: 'ir.example.com',
+      port: 443,
+      latencyMs: 38,
+      loadPercent: 10,
+      categories: ['all', 'iran'],
+      iconType: 'shield',
+      subtitleEn: 'For Iranians abroad',
+      subtitleFa: 'ویژه ایرانیان خارج از کشور',
+      singboxSection: 'outbounds',
+      singboxConfig: {'type': 'vless', 'server': 'ir.example.com', 'server_port': 443},
+    );
+    controller.servers = [_vlessNode(), iranNode];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LocationsScreen(
+            controller: controller,
+            onServerSelected: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Tap Gaming filter -> non-paid users see Gaming Lock Card
+    await tester.tap(find.byKey(const Key('locations_filter_gaming')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('locations_gaming_lock_card')), findsOneWidget);
+
+    // Tap Iran filter -> neutral Shield + "For Iranians abroad", never Iran flag
+    await tester.tap(find.byKey(const Key('locations_filter_iran')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('For Iranians abroad'), findsWidgets);
+    expect(find.textContaining('\u{1F1EE}\u{1F1F7}'), findsNothing);
+  });
+
+  testWidgets('AccountScreen toggles 1-User / 2-Users plans and renders promo code input',
+      (tester) async {
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.isPersian = false;
+    controller.plans = const [
+      SubscriptionPlan(
+        id: 'p1',
+        code: '1m-1u',
+        titleEn: '1 Month',
+        titleFa: '۱ ماهه',
+        durationDays: 30,
+        priceAmount: 199000,
+        currency: 'IRT',
+        maxDevices: 1,
+      ),
+      SubscriptionPlan(
+        id: 'p2',
+        code: '1m-2u',
+        titleEn: '1 Month (2 Users)',
+        titleFa: '۱ ماهه ۲ کاربره',
+        durationDays: 30,
+        priceAmount: 319000,
+        currency: 'IRT',
+        maxDevices: 2,
+      ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: AccountScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('account_plan_users_1')), findsOneWidget);
+    expect(find.byKey(const Key('account_plan_users_2')), findsOneWidget);
+    expect(find.text('1 Month'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('account_plan_users_2')));
+    await tester.pumpAndSettle();
+    expect(find.text('1 Month (2 Users)'), findsOneWidget);
+    expect(find.byKey(const Key('account_promo_input')), findsOneWidget);
+    expect(find.byKey(const Key('account_subscribe_btn')), findsOneWidget);
+  });
+
+  testWidgets('SettingsScreen opens Kill Switch guide sheet and Privacy sheet',
+      (tester) async {
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.isPersian = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SettingsScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('settings_killswitch_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('kill_switch_guide_sheet')), findsOneWidget);
+
+    Navigator.of(tester.element(find.byKey(const Key('kill_switch_guide_sheet')))).pop();
+    await tester.pumpAndSettle();
+
+    final privacyBtn = find.byKey(const Key('settings_privacy_btn'));
+    await tester.ensureVisible(privacyBtn);
+    await tester.tap(privacyBtn);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('privacy_legal_sheet')), findsOneWidget);
+  });
+
+  test('PersiaSpeedGauge.mbpsToFraction maps calibrated dial stops monotonically', () {
+    expect(PersiaSpeedGauge.mbpsToFraction(-10), 0.0);
+    expect(PersiaSpeedGauge.mbpsToFraction(double.nan), 0.0);
+    expect(PersiaSpeedGauge.mbpsToFraction(0), 0.0);
+    expect(PersiaSpeedGauge.mbpsToFraction(5), closeTo(1 / 6, 0.0001));
+    expect(PersiaSpeedGauge.mbpsToFraction(25), closeTo(0.5, 0.0001));
+    expect(PersiaSpeedGauge.mbpsToFraction(100), closeTo(5 / 6, 0.0001));
+    expect(PersiaSpeedGauge.mbpsToFraction(250), 1.0);
+    expect(PersiaSpeedGauge.mbpsToFraction(999), 1.0);
+  });
+
+  testWidgets('SpeedTestScreen renders PersiaSpeedGauge and measures real throughput via API',
+      (tester) async {
+    final controller = AppController(
+      api: _FakeApiClient(
+        configToReturn: const RemoteAppConfig(),
+        healthOk: true,
+        speedDownload: const SpeedFileDownload(bytes: 2097152, elapsedMs: 260),
+      ),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.isPersian = false;
+    controller.session = const AuthSession(
+      accessToken: 'tok-speed',
+      refreshToken: 'ref-speed',
+      userId: 'u-1',
+      email: 'speed@persiaping.test',
+    );
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(disableAnimations: true),
+        child: MaterialApp(home: SpeedTestScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('speed_test_gauge')), findsOneWidget);
+    expect(find.byKey(const Key('speed_gauge_value')), findsOneWidget);
+    expect(find.text('--.-'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('run_speed_test_btn')));
+    for (int i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+    await tester.pumpAndSettle();
+
+    expect(controller.speedTestStage, SpeedTestStage.complete);
+    expect(controller.lastSpeedTest?.isMeasured, isTrue);
+    expect(find.text('64.5'), findsOneWidget);
+    expect(find.textContaining('2.0 MB'), findsOneWidget);
+  });
+
+  testWidgets('WorldMapCanvas pauses repeating pulse and settles cleanly under reduced motion',
+      (tester) async {
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(disableAnimations: true),
+        child: MaterialApp(
+          home: Scaffold(
+            body: WorldMapCanvas(
+              phase: VpnConnectionPhase.connected,
+              activeServer: _vlessNode(),
+              servers: [_vlessNode()],
+            ),
+          ),
+        ),
+      ),
+    );
+    // Must settle cleanly without timing out when disableAnimations is true
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('world_map_canvas')), findsOneWidget);
+  });
 }
+
+

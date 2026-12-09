@@ -10,6 +10,14 @@ import '../data/models.dart';
 import '../data/native_bridge.dart';
 import '../data/singbox_config_builder.dart';
 
+enum SpeedTestStage {
+  idle,
+  probingLatency,
+  measuringDownload,
+  complete,
+  error,
+}
+
 class AppController extends ChangeNotifier {
   final ApiClient api;
   final AuthStorage storage;
@@ -38,6 +46,13 @@ class AppController extends ChangeNotifier {
   bool isDark = false;
   bool autoReconnect = true;
   bool killSwitch = true;
+  bool pauseNotifications = false;
+  bool autoMode = true;
+  String onboardingGoal = 'social';
+  String onboardingNetwork = 'mci';
+
+  Set<String> favoriteServerIds = <String>{};
+  List<String> recentServerIds = const [];
 
   bool busy = false;
   String? errorMessage;
@@ -53,6 +68,7 @@ class AppController extends ChangeNotifier {
   bool loadingDevices = false;
   VpnServerNode? selectedServer;
   String? pendingOrderId;
+  String? lastConnectedCoreVersion;
 
   bool paywallPromptPending = false;
   String? bindBlockCode;
@@ -62,6 +78,9 @@ class AppController extends ChangeNotifier {
   VpnConnectionPhase vpnPhase = VpnConnectionPhase.disconnected;
   DateTime? connectedSince;
   bool runningSpeedTest = false;
+  SpeedTestStage speedTestStage = SpeedTestStage.idle;
+  int? liveSpeedLatencyMs;
+  int? liveSpeedJitterMs;
   SpeedTestResult? lastSpeedTest;
 
   bool otpRequested = false;
@@ -76,6 +95,37 @@ class AppController extends ChangeNotifier {
         appVersion.versionName,
         remoteConfig.minSupportedVersion,
       );
+
+  bool isFavorite(String serverId) => favoriteServerIds.contains(serverId);
+
+  List<VpnServerNode> get recentServers {
+    if (servers.isEmpty) return const [];
+    final resolved = <VpnServerNode>[];
+    for (final id in recentServerIds) {
+      for (final s in servers) {
+        if (s.id == id && !resolved.any((r) => r.id == s.id)) {
+          resolved.add(s);
+          break;
+        }
+      }
+    }
+    if (resolved.isEmpty) {
+      return servers.where((s) => !s.isIranGateway).take(5).toList();
+    }
+    return resolved.take(6).toList();
+  }
+
+  VpnServerNode? get fastestAvailableServer {
+    if (servers.isEmpty) return null;
+    final candidates = servers.where((s) => s.hasRealOutbound).toList();
+    final pool = candidates.isNotEmpty ? candidates : servers;
+    final withLatency = pool.where((s) => s.latencyMs > 0).toList();
+    if (withLatency.isNotEmpty) {
+      withLatency.sort((a, b) => a.latencyMs.compareTo(b.latencyMs));
+      return withLatency.first;
+    }
+    return pool.first;
+  }
 
   Future<void> _handleSessionUpdated(AuthSession updated) async {
     session = updated;
@@ -100,6 +150,11 @@ class AppController extends ChangeNotifier {
     isPersian = await storage.readIsPersian();
     isDark = await storage.readIsDark();
     onboardingSeen = await storage.hasSeenOnboarding();
+    favoriteServerIds = (await storage.readFavoriteServers()).toSet();
+    recentServerIds = await storage.readRecentServers();
+    onboardingGoal = await storage.readOnboardingGoal();
+    onboardingNetwork = await storage.readOnboardingNetwork();
+    pauseNotifications = await storage.readPauseNotifications();
     appVersion = await nativeBridge.getAppVersion();
     session = await storage.readSession();
     remoteConfig = await api.fetchRemoteConfig();
@@ -148,6 +203,9 @@ class AppController extends ChangeNotifier {
   }
 
   void _handleNativeVpnEvent(VpnConnectResult event, {bool notify = true}) {
+    if (event.coreVersion != null && event.coreVersion!.isNotEmpty) {
+      lastConnectedCoreVersion = event.coreVersion;
+    }
     if (event.connected && event.state == 'connected') {
       vpnPhase = VpnConnectionPhase.connected;
       connectedSince =
@@ -176,6 +234,17 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setOnboardingPreferences({
+    required String goal,
+    required String network,
+  }) async {
+    onboardingGoal = goal;
+    onboardingNetwork = network;
+    await storage.saveOnboardingGoal(goal);
+    await storage.saveOnboardingNetwork(network);
+    notifyListeners();
+  }
+
   Future<void> toggleLanguage() async {
     isPersian = !isPersian;
     await storage.saveIsPersian(isPersian);
@@ -196,6 +265,33 @@ class AppController extends ChangeNotifier {
   void setKillSwitch(bool value) {
     killSwitch = value;
     notifyListeners();
+  }
+
+  Future<void> setPauseNotifications(bool value) async {
+    pauseNotifications = value;
+    await storage.savePauseNotifications(value);
+    notifyListeners();
+  }
+
+  Future<void> toggleFavoriteServer(String serverId) async {
+    final next = Set<String>.from(favoriteServerIds);
+    if (next.contains(serverId)) {
+      next.remove(serverId);
+    } else {
+      next.add(serverId);
+    }
+    favoriteServerIds = next;
+    await storage.saveFavoriteServers(next.toList());
+    notifyListeners();
+  }
+
+  Future<void> _recordRecentServer(String serverId) async {
+    final next = [
+      serverId,
+      ...recentServerIds.where((id) => id != serverId),
+    ].take(6).toList();
+    recentServerIds = next;
+    await storage.saveRecentServers(next);
   }
 
   void clearMessages() {
@@ -415,8 +511,19 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  void selectServer(VpnServerNode node) {
+  void selectServer(VpnServerNode node, {bool isAuto = false}) {
     selectedServer = node;
+    autoMode = isAuto;
+    _recordRecentServer(node.id);
+    notifyListeners();
+  }
+
+  void selectFastestServer() {
+    final best = fastestAvailableServer;
+    if (best != null) {
+      selectedServer = best;
+    }
+    autoMode = true;
     notifyListeners();
   }
 
@@ -430,7 +537,7 @@ class AppController extends ChangeNotifier {
       return;
     }
 
-    final target = selectedServer;
+    final target = selectedServer ?? fastestAvailableServer;
     if (target == null) {
       vpnPhase = VpnConnectionPhase.disconnected;
       connectedSince = null;
@@ -440,6 +547,7 @@ class AppController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    selectedServer = target;
 
     String configJson;
     try {
@@ -474,7 +582,11 @@ class AppController extends ChangeNotifier {
           result.connectedSinceMs != null && result.connectedSinceMs! > 0
               ? DateTime.fromMillisecondsSinceEpoch(result.connectedSinceMs!)
               : DateTime.now();
+      if (result.coreVersion != null && result.coreVersion!.isNotEmpty) {
+        lastConnectedCoreVersion = result.coreVersion;
+      }
       errorMessage = null;
+      await _recordRecentServer(target.id);
     } else {
       vpnPhase = VpnConnectionPhase.disconnected;
       connectedSince = null;
@@ -494,6 +606,9 @@ class AppController extends ChangeNotifier {
     }
 
     runningSpeedTest = true;
+    speedTestStage = SpeedTestStage.probingLatency;
+    liveSpeedLatencyMs = null;
+    liveSpeedJitterMs = null;
     errorMessage = null;
     notifyListeners();
 
@@ -518,6 +633,11 @@ class AppController extends ChangeNotifier {
       final maxVal = samples.reduce((a, b) => a > b ? a : b);
       final jitter = ((maxVal - minVal) / 2).round().clamp(0, 500);
 
+      liveSpeedLatencyMs = avgLatency;
+      liveSpeedJitterMs = jitter;
+      speedTestStage = SpeedTestStage.measuringDownload;
+      notifyListeners();
+
       final download = await api.downloadSpeedFile(
         accessToken: session?.accessToken ?? activeSession.accessToken,
         sizeMb: 2,
@@ -534,8 +654,10 @@ class AppController extends ChangeNotifier {
         isMeasured: true,
         measuredAt: DateTime.now(),
       );
+      speedTestStage = SpeedTestStage.complete;
     } catch (_) {
       errorMessage = s.speedTestFailed;
+      speedTestStage = SpeedTestStage.error;
     } finally {
       runningSpeedTest = false;
       notifyListeners();

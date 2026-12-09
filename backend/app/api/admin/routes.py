@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import secrets
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -50,6 +51,8 @@ from app.schemas.api import (
     AdminCreateUserRequest,
     AdminExtendUserRequest,
     AdminLoginRequest,
+    AdminManualOrderRequest,
+    AdminMarkOrderPaidRequest,
     AdminOperatorCreateRequest,
     AdminOperatorUpdateRequest,
     AdminPlanCreateRequest,
@@ -62,6 +65,7 @@ from app.schemas.api import (
     AdminServerNodeUpdateRequest,
     AdminSupportSettingsUpdate,
     AdminTrialSettingsUpdate,
+    AdminUpdateUserSubscriptionRequest,
 )
 from app.services.auth_service import FieldEncryptor, create_access_token
 from app.services.normalizer import (
@@ -71,7 +75,10 @@ from app.services.normalizer import (
 )
 from app.services.panel_client import PanelClient
 from app.services.provisioning import (
+    ProvisioningError,
     _ensure_panel_slots,
+    delete_user_account,
+    fulfill_paid_order,
     get_trial_settings,
     normalize_trial_settings,
     retry_failed_panel_revocations,
@@ -120,6 +127,112 @@ def _serialize_admin(admin: AdminUser) -> dict[str, Any]:
         "is_active": admin.is_active,
         "created_at": admin.created_at.isoformat() if admin.created_at else None,
         "last_login_at": admin.last_login_at.isoformat() if admin.last_login_at else None,
+    }
+
+
+async def _count_pending_failed_revocations(db: AsyncSession) -> int:
+    failed_logs = (
+        await db.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "panel.revoke_failed", AuditLog.target_type == "panel_account")
+            .order_by(desc(AuditLog.created_at))
+        )
+    ).all()
+    if not failed_logs:
+        return 0
+    resolved_logs = (
+        await db.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "panel.revoke_retried_ok",
+                AuditLog.target_type == "panel_account",
+            )
+        )
+    ).all()
+    latest_resolved: dict[str, datetime] = {}
+    for r in resolved_logs:
+        if r.target_id and (r.target_id not in latest_resolved or r.created_at > latest_resolved[r.target_id]):
+            latest_resolved[r.target_id] = r.created_at
+
+    seen: set[str] = set()
+    pending = 0
+    for log in failed_logs:
+        acc_id = log.target_id
+        if not acc_id or acc_id in seen:
+            continue
+        if acc_id in latest_resolved and latest_resolved[acc_id] >= log.created_at:
+            continue
+        seen.add(acc_id)
+        acc = await db.get(PanelAccount, acc_id)
+        if acc and acc.status == "disabled":
+            pending += 1
+    return pending
+
+
+async def _build_normalized_catalog_snapshot(
+    db: AsyncSession,
+    panel_client: PanelClient,
+    settings: Settings,
+) -> dict[str, Any]:
+    panel_configured = bool(settings.PANEL_BASE_URL.strip())
+    circuit = getattr(panel_client, "circuit_state", "closed")
+    raw_servers: list[RawProbeServer] = []
+    stale = True
+    last_probe_at: Optional[str] = None
+
+    peek_fn = getattr(panel_client, "peek_probe_snapshot", None)
+    if callable(peek_fn):
+        try:
+            raw_servers, stale, last_probe_at = await peek_fn()
+        except Exception:
+            raw_servers, stale, last_probe_at = [], True, None
+
+    db_rules = (await db.scalars(select(CategoryRule).where(CategoryRule.is_active.is_(True)))).all()
+    specs = [
+        CategoryRuleSpec(
+            category_slug=r.category_slug,
+            name_fa=r.name_fa,
+            name_en=r.name_en,
+            subtitle_fa=r.subtitle_fa,
+            subtitle_en=r.subtitle_en,
+            match_type=r.match_type,
+            match_value=r.match_value,
+            priority=r.priority,
+            sort_order=r.sort_order,
+            is_active=r.is_active,
+        )
+        for r in db_rules
+    ]
+    normalized = normalize_server_catalog(raw_servers=raw_servers, rules=specs or None) if raw_servers else {"categories": []}
+    categories = normalized.get("categories", [])
+    servers_by_category = [
+        {
+            "slug": c.get("slug", ""),
+            "name_en": c.get("name_en", ""),
+            "name_fa": c.get("name_fa", ""),
+            "count": len(c.get("servers", [])),
+        }
+        for c in categories
+    ]
+    total_servers = sum(item["count"] for item in servers_by_category)
+
+    if not panel_configured:
+        panel_reachable: Optional[bool] = False
+    elif circuit != "closed":
+        panel_reachable = False
+    elif last_probe_at is not None:
+        panel_reachable = not stale
+    else:
+        panel_reachable = None
+
+    return {
+        "panel_configured": panel_configured,
+        "panel_reachable": panel_reachable,
+        "circuit": circuit,
+        "last_probe_at": last_probe_at,
+        "stale": stale,
+        "total_servers": total_servers,
+        "servers_by_category": servers_by_category,
+        "categories": categories,
     }
 
 
@@ -379,15 +492,32 @@ async def admin_overview(
         if u.status == "active"
         and (sub := latest_sub_by_user.get(u.id)) is not None
         and sub.status == "active"
-        and sub.kind in ("trial", "free")
+        and sub.kind == "trial"
         and sub.expires_at > now
     )
-    conversion_pct = round((paid_users / max(1, paid_users + trial_users)) * 100) if (paid_users + trial_users) else 0
+    free_allowance_users = sum(
+        1
+        for u in users
+        if u.status == "active"
+        and (sub := latest_sub_by_user.get(u.id)) is not None
+        and sub.status == "active"
+        and sub.kind == "free"
+        and sub.expires_at > now
+    )
+    denom = paid_users + trial_users + free_allowance_users
+    conversion_pct = round((paid_users / max(1, denom)) * 100) if denom else 0
 
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     paid_orders = [o for o in orders if o.status == "paid"]
     pending_orders = sum(1 for o in orders if o.status == "pending")
     failed_orders = sum(1 for o in orders if o.status in ("failed", "expired", "cancelled"))
     total_paid_revenue_toman = sum(int(o.amount_toman) for o in paid_orders)
+    today_orders = sum(1 for o in orders if o.created_at >= today_start)
+    today_paid = [
+        o for o in paid_orders
+        if (o.paid_at is not None and o.paid_at >= today_start) or (o.paid_at is None and o.created_at >= today_start)
+    ]
+    today_revenue_toman = sum(int(o.amount_toman) for o in today_paid)
 
     active_plans = [p for p in plans if p.is_active]
     active_rules = [r for r in rules if r.is_active]
@@ -398,6 +528,9 @@ async def admin_overview(
     total_tunnels = sum(int(n.active_tunnels) for n in nodes)
     avg_load = round(sum(int(n.load_pct) for n in online_nodes) / len(online_nodes)) if online_nodes else 0
     totp_enrolled = sum(1 for a in admins if a.totp_enabled)
+
+    catalog_snapshot = await _build_normalized_catalog_snapshot(db, panel_client, settings)
+    failed_panel_revocations = await _count_pending_failed_revocations(db)
 
     trial_groups = trial_cfg.get("trial_group_ids", [1, 6])
     trial_gaming_excluded = 7 not in trial_groups
@@ -436,14 +569,14 @@ async def admin_overview(
             "target_tab": "rules",
         },
         {
-            "id": "fleet_or_panel",
-            "title": "Upstream panel or fleet nodes ready",
+            "id": "panel_upstream",
+            "title": "Upstream reseller panel API configured",
             "detail": (
-                f"{len(online_nodes)}/{len(nodes)} fleet node(s) online · circuit {panel_client.circuit_state}"
-                if nodes
-                else f"Panel URL {'configured' if settings.PANEL_BASE_URL else 'not configured'} · circuit {panel_client.circuit_state}"
+                f"Circuit {catalog_snapshot['circuit']} · {catalog_snapshot['total_servers']} probed server(s)"
+                if catalog_snapshot["panel_configured"]
+                else "PANEL_BASE_URL is not configured on backend"
             ),
-            "passed": len(online_nodes) >= 1 or bool(settings.PANEL_BASE_URL),
+            "passed": bool(catalog_snapshot["panel_configured"]),
             "target_tab": "servers",
         },
         {
@@ -465,6 +598,9 @@ async def admin_overview(
     return {
         "metrics": {
             "total_paid_revenue_toman": total_paid_revenue_toman,
+            "today_revenue_toman": today_revenue_toman,
+            "today_orders": today_orders,
+            "today_paid_orders": len(today_paid),
             "paid_orders": len(paid_orders),
             "pending_orders": pending_orders,
             "failed_orders": failed_orders,
@@ -472,6 +608,7 @@ async def admin_overview(
             "active_users": active_users,
             "paid_users": paid_users,
             "trial_users": trial_users,
+            "free_allowance_users": free_allowance_users,
             "blocked_users": blocked_users,
             "conversion_rate_pct": conversion_pct,
             "online_nodes": len(online_nodes),
@@ -481,7 +618,31 @@ async def admin_overview(
             "active_promos": len(active_promos),
             "active_plans": len(active_plans),
             "active_rules": len(active_rules),
-            "upstream_circuit": panel_client.circuit_state,
+            "upstream_circuit": catalog_snapshot["circuit"],
+            "panel_configured": catalog_snapshot["panel_configured"],
+            "panel_reachable": catalog_snapshot["panel_reachable"],
+            "last_probe_at": catalog_snapshot["last_probe_at"],
+            "probe_stale": catalog_snapshot["stale"],
+            "probed_servers_total": catalog_snapshot["total_servers"],
+            "servers_by_category": catalog_snapshot["servers_by_category"],
+            "failed_panel_revocations": failed_panel_revocations,
+        },
+        "gateway": {
+            "provider": "tetra98",
+            "configured": bool(settings.TETRA98_API_KEY.strip()),
+            "webhook_configured": bool(settings.TETRA98_WEBHOOK_SECRET.strip()),
+            "mode": "sandbox" if settings.TETRA98_SANDBOX else "live",
+        },
+        "policy": {
+            "trial_enabled": bool(trial_cfg.get("trial_enabled", True)),
+            "trial_days": int(trial_cfg.get("trial_days", 3)),
+            "trial_daily_mb": int(trial_cfg.get("trial_daily_mb", 1024)),
+            "post_trial_daily_mb": int(trial_cfg.get("post_trial_daily_mb", 100)),
+            "trial_gaming_excluded": trial_gaming_excluded,
+            "maintenance_mode": bool(remote_cfg.get("maintenance_mode", False)),
+            "support_telegram_url": support_url,
+            "totp_enrolled": totp_enrolled,
+            "active_operators": len(admins),
         },
         "readiness": {
             "score": sum(1 for c in checks if c["passed"]),
@@ -686,11 +847,154 @@ async def admin_block_user(
     return {"user_id": user.id, "status": user.status}
 
 
+@router.patch("/users/{user_id}/subscription")
+async def admin_update_user_subscription(
+    user_id: str,
+    body: AdminUpdateUserSubscriptionRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _require_roles(admin, "operations", "support")
+    user = await db.get(User, user_id)
+    if not user or user.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    now = datetime.now(timezone.utc)
+    sub = await db.scalar(
+        select(Subscription)
+        .where(
+            Subscription.user_id == user.id,
+            Subscription.status == "active",
+            Subscription.expires_at > now,
+        )
+        .order_by(desc(Subscription.expires_at))
+    )
+    if not sub:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User has no active subscription")
+
+    if body.include_gaming is True and sub.kind != "paid":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Gaming Group 7 is strictly paid-only; extend the user to a paid plan first",
+        )
+
+    sec_policy = await get_security_policy(db, settings)
+    if body.max_devices is not None:
+        sub.max_devices = resolve_effective_max_devices(body.max_devices, sec_policy)
+    if body.include_gaming is not None and sub.kind == "paid":
+        sub.group_ids = [1, 6, 7] if body.include_gaming else [1, 6]
+
+    try:
+        await _ensure_panel_slots(
+            db=db,
+            user=user,
+            sub=sub,
+            bind_device=None,
+            panel_client=panel_client,
+            settings=settings,
+        )
+    except Exception:
+        pass
+
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.user_subscription_updated",
+            target_type="user",
+            target_id=user.id,
+            metadata_json={"max_devices": sub.max_devices, "group_ids": sub.group_ids},
+        )
+    )
+    await db.commit()
+    return {
+        "user_id": user.id,
+        "kind": sub.kind,
+        "max_devices": sub.max_devices,
+        "group_ids": sub.group_ids,
+        "expires_at": sub.expires_at.isoformat(),
+    }
+
+
+@router.post("/users/{user_id}/devices/revoke-all")
+async def admin_revoke_all_user_devices(
+    user_id: str,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    _require_roles(admin, "operations", "support")
+    user = await db.get(User, user_id)
+    if not user or user.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    now = datetime.now(timezone.utc)
+    devices = (
+        await db.scalars(select(Device).where(Device.user_id == user.id, Device.is_revoked.is_(False)))
+    ).all()
+    for dev in devices:
+        dev.is_revoked = True
+        dev.slot_index = None
+        dev.last_slot_unbound_at = now
+
+    tokens = (
+        await db.scalars(
+            select(RefreshToken).where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        )
+    ).all()
+    for tok in tokens:
+        tok.revoked_at = now
+
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.user_devices_revoked_all",
+            target_type="user",
+            target_id=user.id,
+            metadata_json={"revoked_devices": len(devices), "revoked_tokens": len(tokens)},
+        )
+    )
+    await db.commit()
+    return {"user_id": user.id, "revoked_devices": len(devices)}
+
+
+@router.delete(
+    "/users/{user_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=None,
+)
+async def admin_delete_user(
+    user_id: str,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+) -> None:
+    _require_roles(admin)  # super_admin only
+    user = await db.get(User, user_id)
+    if not user or user.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    await delete_user_account(db=db, user=user, panel_client=panel_client)
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.user_deleted",
+            target_type="user",
+            target_id=user.id,
+            metadata_json={"purged": True},
+        )
+    )
+    await db.commit()
+
+
 # -------------------- Orders --------------------
 
 @router.get("/orders")
 async def admin_list_orders(
     status_filter: Optional[str] = Query(default=None, alias="status"),
+    q: Optional[str] = Query(default=None, max_length=120),
     limit: int = Query(default=50, ge=1, le=200),
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
@@ -701,17 +1005,41 @@ async def admin_list_orders(
         stmt = stmt.where(Order.status == status_filter)
     orders = (await db.scalars(stmt)).all()
 
+    user_ids = {o.user_id for o in orders}
+    plan_ids = {o.plan_id for o in orders}
+    users_map = {
+        u.id: u
+        for u in (await db.scalars(select(User).where(User.id.in_(user_ids)))).all()
+    } if user_ids else {}
+    plans_map = {
+        p.id: p
+        for p in (await db.scalars(select(Plan).where(Plan.id.in_(plan_ids)))).all()
+    } if plan_ids else {}
+
+    q_norm = q.strip().lower() if q else ""
     out = []
     for o in orders:
         payment = await db.scalar(select(Payment).where(Payment.order_id == o.id))
+        u = users_map.get(o.user_id)
+        p = plans_map.get(o.plan_id)
+        user_email = u.email if u else None
+        plan_name_en = p.name_en if p else None
+        plan_code = p.code if p else None
+        if q_norm and q_norm not in (o.order_code or "").lower() and q_norm not in (user_email or "").lower():
+            continue
         out.append(
             {
                 "id": o.id,
                 "order_code": o.order_code,
                 "user_id": o.user_id,
+                "user_email": user_email,
                 "plan_id": o.plan_id,
+                "plan_code": plan_code,
+                "plan_name_en": plan_name_en,
                 "amount_toman": o.amount_toman,
                 "amount_rial": o.amount_rial,
+                "discount_toman": int(getattr(o, "discount_toman", 0) or 0),
+                "bonus_days": int(getattr(o, "bonus_days", 0) or 0),
                 "status": o.status,
                 "gateway_provider": o.gateway_provider,
                 "method": payment.method if payment else None,
@@ -721,6 +1049,139 @@ async def admin_list_orders(
             }
         )
     return out
+
+
+@router.post("/orders/manual", status_code=status.HTTP_201_CREATED)
+async def admin_create_manual_order(
+    body: AdminManualOrderRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _require_roles(admin, "finance")
+    user = await db.get(User, body.user_id)
+    if not user or user.status == "deleted":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    plan = await db.get(Plan, body.plan_id)
+    if not plan:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
+
+    now = datetime.now(timezone.utc)
+    order_code = f"PP-MAN-{secrets.token_hex(4).upper()}"
+    order = Order(
+        order_code=order_code,
+        user_id=user.id,
+        plan_id=plan.id,
+        amount_toman=plan.price_toman,
+        amount_rial=plan.price_toman * 10,
+        currency="IRR",
+        status="pending",
+        gateway_provider="manual",
+        expires_at=now + timedelta(hours=1),
+    )
+    db.add(order)
+    await db.commit()
+    await db.refresh(order)
+
+    try:
+        _, fulfilled = await fulfill_paid_order(
+            db=db,
+            order=order,
+            gateway_ref=f"manual_{order_code}",
+            gateway_payload={"method": body.method, "sandbox": False},
+            webhook_event_id=f"admin_manual_{order_code}",
+            panel_client=panel_client,
+            settings=settings,
+        )
+    except ProvisioningError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.manual_order_recorded",
+            target_type="order",
+            target_id=fulfilled.id,
+            metadata_json={
+                "order_code": fulfilled.order_code,
+                "user_id": user.id,
+                "plan_code": plan.code,
+                "amount_toman": fulfilled.amount_toman,
+                "method": body.method,
+                "note": body.note,
+            },
+        )
+    )
+    await db.commit()
+    return {
+        "id": fulfilled.id,
+        "order_code": fulfilled.order_code,
+        "user_id": user.id,
+        "user_email": user.email,
+        "plan_id": plan.id,
+        "plan_code": plan.code,
+        "plan_name_en": plan.name_en,
+        "amount_toman": fulfilled.amount_toman,
+        "status": fulfilled.status,
+        "method": body.method,
+        "paid_at": fulfilled.paid_at.isoformat() if fulfilled.paid_at else None,
+    }
+
+
+@router.post("/orders/{order_id}/mark-paid")
+async def admin_mark_order_paid(
+    order_id: str,
+    body: AdminMarkOrderPaidRequest,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _require_roles(admin, "finance")
+    order = await db.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+    if order.status == "paid":
+        return {"id": order.id, "order_code": order.order_code, "status": "paid", "newly_fulfilled": False}
+    if order.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot mark order in status '{order.status}' as paid",
+        )
+
+    try:
+        newly_fulfilled, fulfilled = await fulfill_paid_order(
+            db=db,
+            order=order,
+            gateway_ref=f"admin_verify_{order.order_code}_{secrets.token_hex(3)}",
+            gateway_payload={"method": body.method, "sandbox": settings.TETRA98_SANDBOX},
+            webhook_event_id=f"admin_verify_{order.id}",
+            panel_client=panel_client,
+            settings=settings,
+        )
+    except ProvisioningError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    db.add(
+        AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.order_marked_paid",
+            target_type="order",
+            target_id=fulfilled.id,
+            metadata_json={"order_code": fulfilled.order_code, "method": body.method, "note": body.note},
+        )
+    )
+    await db.commit()
+    return {
+        "id": fulfilled.id,
+        "order_code": fulfilled.order_code,
+        "status": fulfilled.status,
+        "newly_fulfilled": newly_fulfilled,
+        "paid_at": fulfilled.paid_at.isoformat() if fulfilled.paid_at else None,
+    }
 
 
 # -------------------- Plans & Trial Settings --------------------
@@ -1381,6 +1842,22 @@ async def admin_delete_server(
     await db.commit()
 
 
+@router.get("/catalog")
+async def admin_get_probed_catalog(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _ = admin
+    snapshot = await _build_normalized_catalog_snapshot(db, panel_client, settings)
+    failed_revocations = await _count_pending_failed_revocations(db)
+    return {
+        **snapshot,
+        "failed_revocations": failed_revocations,
+    }
+
+
 @router.post("/servers/probe")
 async def admin_probe_upstream(
     admin: AdminUser = Depends(get_current_admin),
@@ -1398,6 +1875,7 @@ async def admin_probe_upstream(
             probe_status = "stale" if stale else "ok"
         except Exception as exc:
             probe_status = f"error:{type(exc).__name__}"
+    snapshot = await _build_normalized_catalog_snapshot(db, panel_client, settings)
     db.add(
         AuditLog(
             actor_type="admin",
@@ -1414,6 +1892,8 @@ async def admin_probe_upstream(
         "probed_servers": probed_count,
         "circuit": panel_client.circuit_state,
         "probed_at": datetime.now(timezone.utc).isoformat(),
+        "servers_by_category": snapshot["servers_by_category"],
+        "categories": snapshot["categories"],
     }
 
 

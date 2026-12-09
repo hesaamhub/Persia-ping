@@ -9,6 +9,7 @@ import 'state/app_controller.dart';
 import 'ui/screens/login_screen.dart';
 import 'ui/screens/main_shell.dart';
 import 'ui/screens/onboarding_screen.dart';
+import 'ui/widgets/liquid_glass.dart';
 import 'ui/widgets/persia_logo.dart';
 
 void main() {
@@ -96,14 +97,24 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
   Widget _buildRoot() {
     if (!_controller.initialized) {
       return const Scaffold(
-        body: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              PersiaLogo(size: 72),
-              SizedBox(height: 18),
-              CircularProgressIndicator(),
-            ],
+        backgroundColor: Colors.transparent,
+        body: AmbientBackdrop(
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                PersiaLogo(size: 76),
+                SizedBox(height: 20),
+                SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.5,
+                    color: PersiaColors.primaryBlue,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -178,40 +189,60 @@ class _GateScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? PersiaColors.mutedDark : PersiaColors.mutedLight;
+
     return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(28),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 380),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const PersiaLogo(size: 64),
-                  const SizedBox(height: 20),
-                  Icon(icon, size: 48, color: PersiaColors.primaryBlue),
-                  const SizedBox(height: 16),
-                  Text(
-                    title,
-                    textAlign: TextAlign.center,
-                    style: Theme.of(context)
-                        .textTheme
-                        .headlineSmall
-                        ?.copyWith(fontWeight: FontWeight.w700),
+      backgroundColor: Colors.transparent,
+      body: AmbientBackdrop(
+        child: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 380),
+                child: LiquidGlassCard(
+                  borderRadius: 30,
+                  padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const PersiaLogo(size: 64),
+                      const SizedBox(height: 18),
+                      SquircleIconWell(
+                        icon: icon,
+                        tone: SquircleTone.blue,
+                        size: 52,
+                        iconSize: 26,
+                        radius: 16,
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        title,
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context)
+                            .textTheme
+                            .headlineSmall
+                            ?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        body,
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context)
+                            .textTheme
+                            .bodyMedium
+                            ?.copyWith(color: muted, height: 1.5),
+                      ),
+                      const SizedBox(height: 24),
+                      PrimaryPillButton(
+                        label: actionLabel,
+                        loading: busy,
+                        onPressed: busy ? null : onAction,
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 12),
-                  Text(
-                    body,
-                    textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                  const SizedBox(height: 24),
-                  ElevatedButton(
-                    onPressed: busy ? null : onAction,
-                    child: Text(actionLabel),
-                  ),
-                ],
+                ),
               ),
             ),
           ),

@@ -165,6 +165,15 @@ class UserEntitlement {
 
   bool get canConnect => isPaid || isTrial || isFreeActive;
 
+  bool get isAllowanceExhausted =>
+      !isPaid && dailyLimitMb > 0 && dailyUsedMb >= dailyLimitMb;
+
+  bool get isLowRemaining =>
+      !isPaid && !isAllowanceExhausted && dailyLimitMb > 0 && usageRatio >= 0.8;
+
+  int get remainingMb =>
+      isPaid ? 0 : (dailyLimitMb - dailyUsedMb).clamp(0, dailyLimitMb);
+
   String localizedPlanName(bool isPersian) {
     if (isPersian && planNameFa.isNotEmpty) return planNameFa;
     if (!isPersian && planNameEn.isNotEmpty) return planNameEn;
@@ -302,6 +311,10 @@ class VpnServerNode {
   final int latencyMs;
   final int loadPercent;
   final bool premiumOnly;
+  final List<String> categories;
+  final String iconType;
+  final String? subtitleFa;
+  final String? subtitleEn;
   final String singboxSection;
   final Map<String, dynamic> singboxConfig;
 
@@ -319,6 +332,10 @@ class VpnServerNode {
     required this.latencyMs,
     required this.loadPercent,
     this.premiumOnly = false,
+    this.categories = const ['all'],
+    this.iconType = 'flag',
+    this.subtitleFa,
+    this.subtitleEn,
     this.singboxSection = 'outbounds',
     this.singboxConfig = const {},
   });
@@ -331,6 +348,44 @@ class VpnServerNode {
     if (type.isEmpty) return false;
     if (singboxSection == 'endpoints') return true;
     return !_nonProxyTypes.contains(type);
+  }
+
+  /// True for Iran Gateway nodes (Group 6). Always rendered with a neutral shield,
+  /// NEVER with an Iran flag.
+  bool get isIranGateway =>
+      countryCode.trim().toUpperCase() == 'IR' ||
+      iconType == 'shield' ||
+      categories.contains('iran');
+
+  bool get isGaming => premiumOnly || categories.contains('gaming');
+
+  String get protocolLabel {
+    final raw = (singboxConfig['type'] ?? '').toString().trim();
+    if (raw.isEmpty) return 'SING-BOX';
+    return raw.toUpperCase();
+  }
+
+  String localizedCountry(bool isPersian) =>
+      isPersian && countryNameFa.isNotEmpty ? countryNameFa : countryName;
+
+  String localizedCity(bool isPersian) {
+    final c = isPersian && cityFa.isNotEmpty ? cityFa : city;
+    return c.isNotEmpty ? c : localizedCountry(isPersian);
+  }
+
+  String localizedLabel(bool isPersian) {
+    final l = isPersian ? labelFa : labelEn;
+    if (l.isNotEmpty) return l;
+    return localizedCity(isPersian);
+  }
+
+  String? localizedSubtitle(bool isPersian) {
+    if (isIranGateway) {
+      return isPersian
+          ? (subtitleFa ?? 'ویژه ایرانیان خارج از کشور')
+          : (subtitleEn ?? 'For Iranians abroad');
+    }
+    return isPersian ? subtitleFa : subtitleEn;
   }
 
   /// Returns a flag emoji for standard server locations.
@@ -382,6 +437,22 @@ class VpnServerNode {
       }
     }
 
+    final rawCategories = json['categories'];
+    final parsedCategories = rawCategories is List
+        ? rawCategories
+            .map((e) => e.toString().trim().toLowerCase())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>['all'];
+    final normalizedCategories =
+        parsedCategories.isEmpty ? const <String>['all'] : parsedCategories;
+    final isIran = code == 'IR' ||
+        normalizedCategories.contains('iran') ||
+        (json['icon_type']?.toString() == 'shield');
+    final iconType = isIran
+        ? 'shield'
+        : (json['icon_type']?.toString() ?? 'flag');
+
     return VpnServerNode(
       id: (json['id'] ?? json['server_id'] ?? '$code-$cityEn').toString(),
       countryCode: code,
@@ -396,7 +467,13 @@ class VpnServerNode {
       port: resolvedPort,
       latencyMs: (json['latency_ms'] as num?)?.toInt() ?? 0,
       loadPercent: (json['load_percent'] as num?)?.toInt() ?? 0,
-      premiumOnly: json['premium_only'] == true || json['tier'] == 'paid',
+      premiumOnly: json['premium_only'] == true ||
+          json['tier'] == 'paid' ||
+          normalizedCategories.contains('gaming'),
+      categories: normalizedCategories,
+      iconType: iconType,
+      subtitleFa: json['subtitle_fa']?.toString(),
+      subtitleEn: json['subtitle_en']?.toString(),
       singboxSection: section,
       singboxConfig: sbConfig,
     );
@@ -417,11 +494,21 @@ class VpnServerNode {
       case 'FI':
         return 'فنلاند';
       case 'GB':
-        return 'بریتانیا';
+        return 'انگلستان';
       case 'US':
         return 'آمریکا';
       case 'AE':
         return 'امارات';
+      case 'SG':
+        return 'سنگاپور';
+      case 'JP':
+        return 'ژاپن';
+      case 'CA':
+        return 'کانادا';
+      case 'CH':
+        return 'سوئیس';
+      case 'IR':
+        return 'ایران';
       default:
         return fallback;
     }

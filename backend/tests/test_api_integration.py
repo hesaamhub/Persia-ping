@@ -1796,6 +1796,143 @@ async def test_device_limit_enforced_at_login_plan_clamping_and_admin_paths(test
     assert adm_ext.json()["max_devices"] == 2
 
 
+@pytest.mark.asyncio
+async def test_admin_console_phase1_endpoints_and_rbac(test_ctx: dict[str, Any]) -> None:
+    """Verify real admin overview indicators, probed catalog, enriched/manual orders, user controls, and RBAC."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.models import Plan, Subscription, User
+
+    client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
+
+    super_headers, _, _ = await _create_and_login_admin(test_ctx, username="phase1_super", role="super_admin")
+    support_headers, _, _ = await _create_and_login_admin(test_ctx, username="phase1_support", role="support")
+    finance_headers, _, _ = await _create_and_login_admin(test_ctx, username="phase1_finance", role="finance")
+
+    # 1. Seed a trial user and a post-trial free-allowance user
+    u_trial = await _login_via_email(test_ctx, "p1_trial@gmail.com", "device-p1-trial-01")
+    claim = await client.post(
+        "/v1/trial/claim",
+        headers={"Authorization": f"Bearer {u_trial['access_token']}"},
+        json={},
+    )
+    assert claim.status_code == 200
+
+    u_free = await _login_via_email(test_ctx, "p1_free@gmail.com", "device-p1-free-01")
+    u_free_id = u_free["user"]["id"]
+    now = datetime.now(timezone.utc)
+    async with session_factory() as db:
+        db.add(
+            Subscription(
+                user_id=u_free_id,
+                plan_id=None,
+                kind="free",
+                status="active",
+                max_devices=1,
+                data_limit_bytes=100 * 1024 * 1024,
+                group_ids=[1, 6],
+                starts_at=now - timedelta(days=4),
+                expires_at=now + timedelta(days=3650),
+            )
+        )
+        await db.commit()
+        plan = await db.scalar(select(Plan).where(Plan.is_active.is_(True)))
+        assert plan is not None
+        plan_id = plan.id
+
+    # 2. Overview returns real metrics (trial vs free_allowance, today orders/revenue, non-secret gateway)
+    ov = await client.get("/admin/api/overview", headers=super_headers)
+    assert ov.status_code == 200
+    ov_json = ov.json()
+    assert ov_json["metrics"]["trial_users"] >= 1
+    assert ov_json["metrics"]["free_allowance_users"] >= 1
+    assert "today_revenue_toman" in ov_json["metrics"]
+    assert "servers_by_category" in ov_json["metrics"]
+    assert "failed_panel_revocations" in ov_json["metrics"]
+    assert ov_json["gateway"]["provider"] == "tetra98"
+    assert "api_key" not in ov_json["gateway"]
+    assert "webhook_secret" not in ov_json["gateway"]
+
+    # 3. Real probed catalog endpoint returns normalized snapshot
+    cat = await client.get("/admin/api/catalog", headers=super_headers)
+    assert cat.status_code == 200
+    assert "categories" in cat.json() and "circuit" in cat.json()
+
+    # 4. Manual order: support -> 403, finance -> 201 + enriched orders search
+    deny_manual = await client.post(
+        "/admin/api/orders/manual",
+        headers=support_headers,
+        json={"user_id": u_free_id, "plan_id": plan_id, "method": "card_to_card"},
+    )
+    assert deny_manual.status_code == 403
+
+    manual = await client.post(
+        "/admin/api/orders/manual",
+        headers=finance_headers,
+        json={"user_id": u_free_id, "plan_id": plan_id, "method": "card_to_card", "note": "Bank receipt #99"},
+    )
+    assert manual.status_code == 201
+    manual_code = manual.json()["order_code"]
+    assert manual.json()["status"] == "paid"
+    assert manual.json()["user_email"] == "p1_free@gmail.com"
+
+    orders_filtered = await client.get(f"/admin/api/orders?q={manual_code}", headers=finance_headers)
+    assert orders_filtered.status_code == 200
+    assert len(orders_filtered.json()) == 1
+    assert orders_filtered.json()[0]["user_email"] == "p1_free@gmail.com"
+    assert orders_filtered.json()[0]["plan_name_en"] is not None
+
+    # 5. Mark pending order paid: support -> 403, finance -> 200
+    pending_ord = (
+        await client.post(
+            "/v1/orders",
+            headers={"Authorization": f"Bearer {u_trial['access_token']}"},
+            json={"plan_id": plan_id},
+        )
+    ).json()
+    deny_mark = await client.post(
+        f"/admin/api/orders/{pending_ord['id']}/mark-paid",
+        headers=support_headers,
+        json={"method": "manual_verify"},
+    )
+    assert deny_mark.status_code == 403
+
+    marked = await client.post(
+        f"/admin/api/orders/{pending_ord['id']}/mark-paid",
+        headers=finance_headers,
+        json={"method": "manual_verify", "note": "Verified receipt"},
+    )
+    assert marked.status_code == 200
+    assert marked.json()["status"] == "paid"
+
+    # 6. User subscription update & Gaming Group 7 guard + revoke-all devices
+    upd_sub = await client.patch(
+        f"/admin/api/users/{u_free_id}/subscription",
+        headers=support_headers,
+        json={"max_devices": 2, "include_gaming": False},
+    )
+    assert upd_sub.status_code == 200
+    assert upd_sub.json()["group_ids"] == [1, 6]
+
+    rev_all = await client.post(
+        f"/admin/api/users/{u_free_id}/devices/revoke-all",
+        headers=support_headers,
+    )
+    assert rev_all.status_code == 200
+    assert rev_all.json()["revoked_devices"] >= 1
+
+    # 7. Delete user: support/finance -> 403, super_admin -> 204 + PII purged
+    assert (await client.delete(f"/admin/api/users/{u_free_id}", headers=support_headers)).status_code == 403
+    assert (await client.delete(f"/admin/api/users/{u_free_id}", headers=finance_headers)).status_code == 403
+    del_ok = await client.delete(f"/admin/api/users/{u_free_id}", headers=super_headers)
+    assert del_ok.status_code == 204
+    async with session_factory() as db:
+        deleted_u = await db.get(User, u_free_id)
+        assert deleted_u is not None and deleted_u.status == "deleted"
+        assert deleted_u.email.endswith("@deleted.invalid")
+
+
 
 
 

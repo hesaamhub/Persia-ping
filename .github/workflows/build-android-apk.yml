@@ -63,8 +63,19 @@ jobs:
       - name: Run Flutter static analysis (--no-fatal-infos)
         run: flutter analyze --no-fatal-infos
 
-      - name: Run Flutter unit & widget tests
+      - name: Run Flutter unit, widget & 390x844 visual QA tests
+        env:
+          CAPTURE_VISUAL_QA: '1'
         run: flutter test -r expanded
+
+      - name: Upload Flutter 390x844 visual QA screenshots
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: flutter-visual-qa-screenshots
+          path: flutter_app/build/visual-qa/*.png
+          retention-days: 14
+          if-no-files-found: warn
 
   build-libbox:
     name: Build official sing-box libbox.aar (v1.11.15)

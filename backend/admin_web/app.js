@@ -1,1892 +1,2775 @@
+/* Persia Ping Admin Console — strict CSP, zero inline scripts/handlers, memory-only JWT */
 'use strict';
 
-// Access token is strictly kept in JS memory (never written to localStorage/sessionStorage)
-let accessToken = null;
-let currentAdmin = null;
-let currentTab = 'overview';
+(function () {
+  var SVG_NS = 'http://www.w3.org/2000/svg';
 
-const TAB_TITLES = {
-  overview: 'Overview & Launch',
-  users: 'Users & Devices',
-  orders: 'Orders & Billing',
-  plans: 'Plans, Trial & Support',
-  servers: 'Server Fleet',
-  growth: 'Growth & Remote Config',
-  rules: 'Category Rules',
-  security: 'Security & Operators',
-};
-
-const state = {
-  userSearch: '',
-  userStatusFilter: 'all',
-  orderStatusFilter: 'all',
-  serverGroupFilter: 'all',
-  auditSearch: '',
-};
-
-async function api(path, opts = {}) {
-  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-  if (accessToken) {
-    headers['Authorization'] = 'Bearer ' + accessToken;
-  }
-  const res = await fetch('/admin/api' + path, Object.assign({}, opts, { headers }));
-  if (res.status === 204) return null;
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    if (res.status === 401 && accessToken) {
-      handleLogout();
-      toast('Session expired. Please sign in again.', true);
-    }
-    throw new Error(data.detail || ('HTTP ' + res.status));
-  }
-  return data;
-}
-
-function el(tag, text, cls) {
-  const node = document.createElement(tag);
-  if (text !== undefined && text !== null) node.textContent = String(text);
-  if (cls) node.className = cls;
-  return node;
-}
-
-function makeBtn(text, cls, onClick, disabled) {
-  const b = el('button', text, 'btn ' + (cls || 'btn-secondary'));
-  b.type = 'button';
-  if (disabled) b.disabled = true;
-  if (onClick) b.addEventListener('click', onClick);
-  return b;
-}
-
-function makeField(labelText, control) {
-  const wrap = el('div', null, 'field');
-  const lbl = el('label', labelText);
-  wrap.appendChild(lbl);
-  wrap.appendChild(control);
-  return wrap;
-}
-
-function makeInput(type, value, placeholder) {
-  const inp = document.createElement('input');
-  inp.type = type;
-  if (value !== undefined && value !== null) inp.value = String(value);
-  if (placeholder) inp.placeholder = placeholder;
-  return inp;
-}
-
-function makeSelect(options, selected) {
-  const sel = document.createElement('select');
-  options.forEach(([val, label]) => {
-    const opt = document.createElement('option');
-    opt.value = String(val);
-    opt.textContent = label;
-    if (String(val) === String(selected)) opt.selected = true;
-    sel.appendChild(opt);
-  });
-  return sel;
-}
-
-function makeCheckbox(labelText, checked, disabled) {
-  const lbl = el('label', null, 'checkbox-row');
-  const cb = document.createElement('input');
-  cb.type = 'checkbox';
-  cb.checked = Boolean(checked);
-  if (disabled) cb.disabled = true;
-  lbl.appendChild(cb);
-  lbl.appendChild(el('span', labelText));
-  return { wrapper: lbl, input: cb };
-}
-
-function toast(message, isError) {
-  const stack = document.getElementById('toastStack');
-  if (!stack) return;
-  const item = el('div', message, isError ? 'toast toast-error' : 'toast');
-  stack.appendChild(item);
-  setTimeout(() => {
-    item.remove();
-  }, 3600);
-}
-
-function canRole(...allowed) {
-  const role = (currentAdmin && currentAdmin.role) || 'super_admin';
-  if (role === 'super_admin') return true;
-  return allowed.includes(role);
-}
-
-function formatNum(n) {
-  return Number(n || 0).toLocaleString();
-}
-
-function formatDate(iso) {
-  if (!iso) return '-';
-  return String(iso).slice(0, 10);
-}
-
-function formatDateTime(iso) {
-  if (!iso) return '-';
-  return String(iso).replace('T', ' ').slice(0, 16);
-}
-
-function statusClass(status) {
-  if (['active', 'paid', 'online', 'yes'].includes(String(status).toLowerCase())) return 'status-ok';
-  if (['pending', 'maintenance', 'degraded'].includes(String(status).toLowerCase())) return 'status-warn';
-  return 'status-bad';
-}
-
-function downloadCsv(filename, headers, rows) {
-  const escapeCell = (v) => {
-    const s = String(v === undefined || v === null ? '' : v);
-    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-      return '"' + s.replace(/"/g, '""') + '"';
-    }
-    return s;
+  var ICON_PATHS = {
+    grid: [
+      { tag: 'rect', attrs: { x: '3', y: '3', width: '7', height: '7', rx: '1.5' } },
+      { tag: 'rect', attrs: { x: '14', y: '3', width: '7', height: '7', rx: '1.5' } },
+      { tag: 'rect', attrs: { x: '14', y: '14', width: '7', height: '7', rx: '1.5' } },
+      { tag: 'rect', attrs: { x: '3', y: '14', width: '7', height: '7', rx: '1.5' } }
+    ],
+    users: [
+      { tag: 'path', attrs: { d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2' } },
+      { tag: 'circle', attrs: { cx: '9', cy: '7', r: '4' } },
+      { tag: 'path', attrs: { d: 'M22 21v-2a4 4 0 0 0-3-3.87' } },
+      { tag: 'path', attrs: { d: 'M16 3.13a4 4 0 0 1 0 7.75' } }
+    ],
+    'credit-card': [
+      { tag: 'rect', attrs: { x: '2', y: '5', width: '20', height: '14', rx: '2' } },
+      { tag: 'line', attrs: { x1: '2', y1: '10', x2: '22', y2: '10' } }
+    ],
+    sliders: [
+      { tag: 'line', attrs: { x1: '4', y1: '21', x2: '4', y2: '14' } },
+      { tag: 'line', attrs: { x1: '4', y1: '10', x2: '4', y2: '3' } },
+      { tag: 'line', attrs: { x1: '12', y1: '21', x2: '12', y2: '12' } },
+      { tag: 'line', attrs: { x1: '12', y1: '8', x2: '12', y2: '3' } },
+      { tag: 'line', attrs: { x1: '20', y1: '21', x2: '20', y2: '16' } },
+      { tag: 'line', attrs: { x1: '20', y1: '12', x2: '20', y2: '3' } },
+      { tag: 'line', attrs: { x1: '2', y1: '14', x2: '6', y2: '14' } },
+      { tag: 'line', attrs: { x1: '10', y1: '8', x2: '14', y2: '8' } },
+      { tag: 'line', attrs: { x1: '18', y1: '16', x2: '22', y2: '16' } }
+    ],
+    globe: [
+      { tag: 'circle', attrs: { cx: '12', cy: '12', r: '10' } },
+      { tag: 'line', attrs: { x1: '2', y1: '12', x2: '22', y2: '12' } },
+      { tag: 'path', attrs: { d: 'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z' } }
+    ],
+    megaphone: [
+      { tag: 'path', attrs: { d: 'm3 11 18-5v12L3 14v-3z' } },
+      { tag: 'path', attrs: { d: 'M11.6 16.8a3 3 0 1 1-5.8-1.6' } }
+    ],
+    layers: [
+      { tag: 'polygon', attrs: { points: '12 2 2 7 12 12 22 7 12 2' } },
+      { tag: 'polyline', attrs: { points: '2 17 12 22 22 17' } },
+      { tag: 'polyline', attrs: { points: '2 12 12 17 22 12' } }
+    ],
+    shield: [
+      { tag: 'path', attrs: { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' } }
+    ],
+    lock: [
+      { tag: 'rect', attrs: { x: '3', y: '11', width: '18', height: '11', rx: '2', ry: '2' } },
+      { tag: 'path', attrs: { d: 'M7 11V7a5 5 0 0 1 10 0v4' } }
+    ],
+    moon: [
+      { tag: 'path', attrs: { d: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' } }
+    ],
+    sun: [
+      { tag: 'circle', attrs: { cx: '12', cy: '12', r: '4' } },
+      { tag: 'path', attrs: { d: 'M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41' } }
+    ],
+    refresh: [
+      { tag: 'polyline', attrs: { points: '23 4 23 10 17 10' } },
+      { tag: 'path', attrs: { d: 'M20.49 15a9 9 0 1 1-2.12-9.36L23 10' } }
+    ],
+    logout: [
+      { tag: 'path', attrs: { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4' } },
+      { tag: 'polyline', attrs: { points: '16 17 21 12 16 7' } },
+      { tag: 'line', attrs: { x1: '21', y1: '12', x2: '9', y2: '12' } }
+    ],
+    check: [
+      { tag: 'polyline', attrs: { points: '20 6 9 17 4 12' } }
+    ],
+    alert: [
+      { tag: 'circle', attrs: { cx: '12', cy: '12', r: '10' } },
+      { tag: 'line', attrs: { x1: '12', y1: '8', x2: '12', y2: '12' } },
+      { tag: 'line', attrs: { x1: '12', y1: '16', x2: '12.01', y2: '16' } }
+    ],
+    activity: [
+      { tag: 'polyline', attrs: { points: '22 12 18 12 15 21 9 3 6 12 2 12' } }
+    ],
+    send: [
+      { tag: 'line', attrs: { x1: '22', y1: '2', x2: '11', y2: '13' } },
+      { tag: 'polygon', attrs: { points: '22 2 15 22 11 13 2 9 22 2' } }
+    ],
+    server: [
+      { tag: 'rect', attrs: { x: '2', y: '2', width: '20', height: '8', rx: '2' } },
+      { tag: 'rect', attrs: { x: '2', y: '14', width: '20', height: '8', rx: '2' } },
+      { tag: 'line', attrs: { x1: '6', y1: '6', x2: '6.01', y2: '6' } },
+      { tag: 'line', attrs: { x1: '6', y1: '18', x2: '6.01', y2: '18' } }
+    ],
+    user: [
+      { tag: 'path', attrs: { d: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2' } },
+      { tag: 'circle', attrs: { cx: '12', cy: '7', r: '4' } }
+    ],
+    trash: [
+      { tag: 'polyline', attrs: { points: '3 6 5 6 21 6' } },
+      { tag: 'path', attrs: { d: 'M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2' } }
+    ]
   };
-  const lines = [headers.map(escapeCell).join(',')];
-  rows.forEach((r) => lines.push(r.map(escapeCell).join(',')));
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-}
 
-function openModal(title, renderBodyFn) {
-  document.getElementById('modalTitle').textContent = title;
-  const body = document.getElementById('modalBody');
-  body.textContent = '';
-  renderBodyFn(body);
-  document.getElementById('modalOverlay').classList.remove('hidden');
-}
+  var TAB_TITLES = {
+    overview: 'Overview',
+    users: 'Users & Devices',
+    orders: 'Orders & Billing',
+    plans: 'Plans, Trial & Support',
+    servers: 'Upstream Catalog',
+    growth: 'Promos & Broadcast',
+    rules: 'Category Rules',
+    security: 'RBAC & Security'
+  };
 
-function closeModal() {
-  document.getElementById('modalOverlay').classList.add('hidden');
-}
+  /* -------------------- Pure Formatters & Helpers -------------------- */
 
-function setMobileDrawer(open) {
-  const sidebar = document.getElementById('sidebar');
-  const backdrop = document.getElementById('sidebarBackdrop');
-  if (open) {
-    sidebar.classList.add('open');
-    backdrop.classList.remove('hidden');
-  } else {
-    sidebar.classList.remove('open');
-    backdrop.classList.add('hidden');
-  }
-}
-
-function syncNavState(tab) {
-  document.querySelectorAll('#sidebarNav .nav-item').forEach((btn) => {
-    if (btn.dataset.tab === tab) {
-      btn.classList.add('active');
-    } else {
-      btn.classList.remove('active');
+  function formatApiError(data, statusCode, fallbackMessage) {
+    if (data && typeof data === 'object') {
+      var detail = data.detail !== undefined ? data.detail : data.message;
+      if (typeof detail === 'string' && detail.trim()) {
+        return detail.trim();
+      }
+      if (Array.isArray(detail) && detail.length > 0) {
+        var parts = detail.map(function (item) {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') {
+            var loc = Array.isArray(item.loc)
+              ? item.loc.filter(function (part) { return part !== 'body'; }).join('.')
+              : '';
+            var msg = typeof item.msg === 'string' ? item.msg : JSON.stringify(item);
+            return loc ? loc + ': ' + msg : msg;
+          }
+          return String(item);
+        }).filter(Boolean);
+        if (parts.length > 0) {
+          return parts.join('; ');
+        }
+      }
+      if (detail && typeof detail === 'object') {
+        if (typeof detail.message === 'string' && detail.message.trim()) {
+          return detail.message.trim();
+        }
+        try {
+          return JSON.stringify(detail);
+        } catch (_e) {
+          /* fall through */
+        }
+      }
     }
-  });
-  document.getElementById('activeSectionTitle').textContent = TAB_TITLES[tab] || tab;
-}
-
-function applyTheme(dark) {
-  const root = document.documentElement;
-  const btn = document.getElementById('themeToggleBtn');
-  if (dark) {
-    root.classList.add('dark');
-    if (btn) btn.textContent = 'Light';
-  } else {
-    root.classList.remove('dark');
-    if (btn) btn.textContent = 'Dark';
+    if (typeof data === 'string' && data.trim()) {
+      return data.trim();
+    }
+    if (fallbackMessage && typeof fallbackMessage === 'string' && fallbackMessage !== '[object Object]') {
+      return fallbackMessage;
+    }
+    return statusCode ? 'Request failed (HTTP ' + statusCode + ')' : 'Unexpected request error';
   }
-  try {
-    localStorage.setItem('persiaping_admin_theme', dark ? 'dark' : 'light');
-  } catch (_) {
-    // Ignore storage unavailability
+
+  function formatToman(amount) {
+    var num = Number(amount);
+    if (!Number.isFinite(num)) return '0 T';
+    return Math.round(num).toLocaleString('en-US') + ' T';
   }
-}
 
-/* ==================== TAB 1: OVERVIEW & LAUNCH ==================== */
-async function renderOverview(box) {
-  const data = await api('/overview');
-  const m = data.metrics;
-  const r = data.readiness;
-  const readyPct = Math.round((r.score / Math.max(1, r.total)) * 100);
+  function formatRoleLabel(role) {
+    var map = {
+      super_admin: 'Super Admin',
+      operations: 'Operations',
+      finance: 'Finance',
+      support: 'Support'
+    };
+    return map[role] || String(role || 'Operator');
+  }
 
-  box.textContent = '';
-
-  const kpiGrid = el('div', null, 'kpi-grid');
-  const kpis = [
-    {
-      label: 'Paid Revenue (Toman)',
-      value: formatNum(m.total_paid_revenue_toman) + ' T',
-      sub: m.paid_orders + ' settled · ' + m.pending_orders + ' pending',
-      tab: 'orders',
-    },
-    {
-      label: 'Active Subscribers',
-      value: String(m.active_users),
-      sub: m.paid_users + ' paid · ' + m.trial_users + ' trial · ' + m.conversion_rate_pct + '% conv.',
-      tab: 'users',
-    },
-    {
-      label: 'Server Fleet Online',
-      value: m.online_nodes + ' / ' + m.total_nodes,
-      sub: formatNum(m.total_active_tunnels) + ' tunnels · circuit ' + m.upstream_circuit,
-      tab: 'servers',
-    },
-    {
-      label: 'Active Promo Codes',
-      value: String(m.active_promos),
-      sub: m.blocked_users + ' blocked accounts · ' + m.active_plans + ' active plans',
-      tab: 'growth',
-    },
-  ];
-  kpis.forEach((k) => {
-    const card = el('button', null, 'kpi-card');
-    card.type = 'button';
-    card.appendChild(el('span', k.label, 'kpi-label'));
-    card.appendChild(el('span', k.value, 'kpi-value'));
-    card.appendChild(el('span', k.sub, 'kpi-sub'));
-    card.addEventListener('click', () => loadTab(k.tab));
-    kpiGrid.appendChild(card);
-  });
-  box.appendChild(kpiGrid);
-
-  const mainGrid = el('div', null, 'grid-3-2');
-
-  // Pre-launch readiness checklist
-  const checkCard = el('section', null, 'card');
-  const checkHeader = el('div', null, 'card-header');
-  const hLeft = el('div');
-  hLeft.appendChild(el('h2', 'Pre-Launch Readiness Checklist', 'card-title'));
-  hLeft.appendChild(el('p', 'Live checks against your database, billing settings, server fleet, and 2FA status.', 'card-subtitle'));
-  checkHeader.appendChild(hLeft);
-  const scoreEl = el(
-    'span',
-    r.score + ' / ' + r.total + ' Ready (' + readyPct + '%)',
-    r.score === r.total ? 'status-ok tabular' : 'status-warn tabular'
-  );
-  checkHeader.appendChild(scoreEl);
-  checkCard.appendChild(checkHeader);
-
-  const track = el('div', null, 'progress-track');
-  const fill = el('div', null, r.score === r.total ? 'progress-fill complete' : 'progress-fill');
-  fill.style.width = readyPct + '%';
-  track.appendChild(fill);
-  checkCard.appendChild(track);
-
-  const list = el('div', null, 'check-list');
-  r.checks.forEach((item) => {
-    const row = el('div', null, 'check-row');
-    const info = el('div');
-    const titleRow = el('div', null, 'row-gap');
-    titleRow.appendChild(el('span', item.passed ? 'PASS' : 'TODO', item.passed ? 'status-ok mono' : 'status-warn mono'));
-    titleRow.appendChild(el('span', item.title, 'check-title'));
-    info.appendChild(titleRow);
-    info.appendChild(el('div', item.detail, 'check-detail'));
-    row.appendChild(info);
-    row.appendChild(makeBtn(item.passed ? 'Inspect' : 'Configure', 'btn-secondary btn-sm', () => loadTab(item.target_tab)));
-    list.appendChild(row);
-  });
-  checkCard.appendChild(list);
-  mainGrid.appendChild(checkCard);
-
-  // Recent Audit Activity
-  const auditCard = el('section', null, 'card');
-  const auditHeader = el('div', null, 'card-header');
-  auditHeader.appendChild(el('h2', 'Recent Activity', 'card-title'));
-  auditHeader.appendChild(makeBtn('View All', 'btn-secondary btn-sm', () => loadTab('security')));
-  auditCard.appendChild(auditHeader);
-
-  if (!data.recent_logs.length) {
-    auditCard.appendChild(el('p', 'No audit events recorded yet.', 'muted'));
-  } else {
-    const logList = el('div', null, 'check-list');
-    data.recent_logs.forEach((l) => {
-      const row = el('div', null, 'check-row');
-      const left = el('div');
-      left.appendChild(el('div', l.action, 'check-title mono'));
-      left.appendChild(el('div', l.actor_type + ' · ' + (l.target_type || '-') + ' · ' + formatDateTime(l.created_at), 'check-detail'));
-      row.appendChild(left);
-      logList.appendChild(row);
+  function formatDateTime(iso) {
+    if (!iso) return 'Never';
+    var d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString('en-US', {
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
     });
-    auditCard.appendChild(logList);
   }
-  mainGrid.appendChild(auditCard);
 
-  box.appendChild(mainGrid);
-}
+  function buildCsvCell(value) {
+    var s = value === null || value === undefined ? '' : String(value);
+    if (/^[=+\-@\t\r]/.test(s)) {
+      s = "'" + s;
+    }
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
 
-/* ==================== TAB 2: USERS & DEVICES ==================== */
-async function openDevicesModal(user) {
-  openModal('Devices — ' + user.email, (body) => {
-    body.appendChild(el('p', 'Loading bound devices...', 'muted'));
-  });
-  try {
-    const devices = await api('/users/' + user.id + '/devices');
-    const body = document.getElementById('modalBody');
-    body.textContent = '';
-    if (!devices.length) {
-      body.appendChild(el('p', 'No devices bound to this account yet.', 'muted'));
+  function containsIranFlag(text) {
+    if (!text) return false;
+    return String(text).indexOf('\uD83C\uDDEE\uD83C\uDDF7') !== -1;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      formatApiError: formatApiError,
+      formatToman: formatToman,
+      formatRoleLabel: formatRoleLabel,
+      formatDateTime: formatDateTime,
+      buildCsvCell: buildCsvCell,
+      containsIranFlag: containsIranFlag
+    };
+    if (typeof document === 'undefined') {
       return;
     }
-    const wrap = el('div', null, 'table-wrap');
-    const table = document.createElement('table');
-    const thead = document.createElement('thead');
-    const hr = document.createElement('tr');
-    ['Device', 'Platform', 'Slot', 'Status', 'Last Seen', 'Action'].forEach((h) => hr.appendChild(el('th', h)));
-    thead.appendChild(hr);
-    table.appendChild(thead);
-    const tbody = document.createElement('tbody');
-    const canEdit = canRole('operations', 'support');
-    devices.forEach((d) => {
-      const tr = document.createElement('tr');
-      tr.appendChild(el('td', d.device_label));
-      tr.appendChild(el('td', d.platform));
-      tr.appendChild(el('td', d.slot_index !== null ? '#' + d.slot_index : '-', 'mono'));
-      tr.appendChild(el('td', d.is_revoked ? 'revoked' : 'active', d.is_revoked ? 'status-bad' : 'status-ok'));
-      tr.appendChild(el('td', formatDateTime(d.last_seen_at), 'mono'));
-      const act = document.createElement('td');
-      if (!d.is_revoked) {
-        act.appendChild(
-          makeBtn(
-            'Revoke',
-            'btn-danger btn-sm',
-            async () => {
-              try {
-                await api('/users/' + user.id + '/devices/' + d.id, { method: 'DELETE' });
-                toast('Device revoked.');
-                await openDevicesModal(user);
-                await loadTab('users');
-              } catch (err) {
-                toast(err.message, true);
-              }
-            },
-            !canEdit
-          )
-        );
-      } else {
-        act.appendChild(el('span', 'Revoked', 'muted'));
-      }
-      tr.appendChild(act);
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-    body.appendChild(wrap);
-  } catch (err) {
-    const body = document.getElementById('modalBody');
-    body.textContent = '';
-    body.appendChild(el('div', err.message, 'error-banner'));
   }
-}
 
-async function renderUsers(box) {
-  const qs = state.userSearch ? '?q=' + encodeURIComponent(state.userSearch) + '&limit=200' : '?limit=200';
-  const users = await api('/users' + qs);
-  const filtered = users.filter((u) => state.userStatusFilter === 'all' || u.status === state.userStatusFilter);
-  const canEdit = canRole('operations', 'support');
+  /* -------------------- DOM & SVG Builders (Safe, No innerHTML) -------------------- */
 
-  box.textContent = '';
-
-  // Toolbar + Manual Provisioning Form
-  const toolbarCard = el('section', null, 'card stack-md');
-  const topRow = el('div', null, 'row-between');
-  const filterGroup = el('div', null, 'row-gap');
-
-  const searchInp = makeInput('search', state.userSearch, 'Search email...');
-  searchInp.style.width = '240px';
-  const searchBtn = makeBtn('Search', 'btn-secondary', () => {
-    state.userSearch = searchInp.value.trim();
-    loadTab('users');
-  });
-  searchInp.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      state.userSearch = searchInp.value.trim();
-      loadTab('users');
-    }
-  });
-
-  const seg = el('div', null, 'segmented');
-  [
-    ['all', 'All (' + users.length + ')'],
-    ['active', 'Active'],
-    ['blocked', 'Blocked'],
-  ].forEach(([val, label]) => {
-    const b = el('button', label, state.userStatusFilter === val ? 'active' : '');
-    b.type = 'button';
-    b.addEventListener('click', () => {
-      state.userStatusFilter = val;
-      loadTab('users');
+  function createIconSvg(name) {
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    var shapes = ICON_PATHS[name] || ICON_PATHS.shield;
+    shapes.forEach(function (shape) {
+      var node = document.createElementNS(SVG_NS, shape.tag);
+      Object.keys(shape.attrs).forEach(function (k) {
+        node.setAttribute(k, shape.attrs[k]);
+      });
+      svg.appendChild(node);
     });
-    seg.appendChild(b);
-  });
+    return svg;
+  }
 
-  filterGroup.appendChild(searchInp);
-  filterGroup.appendChild(searchBtn);
-  filterGroup.appendChild(seg);
-  topRow.appendChild(filterGroup);
+  function hydrateStaticIcons(root) {
+    var nodes = (root || document).querySelectorAll('[data-icon]');
+    nodes.forEach(function (holder) {
+      var iconName = holder.getAttribute('data-icon');
+      clearNode(holder);
+      holder.appendChild(createIconSvg(iconName));
+    });
+  }
 
-  const actionsGroup = el('div', null, 'row-gap');
-  const toggleCreateBtn = makeBtn('Add User', 'btn-primary', null, !canEdit);
-  const exportBtn = makeBtn('Export CSV', 'btn-secondary', () => {
-    downloadCsv(
-      'persiaping-users.csv',
-      ['ID', 'Email', 'Status', 'Devices', 'Plan Kind', 'Expires At', 'Risk Score', 'Created At'],
-      filtered.map((u) => [
+  function clearNode(node) {
+    while (node && node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function el(tag, props, children) {
+    var node = document.createElement(tag);
+    if (props) {
+      Object.keys(props).forEach(function (key) {
+        var val = props[key];
+        if (val === undefined || val === null || val === false) return;
+        if (key === 'className') {
+          node.className = val;
+        } else if (key === 'text') {
+          node.textContent = String(val);
+        } else if (key === 'dataset') {
+          Object.keys(val).forEach(function (dk) {
+            node.dataset[dk] = String(val[dk]);
+          });
+        } else if (key.indexOf('on') === 0 && typeof val === 'function') {
+          node.addEventListener(key.slice(2).toLowerCase(), val);
+        } else if (key === 'checked' || key === 'disabled' || key === 'required' || key === 'selected') {
+          node[key] = Boolean(val);
+        } else if (key === 'value') {
+          node.value = String(val);
+        } else {
+          node.setAttribute(key, String(val));
+        }
+      });
+    }
+    if (children !== undefined && children !== null) {
+      var list = Array.isArray(children) ? children : [children];
+      list.forEach(function (child) {
+        if (child === undefined || child === null || child === false) return;
+        if (typeof child === 'string' || typeof child === 'number') {
+          node.appendChild(document.createTextNode(String(child)));
+        } else {
+          node.appendChild(child);
+        }
+      });
+    }
+    return node;
+  }
+
+  function emptyStateBox(text) {
+    return el('div', { className: 'empty-state', text: text || 'No data yet' });
+  }
+
+  function badgeEl(text, variant) {
+    return el('span', { className: 'badge badge-' + (variant || 'neutral'), text: text });
+  }
+
+  function iconWell(iconName, colorClass) {
+    return el('div', { className: 'icon-well ' + (colorClass || 'well-blue') }, createIconSvg(iconName));
+  }
+
+  /* -------------------- Application State (JWT strictly in memory) -------------------- */
+
+  var state = {
+    token: null,
+    admin: null,
+    activeTab: 'overview',
+    overviewCache: null,
+    usersFilter: 'all',
+    usersQuery: '',
+    usersShowAdd: false,
+    ordersStatus: '',
+    ordersQuery: '',
+    ordersShowManual: false,
+    plansShowAdd: false,
+    catalogCategory: 'all',
+    promosShowAdd: false,
+    normalizerAudience: 'paid',
+    normalizerSamples: [
+      { tag: '🇩🇪 Germany Frankfurt #1 [Vless]', group_id: 1, type: 'vless' },
+      { tag: '🇳🇱 Netherlands Direct Gaming', group_id: 7, type: 'vless' },
+      { tag: '🇮🇷 Iran Gateway #1', group_id: 6, type: 'vless' },
+      { tag: '🇩🇪🇳🇱 Compound Disruption Node', group_id: 1, type: 'vless' }
+    ],
+    normalizerResult: null,
+    auditQuery: '',
+    theme: 'light'
+  };
+
+  function hasRole() {
+    var role = state.admin && state.admin.role ? state.admin.role : '';
+    if (role === 'super_admin') return true;
+    for (var i = 0; i < arguments.length; i++) {
+      if (role === arguments[i]) return true;
+    }
+    return false;
+  }
+
+  /* -------------------- Toast & Error Handling -------------------- */
+
+  function showToast(message, type) {
+    var stack = document.getElementById('toastStack');
+    if (!stack) return;
+    var safeMsg = typeof message === 'string' && message !== '[object Object]' ? message : 'Operation updated';
+    var toast = el('div', { className: 'toast ' + (type === 'err' ? 'err' : 'ok') }, [
+      el('span', { className: 'btn-icon' }, createIconSvg(type === 'err' ? 'alert' : 'check')),
+      el('span', { text: safeMsg })
+    ]);
+    stack.appendChild(toast);
+    window.setTimeout(function () {
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    }, 4200);
+  }
+
+  function showLoginError(msg) {
+    var box = document.getElementById('loginErr');
+    if (!box) return;
+    if (!msg) {
+      box.classList.add('hidden');
+      box.textContent = '';
+      return;
+    }
+    box.textContent = msg;
+    box.classList.remove('hidden');
+  }
+
+  /* -------------------- API Client -------------------- */
+
+  async function api(path, options) {
+    var opts = options || {};
+    var headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (state.token) {
+      headers.Authorization = 'Bearer ' + state.token;
+    }
+
+    var res;
+    try {
+      res = await fetch('/admin/api' + path, {
+        method: opts.method || 'GET',
+        headers: headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
+      });
+    } catch (_networkErr) {
+      throw new Error('Cannot reach backend API. Check your network connection.');
+    }
+
+    if (res.status === 204) {
+      return null;
+    }
+
+    var text = await res.text();
+    var parsed = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch (_jsonErr) {
+        parsed = text;
+      }
+    }
+
+    if (res.status === 401 && state.token && path !== '/auth/login' && path !== '/auth/totp/confirm') {
+      logout('Your admin session expired. Please sign in again.');
+      throw new Error(formatApiError(parsed, 401, 'Session expired'));
+    }
+
+    if (!res.ok) {
+      throw new Error(formatApiError(parsed, res.status));
+    }
+
+    return parsed;
+  }
+
+  /* -------------------- Theme -------------------- */
+
+  function applyTheme(nextTheme) {
+    state.theme = nextTheme === 'dark' ? 'dark' : 'light';
+    document.documentElement.classList.toggle('dark', state.theme === 'dark');
+    try {
+      window.localStorage.setItem('pp_admin_theme', state.theme);
+    } catch (_e) {
+      /* ignore storage errors */
+    }
+    var labels = document.querySelectorAll('.theme-label');
+    labels.forEach(function (lbl) {
+      lbl.textContent = state.theme === 'dark' ? 'Light' : 'Dark';
+    });
+    ['themeToggleBtn', 'loginThemeToggleBtn'].forEach(function (id) {
+      var btn = document.getElementById(id);
+      if (!btn) return;
+      var holder = btn.querySelector('.btn-icon');
+      if (holder) {
+        clearNode(holder);
+        holder.appendChild(createIconSvg(state.theme === 'dark' ? 'sun' : 'moon'));
+      }
+    });
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  /* -------------------- Modal -------------------- */
+
+  function openModal(config) {
+    var overlay = document.getElementById('modalOverlay');
+    var titleEl = document.getElementById('modalTitle');
+    var subEl = document.getElementById('modalSubtitle');
+    var iconEl = document.getElementById('modalIconWell');
+    var bodyEl = document.getElementById('modalBody');
+    if (!overlay || !bodyEl) return;
+
+    titleEl.textContent = config.title || 'Details';
+    if (config.subtitle) {
+      subEl.textContent = config.subtitle;
+      subEl.classList.remove('hidden');
+    } else {
+      subEl.textContent = '';
+      subEl.classList.add('hidden');
+    }
+    iconEl.className = 'icon-well ' + (config.iconColor || 'well-blue');
+    clearNode(iconEl);
+    iconEl.appendChild(createIconSvg(config.icon || 'user'));
+
+    clearNode(bodyEl);
+    if (config.content) {
+      bodyEl.appendChild(config.content);
+    }
+    overlay.classList.remove('hidden');
+  }
+
+  function closeModal() {
+    var overlay = document.getElementById('modalOverlay');
+    if (overlay) overlay.classList.add('hidden');
+  }
+
+  /* -------------------- Auth & Session -------------------- */
+
+  function enterConsole(adminInfo) {
+    state.admin = adminInfo;
+    document.getElementById('loginView').classList.add('hidden');
+    document.getElementById('appView').classList.remove('hidden');
+    document.getElementById('operatorName').textContent = adminInfo.username || 'Operator';
+    var roleText = 'Role: ' + formatRoleLabel(adminInfo.role);
+    document.getElementById('operatorRole').textContent = roleText;
+    document.getElementById('operatorRoleSidebar').textContent = roleText;
+    showLoginError('');
+    switchTab('overview');
+  }
+
+  function logout(reason) {
+    state.token = null;
+    state.admin = null;
+    state.overviewCache = null;
+    closeModal();
+    document.getElementById('appView').classList.add('hidden');
+    document.getElementById('loginView').classList.remove('hidden');
+    document.getElementById('totpSetupBox').classList.add('hidden');
+    var pw = document.getElementById('p');
+    var totp = document.getElementById('totp');
+    if (pw) pw.value = '';
+    if (totp) totp.value = '';
+    if (reason) showLoginError(reason);
+  }
+
+  async function handleLoginSubmit(ev) {
+    ev.preventDefault();
+    showLoginError('');
+    var u = document.getElementById('u').value.trim();
+    var p = document.getElementById('p').value;
+    var rawCode = document.getElementById('totp').value.trim();
+    if (!u || !p) {
+      showLoginError('Enter both username and password.');
+      return;
+    }
+    var payload = { username: u, password: p };
+    if (rawCode) {
+      if (/^\d{6}$/.test(rawCode)) {
+        payload.totp_code = rawCode;
+      } else {
+        payload.backup_code = rawCode;
+      }
+    }
+    var btn = document.getElementById('loginSubmitBtn');
+    btn.disabled = true;
+    try {
+      var res = await api('/auth/login', { method: 'POST', body: payload });
+      if (res && res.totp_setup_required) {
+        document.getElementById('totpUri').textContent = res.totp_uri || '';
+        document.getElementById('totpSetupBox').classList.remove('hidden');
+        showToast('Scan or copy the 2FA URI, then confirm with a 6-digit code.', 'ok');
+        return;
+      }
+      if (res && res.access_token) {
+        state.token = res.access_token;
+        var me = res.admin || (await api('/me'));
+        enterConsole(me);
+      }
+    } catch (err) {
+      showLoginError(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function handleConfirmTotp() {
+    showLoginError('');
+    var u = document.getElementById('u').value.trim();
+    var p = document.getElementById('p').value;
+    var code = document.getElementById('totp').value.trim();
+    if (!/^\d{6}$/.test(code)) {
+      showLoginError('Enter the 6-digit code from your authenticator app to confirm enrollment.');
+      return;
+    }
+    try {
+      var res = await api('/auth/totp/confirm', {
+        method: 'POST',
+        body: { username: u, password: p, totp_code: code }
+      });
+      state.token = res.access_token;
+      var me = res.admin || (await api('/me'));
+      enterConsole(me);
+      if (Array.isArray(res.backup_codes) && res.backup_codes.length > 0) {
+        openBackupCodesModal(res.backup_codes);
+      }
+    } catch (err) {
+      showLoginError(err.message);
+    }
+  }
+
+  function openBackupCodesModal(codes) {
+    var content = el('div', { className: 'stack-md' }, [
+      el('p', {
+        className: 'muted-sm',
+        text: 'Save these one-time recovery codes in a password manager now. They will not be shown again.'
+      }),
+      el(
+        'div',
+        { className: 'backup-codes-grid' },
+        codes.map(function (c) {
+          return el('div', { className: 'backup-code-chip', text: c });
+        })
+      ),
+      el('div', { className: 'modal-footer' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary',
+          text: 'Copy All Codes',
+          onClick: function () {
+            if (navigator.clipboard) {
+              navigator.clipboard.writeText(codes.join('\n')).then(function () {
+                showToast('Backup codes copied to clipboard', 'ok');
+              });
+            }
+          }
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-dark',
+          text: 'I Saved These Codes',
+          onClick: closeModal
+        })
+      ])
+    ]);
+    openModal({
+      title: 'One-Time 2FA Backup Codes',
+      subtitle: 'Store offline for emergency operator recovery',
+      icon: 'shield',
+      iconColor: 'well-emerald',
+      content: content
+    });
+  }
+
+  /* -------------------- Live Status Strip (Real Data Only) -------------------- */
+
+  function updateLiveStrip(overview) {
+    state.overviewCache = overview;
+    var strip = document.getElementById('liveStatusStrip');
+    var pendingBadge = document.getElementById('pendingOrdersBadge');
+    if (!overview || !overview.metrics) return;
+    var m = overview.metrics;
+
+    if (pendingBadge) {
+      var pend = Number(m.pending_orders || 0);
+      pendingBadge.textContent = String(pend);
+      pendingBadge.classList.toggle('hidden', pend <= 0);
+    }
+
+    if (!strip) return;
+    clearNode(strip);
+
+    var panelLabel = 'Not probed';
+    var panelCls = 'strip-warn';
+    if (!m.panel_configured) {
+      panelLabel = 'Not configured';
+      panelCls = 'strip-err';
+    } else if (m.panel_reachable === true) {
+      panelLabel = 'Reachable';
+      panelCls = 'strip-ok';
+    } else if (m.panel_reachable === false) {
+      panelLabel = 'Degraded (' + (m.upstream_circuit || 'open') + ')';
+      panelCls = 'strip-err';
+    }
+
+    strip.appendChild(el('span', null, [
+      'Today: ',
+      el('strong', { text: formatToman(m.today_revenue_toman || 0) })
+    ]));
+    strip.appendChild(el('span', { text: '·' }));
+    strip.appendChild(el('span', null, [
+      'Panel API: ',
+      el('span', { className: panelCls, text: panelLabel })
+    ]));
+    strip.appendChild(el('span', { text: '·' }));
+    strip.appendChild(el('span', null, [
+      'Catalog: ',
+      el('strong', { text: String(m.probed_servers_total || 0) + ' servers' })
+    ]));
+  }
+
+  /* -------------------- Navigation & Tab Loader -------------------- */
+
+  function switchTab(tabName) {
+    if (!TAB_TITLES[tabName]) tabName = 'overview';
+    state.activeTab = tabName;
+    document.querySelectorAll('#sidebarNav .nav-item').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-tab') === tabName);
+    });
+    var title = TAB_TITLES[tabName];
+    document.getElementById('activeSectionTitle').textContent = title;
+    document.getElementById('sectionHeading').textContent = title;
+    renderActiveTab();
+  }
+
+  async function renderActiveTab() {
+    var root = document.getElementById('tabContent');
+    clearNode(root);
+    root.appendChild(el('div', { className: 'loading-state', text: 'Loading live data...' }));
+    try {
+      if (state.activeTab === 'overview') await renderOverview(root);
+      else if (state.activeTab === 'users') await renderUsers(root);
+      else if (state.activeTab === 'orders') await renderOrders(root);
+      else if (state.activeTab === 'plans') await renderPlans(root);
+      else if (state.activeTab === 'servers') await renderCatalog(root);
+      else if (state.activeTab === 'growth') await renderGrowth(root);
+      else if (state.activeTab === 'rules') await renderRules(root);
+      else if (state.activeTab === 'security') await renderSecurity(root);
+    } catch (err) {
+      clearNode(root);
+      root.appendChild(el('div', { className: 'card stack-md' }, [
+        el('div', { className: 'error-banner', text: err.message }),
+        el('div', null, [
+          el('button', { type: 'button', className: 'btn btn-secondary', text: 'Retry', onClick: renderActiveTab })
+        ])
+      ]));
+    }
+  }
+
+  /* -------------------- TAB 1: Overview (Real Telemetry Only) -------------------- */
+
+  async function renderOverview(root) {
+    var data = await api('/overview');
+    updateLiveStrip(data);
+    clearNode(root);
+
+    var m = data.metrics || {};
+    var gw = data.gateway || {};
+    var pol = data.policy || {};
+    var logs = Array.isArray(data.recent_logs) ? data.recent_logs : [];
+
+    var panelStatusText = !m.panel_configured
+      ? 'Not Configured'
+      : m.panel_reachable === true
+      ? 'Reachable'
+      : m.panel_reachable === false
+      ? 'Unreachable'
+      : 'Awaiting Probe';
+
+    var panelWell = !m.panel_configured || m.panel_reachable === false
+      ? 'well-danger'
+      : m.panel_reachable === true
+      ? 'well-emerald'
+      : 'well-amber';
+
+    var cats = Array.isArray(m.servers_by_category) ? m.servers_by_category : [];
+    var catSummary = cats.length > 0
+      ? cats.map(function (c) { return (c.name_en || c.slug) + ': ' + c.count; }).join(' · ')
+      : 'No data yet';
+
+    var kpiGrid = el('div', { className: 'kpi-grid' }, [
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-top' }, [
+          el('span', { className: 'kpi-label', text: "Today's Orders & Revenue" }),
+          iconWell('credit-card', 'well-blue')
+        ]),
+        el('div', { className: 'kpi-value', text: formatToman(m.today_revenue_toman || 0) }),
+        el('div', {
+          className: 'kpi-sub',
+          text: (m.today_paid_orders || 0) + ' paid / ' + (m.today_orders || 0) + ' today · ' + formatToman(m.total_paid_revenue_toman || 0) + ' total'
+        })
+      ]),
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-top' }, [
+          el('span', { className: 'kpi-label', text: 'Active Users & Allowances' }),
+          iconWell('users', 'well-emerald')
+        ]),
+        el('div', { className: 'kpi-value', text: String((m.paid_users || 0) + (m.trial_users || 0) + (m.free_allowance_users || 0)) }),
+        el('div', {
+          className: 'kpi-sub',
+          text: (m.paid_users || 0) + ' paid · ' + (m.trial_users || 0) + ' trial · ' + (m.free_allowance_users || 0) + ' free allowance'
+        })
+      ]),
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-top' }, [
+          el('span', { className: 'kpi-label', text: 'Upstream Panel API' }),
+          iconWell('globe', panelWell)
+        ]),
+        el('div', { className: 'kpi-value', text: panelStatusText }),
+        el('div', {
+          className: 'kpi-sub',
+          text: 'Circuit: ' + (m.upstream_circuit || 'closed') + ' · Last probe: ' + formatDateTime(m.last_probe_at)
+        })
+      ]),
+      el('div', { className: 'kpi-card' }, [
+        el('div', { className: 'kpi-top' }, [
+          el('span', { className: 'kpi-label', text: 'Servers by Category' }),
+          iconWell('server', 'well-purple')
+        ]),
+        el('div', { className: 'kpi-value', text: String(m.probed_servers_total || 0) }),
+        el('div', { className: 'kpi-sub', text: catSummary })
+      ])
+    ]);
+
+    var statusRows = [
+      {
+        ok: Boolean(m.panel_configured && m.panel_reachable !== false),
+        warn: Boolean(m.panel_configured && m.panel_reachable === null),
+        title: 'Upstream Reseller Panel & Catalog Probe',
+        detail: m.panel_configured
+          ? 'Circuit ' + (m.upstream_circuit || 'closed') + ' · Last refresh: ' + formatDateTime(m.last_probe_at) + ' · ' + (m.probed_servers_total || 0) + ' server(s)'
+          : 'PANEL_BASE_URL is not configured on backend',
+        actionLabel: hasRole('operations') ? 'Probe Now' : 'View',
+        onAction: async function () {
+          if (!hasRole('operations')) {
+            switchTab('servers');
+            return;
+          }
+          try {
+            var p = await api('/servers/probe', { method: 'POST' });
+            showToast('Probe completed: ' + (p.probed_servers || 0) + ' server(s) (' + p.status + ')', 'ok');
+            renderActiveTab();
+          } catch (err) {
+            showToast(err.message, 'err');
+          }
+        }
+      },
+      {
+        ok: Number(m.failed_panel_revocations || 0) === 0,
+        warn: false,
+        title: 'Failed Upstream Panel Revocations',
+        detail: Number(m.failed_panel_revocations || 0) === 0
+          ? 'No pending failed revocations'
+          : m.failed_panel_revocations + ' disabled panel slot(s) waiting for revocation retry',
+        actionLabel: Number(m.failed_panel_revocations || 0) > 0 && hasRole('operations') ? 'Retry Queue' : 'Catalog',
+        onAction: async function () {
+          if (Number(m.failed_panel_revocations || 0) > 0 && hasRole('operations')) {
+            try {
+              var r = await api('/panel/retry-revocations', { method: 'POST' });
+              showToast('Retried ' + r.attempted + ' revocation(s): ' + r.succeeded + ' succeeded', 'ok');
+              renderActiveTab();
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          } else {
+            switchTab('servers');
+          }
+        }
+      },
+      {
+        ok: Boolean(pol.trial_gaming_excluded !== false),
+        warn: false,
+        title: 'Trial & Free Allowance Policy (Gaming Excluded)',
+        detail: (pol.trial_days || 3) + ' days @ ' + (pol.trial_daily_mb || 1024) + ' MiB/day, then ' + (pol.post_trial_daily_mb || 100) + ' MiB/day free · Groups [1, 6] only',
+        actionLabel: 'Edit',
+        onAction: function () { switchTab('plans'); }
+      },
+      {
+        ok: Boolean(gw.configured && gw.webhook_configured),
+        warn: Boolean(gw.configured && !gw.webhook_configured),
+        title: 'Tetra98 Payment Gateway (' + String(gw.mode || 'live').toUpperCase() + ')',
+        detail: (gw.configured ? 'API key configured' : 'API key missing') + ' · ' + (gw.webhook_configured ? 'HMAC webhook secret set' : 'Webhook secret missing'),
+        actionLabel: 'Orders',
+        onAction: function () { switchTab('orders'); }
+      },
+      {
+        ok: !pol.maintenance_mode,
+        warn: Boolean(pol.maintenance_mode),
+        title: 'App Maintenance Kill-Switch',
+        detail: pol.maintenance_mode ? 'Maintenance mode is currently ON' : 'Maintenance mode is OFF (live client traffic allowed)',
+        actionLabel: 'Config',
+        onAction: function () { switchTab('growth'); }
+      },
+      {
+        ok: Number(pol.active_operators || 0) > 0 && Number(pol.totp_enrolled || 0) === Number(pol.active_operators || 0),
+        warn: false,
+        title: 'Operator TOTP 2FA Coverage',
+        detail: (pol.totp_enrolled || 0) + ' of ' + (pol.active_operators || 0) + ' active operator(s) enrolled in mandatory 2FA',
+        actionLabel: 'Security',
+        onAction: function () { switchTab('security'); }
+      }
+    ];
+
+    var leftCard = el('div', { className: 'card' }, [
+      el('div', { className: 'card-head' }, [
+        el('div', { className: 'row-gap' }, [
+          iconWell('activity', 'well-blue'),
+          el('div', null, [
+            el('h2', { className: 'card-title', text: 'System Health & Operational Policy' }),
+            el('p', { className: 'card-desc', text: 'Live backend indicators — no simulated metrics or node controls' })
+          ])
+        ])
+      ]),
+      el(
+        'div',
+        { className: 'status-list' },
+        statusRows.map(function (row) {
+          var dotCls = row.ok ? 'ok' : row.warn ? 'warn' : 'err';
+          return el('div', { className: 'status-row' }, [
+            el('div', { className: 'status-row-left' }, [
+              el('span', { className: 'status-dot ' + dotCls }, createIconSvg(row.ok ? 'check' : 'alert')),
+              el('div', null, [
+                el('div', { className: 'status-title', text: row.title }),
+                el('div', { className: 'status-detail', text: row.detail })
+              ])
+            ]),
+            el('button', { type: 'button', className: 'btn btn-secondary btn-sm', text: row.actionLabel, onClick: row.onAction })
+          ]);
+        })
+      )
+    ]);
+
+    var rightCard = el('div', { className: 'card' }, [
+      el('div', { className: 'card-head' }, [
+        el('div', { className: 'row-gap' }, [
+          iconWell('shield', 'well-emerald'),
+          el('h2', { className: 'card-title', text: 'Recent Operations' })
+        ]),
+        el('button', {
+          type: 'button',
+          className: 'btn-link',
+          text: 'Full log',
+          onClick: function () { switchTab('security'); }
+        })
+      ]),
+      logs.length === 0
+        ? emptyStateBox('No data yet')
+        : el(
+            'div',
+            null,
+            logs.map(function (item) {
+              return el('div', { className: 'activity-item' }, [
+                el('div', { className: 'activity-action', text: item.action }),
+                el('div', { className: 'activity-meta' }, [
+                  el('span', { text: (item.actor_type || 'system') + ' → ' + (item.target_type || '-') }),
+                  el('span', { text: formatDateTime(item.created_at) })
+                ])
+              ]);
+            })
+          )
+    ]);
+
+    root.appendChild(kpiGrid);
+    root.appendChild(el('div', { className: 'two-col-asymmetric' }, [leftCard, rightCard]));
+  }
+
+  /* -------------------- TAB 2: Users & Devices -------------------- */
+
+  async function renderUsers(root) {
+    var qs = state.usersQuery ? '?q=' + encodeURIComponent(state.usersQuery) + '&limit=100' : '?limit=100';
+    var users = await api('/users' + qs);
+    clearNode(root);
+
+    var canManageUsers = hasRole('operations', 'support');
+
+    var filtered = (Array.isArray(users) ? users : []).filter(function (u) {
+      if (state.usersFilter === 'blocked') return u.status === 'blocked';
+      if (state.usersFilter === 'paid') return u.subscription && u.subscription.kind === 'paid' && u.subscription.status === 'active';
+      if (state.usersFilter === 'trial') return u.subscription && u.subscription.kind === 'trial' && u.subscription.status === 'active';
+      if (state.usersFilter === 'free') return u.subscription && u.subscription.kind === 'free' && u.subscription.status === 'active';
+      return true;
+    });
+
+    var searchInput = el('input', {
+      type: 'text',
+      className: 'search-input',
+      placeholder: 'Search by email...',
+      value: state.usersQuery
+    });
+    searchInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        state.usersQuery = searchInput.value.trim();
+        renderActiveTab();
+      }
+    });
+
+    var filterBar = el('div', { className: 'chip-bar' }, [
+      ['all', 'All'],
+      ['paid', 'Paid'],
+      ['trial', 'Trial'],
+      ['free', 'Free'],
+      ['blocked', 'Blocked']
+    ].map(function (pair) {
+      return el('button', {
+        type: 'button',
+        className: 'chip-btn' + (state.usersFilter === pair[0] ? ' active' : ''),
+        text: pair[1],
+        onClick: function () {
+          state.usersFilter = pair[0];
+          renderActiveTab();
+        }
+      });
+    }));
+
+    var toolbar = el('div', { className: 'toolbar' }, [
+      el('div', { className: 'toolbar-group' }, [
+        searchInput,
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-sm',
+          text: 'Search',
+          onClick: function () {
+            state.usersQuery = searchInput.value.trim();
+            renderActiveTab();
+          }
+        }),
+        filterBar
+      ]),
+      el('div', { className: 'toolbar-group' }, [
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-sm',
+          text: 'Export CSV',
+          onClick: function () { exportUsersCsv(filtered); }
+        }),
+        canManageUsers
+          ? el('button', {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              text: state.usersShowAdd ? 'Close Form' : '+ Add User',
+              onClick: function () {
+                state.usersShowAdd = !state.usersShowAdd;
+                renderActiveTab();
+              }
+            })
+          : null
+      ])
+    ]);
+
+    var addPanel = null;
+    if (state.usersShowAdd && canManageUsers) {
+      var emailIn = el('input', { type: 'email', placeholder: 'user@example.com', required: true });
+      var daysIn = el('input', { type: 'number', value: '30', min: '0', max: '365' });
+      var devIn = el('select', null, [
+        el('option', { value: '1', text: '1 Device' }),
+        el('option', { value: '2', text: '2 Devices' })
+      ]);
+      var gamingChk = el('input', { type: 'checkbox', checked: true });
+
+      var addForm = el('form', {
+        className: 'inline-form-panel stack-md',
+        onSubmit: async function (ev) {
+          ev.preventDefault();
+          try {
+            await api('/users', {
+              method: 'POST',
+              body: {
+                email: emailIn.value.trim(),
+                days: Number(daysIn.value || 0),
+                max_devices: Number(devIn.value || 1),
+                include_gaming: gamingChk.checked
+              }
+            });
+            state.usersShowAdd = false;
+            showToast('User provisioned successfully', 'ok');
+            renderActiveTab();
+          } catch (err) {
+            showToast(err.message, 'err');
+          }
+        }
+      }, [
+        el('div', { className: 'form-grid' }, [
+          el('div', { className: 'field' }, [el('label', { text: 'Email' }), emailIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Paid Days (0 = no sub)' }), daysIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Device Slots' }), devIn]),
+          el('button', { type: 'submit', className: 'btn btn-primary', text: 'Provision User' })
+        ]),
+        el('label', { className: 'checkbox-row' }, [
+          gamingChk,
+          el('span', { text: 'Include Gaming Group 7 (paid subscriptions only)' })
+        ])
+      ]);
+      addPanel = addForm;
+    }
+
+    var tableContent = filtered.length === 0
+      ? emptyStateBox('No data yet')
+      : el('div', { className: 'table-wrap' }, [
+          el('table', { className: 'data-table' }, [
+            el('thead', null, el('tr', null, [
+              el('th', { text: 'Account' }),
+              el('th', { text: 'Subscription' }),
+              el('th', { text: 'Devices' }),
+              el('th', { text: 'Status' }),
+              el('th', { className: 'align-right', text: 'Actions' })
+            ])),
+            el(
+              'tbody',
+              null,
+              filtered.map(function (u) {
+                var sub = u.subscription;
+                var subLabel = !sub
+                  ? 'None'
+                  : sub.kind === 'paid'
+                  ? 'Paid (' + (sub.max_devices || 1) + 'u)'
+                  : sub.kind === 'free'
+                  ? 'Free Allowance (100 MB/d)'
+                  : 'Trial (1 GB/d)';
+                var subSub = sub && sub.expires_at ? 'Until ' + formatDateTime(sub.expires_at) : 'No active plan';
+                var statusVariant = u.status === 'active' ? 'ok' : u.status === 'blocked' ? 'danger' : 'neutral';
+
+                return el('tr', null, [
+                  el('td', null, [
+                    el('div', { className: 'cell-primary', text: u.email }),
+                    el('div', { className: 'cell-sub mono', text: 'Joined ' + formatDateTime(u.created_at) })
+                  ]),
+                  el('td', null, [
+                    el('div', { className: 'cell-primary', text: subLabel }),
+                    el('div', { className: 'cell-sub', text: subSub })
+                  ]),
+                  el('td', { text: String(u.devices_count || 0) + ' / ' + String(sub ? sub.max_devices : 1) }),
+                  el('td', null, badgeEl(u.status, statusVariant)),
+                  el('td', null, el('div', { className: 'actions-cell' }, [
+                    el('button', {
+                      type: 'button',
+                      className: 'btn-link',
+                      text: 'Inspect',
+                      onClick: function () { openInspectUserModal(u); }
+                    }),
+                    canManageUsers
+                      ? el('button', {
+                          type: 'button',
+                          className: 'btn-link',
+                          text: '+30d',
+                          onClick: async function () {
+                            try {
+                              await api('/users/' + encodeURIComponent(u.id) + '/extend', {
+                                method: 'POST',
+                                body: { days: 30, include_gaming: true }
+                              });
+                              showToast('Extended ' + u.email + ' by +30 days', 'ok');
+                              renderActiveTab();
+                            } catch (err) {
+                              showToast(err.message, 'err');
+                            }
+                          }
+                        })
+                      : null,
+                    canManageUsers
+                      ? el('button', {
+                          type: 'button',
+                          className: u.status === 'blocked' ? 'btn-link' : 'btn-link btn-link-danger',
+                          text: u.status === 'blocked' ? 'Unblock' : 'Block',
+                          onClick: async function () {
+                            try {
+                              await api('/users/' + encodeURIComponent(u.id) + '/block', {
+                                method: 'POST',
+                                body: { blocked: u.status !== 'blocked', reason: 'Admin console action' }
+                              });
+                              showToast((u.status === 'blocked' ? 'Unblocked ' : 'Blocked ') + u.email, 'ok');
+                              renderActiveTab();
+                            } catch (err) {
+                              showToast(err.message, 'err');
+                            }
+                          }
+                        })
+                      : null
+                  ]))
+                ]);
+              })
+            )
+          ])
+        ]);
+
+    root.appendChild(el('div', { className: 'card' }, [toolbar, addPanel, tableContent]));
+  }
+
+  async function openInspectUserModal(user) {
+    var canManage = hasRole('operations', 'support');
+    var isSuper = hasRole();
+    var sub = user.subscription;
+    var groups = (sub && Array.isArray(sub.group_ids)) ? sub.group_ids : [1, 6];
+    var isPaid = sub && sub.kind === 'paid' && sub.status === 'active';
+    var deleteArmed = false;
+
+    var devicesWrap = el('div', { className: 'stack-sm' }, [
+      el('div', { className: 'muted-sm', text: 'Loading bound devices...' })
+    ]);
+
+    async function loadDevices() {
+      try {
+        var devs = await api('/users/' + encodeURIComponent(user.id) + '/devices');
+        clearNode(devicesWrap);
+        if (!Array.isArray(devs) || devs.length === 0) {
+          devicesWrap.appendChild(emptyStateBox('No data yet'));
+          return;
+        }
+        devs.forEach(function (d) {
+          devicesWrap.appendChild(el('div', { className: 'status-row' }, [
+            el('div', null, [
+              el('div', { className: 'status-title', text: d.device_label + (d.slot_index !== null && d.slot_index !== undefined ? ' · Slot #' + (d.slot_index + 1) : '') }),
+              el('div', { className: 'status-detail', text: d.platform + ' · Last seen ' + formatDateTime(d.last_seen_at) + (d.is_revoked ? ' · Revoked' : '') })
+            ]),
+            !d.is_revoked && canManage
+              ? el('button', {
+                  type: 'button',
+                  className: 'btn btn-danger-outline btn-sm',
+                  text: 'Revoke',
+                  onClick: async function () {
+                    try {
+                      await api('/users/' + encodeURIComponent(user.id) + '/devices/' + encodeURIComponent(d.id), { method: 'DELETE' });
+                      showToast('Device revoked', 'ok');
+                      loadDevices();
+                      renderActiveTab();
+                    } catch (err) {
+                      showToast(err.message, 'err');
+                    }
+                  }
+                })
+              : badgeEl(d.is_revoked ? 'Revoked' : 'Active', d.is_revoked ? 'neutral' : 'ok')
+          ]));
+        });
+      } catch (err) {
+        clearNode(devicesWrap);
+        devicesWrap.appendChild(el('div', { className: 'error-banner', text: err.message }));
+      }
+    }
+
+    var extendRow = el('div', { className: 'modal-section' }, [
+      el('div', { className: 'modal-section-label', text: 'Subscription Days (Paid Unlimited)' }),
+      el('div', { className: 'slot-pill-group' }, [7, 30, 90].map(function (days) {
+        return el('button', {
+          type: 'button',
+          className: 'slot-pill',
+          disabled: !canManage,
+          text: '+' + days + ' Days',
+          onClick: async function () {
+            try {
+              await api('/users/' + encodeURIComponent(user.id) + '/extend', {
+                method: 'POST',
+                body: { days: days, include_gaming: true }
+              });
+              showToast('Extended by +' + days + ' days', 'ok');
+              closeModal();
+              renderActiveTab();
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          }
+        });
+      }))
+    ]);
+
+    var currentSlots = sub ? Number(sub.max_devices || 1) : 1;
+    var slotsRow = el('div', { className: 'modal-section' }, [
+      el('div', { className: 'row-between' }, [
+        el('span', { className: 'modal-section-label', text: 'Max Device Slots (Bound: ' + (user.devices_count || 0) + '/' + currentSlots + ')' }),
+        canManage
+          ? el('button', {
+              type: 'button',
+              className: 'btn-link btn-link-amber',
+              text: 'Revoke All Devices',
+              onClick: async function () {
+                try {
+                  var res = await api('/users/' + encodeURIComponent(user.id) + '/devices/revoke-all', { method: 'POST' });
+                  showToast('Revoked ' + (res.revoked_devices || 0) + ' device(s)', 'ok');
+                  loadDevices();
+                  renderActiveTab();
+                } catch (err) {
+                  showToast(err.message, 'err');
+                }
+              }
+            })
+          : null
+      ]),
+      el('div', { className: 'slot-pill-group' }, [1, 2, 3, 5].map(function (slots) {
+        return el('button', {
+          type: 'button',
+          className: 'slot-pill' + (currentSlots === slots ? ' active' : ''),
+          disabled: !canManage || !sub,
+          text: slots + (slots === 1 ? ' Slot' : ' Slots'),
+          onClick: async function () {
+            try {
+              await api('/users/' + encodeURIComponent(user.id) + '/subscription', {
+                method: 'PATCH',
+                body: { max_devices: slots }
+              });
+              showToast('Updated device slots to ' + slots, 'ok');
+              closeModal();
+              renderActiveTab();
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          }
+        });
+      }))
+    ]);
+
+    var hasGaming = groups.indexOf(7) !== -1;
+    var groupsRow = el('div', { className: 'modal-section' }, [
+      el('div', { className: 'modal-section-label', text: 'Upstream Server Groups' }),
+      el('div', { className: 'slot-pill-group' }, [
+        el('span', { className: 'group-chip enabled', text: '✓ Group 1 · Global' }),
+        el('span', { className: 'group-chip enabled', text: '✓ Group 6 · Iran Gateway' }),
+        el('button', {
+          type: 'button',
+          className: 'group-chip' + (hasGaming ? ' enabled' : ''),
+          disabled: !canManage || !isPaid,
+          title: isPaid ? 'Toggle Gaming Group 7 for this paid account' : 'Gaming Group 7 is strictly paid-only',
+          text: (hasGaming ? '✓ ' : '+ ') + 'Group 7 · Gaming (Paid)',
+          onClick: async function () {
+            try {
+              await api('/users/' + encodeURIComponent(user.id) + '/subscription', {
+                method: 'PATCH',
+                body: { include_gaming: !hasGaming }
+              });
+              showToast((!hasGaming ? 'Enabled' : 'Disabled') + ' Gaming Group 7', 'ok');
+              closeModal();
+              renderActiveTab();
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          }
+        })
+      ])
+    ]);
+
+    var deleteBtn = null;
+    if (isSuper) {
+      deleteBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-danger-outline',
+        onClick: async function () {
+          if (!deleteArmed) {
+            deleteArmed = true;
+            deleteBtn.textContent = 'Click again to confirm Purge PII';
+            deleteBtn.className = 'btn btn-danger';
+            return;
+          }
+          try {
+            await api('/users/' + encodeURIComponent(user.id), { method: 'DELETE' });
+            showToast('User account deleted and PII purged', 'ok');
+            closeModal();
+            renderActiveTab();
+          } catch (err) {
+            showToast(err.message, 'err');
+          }
+        }
+      }, [
+        el('span', { className: 'btn-icon' }, createIconSvg('trash')),
+        el('span', { text: 'Delete Account & Purge PII' })
+      ]);
+    }
+
+    var body = el('div', { className: 'stack-lg' }, [
+      extendRow,
+      slotsRow,
+      groupsRow,
+      el('div', { className: 'modal-section' }, [
+        el('div', { className: 'modal-section-label', text: 'Bound Devices' }),
+        devicesWrap
+      ]),
+      el('div', { className: 'modal-footer' }, [
+        deleteBtn || el('span', { className: 'muted-sm', text: 'Account deletion requires Super Admin role' }),
+        el('button', { type: 'button', className: 'btn btn-dark', text: 'Done', onClick: closeModal })
+      ])
+    ]);
+
+    openModal({
+      title: user.email,
+      subtitle: sub
+        ? sub.kind.toUpperCase() + ' · ' + (sub.max_devices || 1) + ' slot(s) · Expires ' + formatDateTime(sub.expires_at)
+        : 'No active subscription',
+      icon: 'user',
+      iconColor: 'well-blue',
+      content: body
+    });
+    loadDevices();
+  }
+
+  function exportUsersCsv(rows) {
+    if (!rows.length) {
+      showToast('No data yet to export', 'err');
+      return;
+    }
+    var lines = [['id', 'email', 'status', 'subscription_kind', 'max_devices', 'devices_count', 'created_at'].join(',')];
+    rows.forEach(function (u) {
+      lines.push([
         u.id,
         u.email,
         u.status,
-        u.devices_count || 0,
         u.subscription ? u.subscription.kind : 'none',
-        u.subscription ? u.subscription.expires_at : '',
-        u.risk_score,
-        u.created_at,
+        u.subscription ? u.subscription.max_devices : 0,
+        u.devices_count || 0,
+        u.created_at
+      ].map(buildCsvCell).join(','));
+    });
+    downloadCsv('persiaping-users.csv', lines.join('\n'));
+  }
+
+  /* -------------------- TAB 3: Orders & Billing -------------------- */
+
+  async function renderOrders(root) {
+    var params = ['limit=100'];
+    if (state.ordersStatus) params.push('status=' + encodeURIComponent(state.ordersStatus));
+    if (state.ordersQuery) params.push('q=' + encodeURIComponent(state.ordersQuery));
+    var orders = await api('/orders?' + params.join('&'));
+    clearNode(root);
+
+    var canFinance = hasRole('finance');
+    var list = Array.isArray(orders) ? orders : [];
+    var settledTotal = list.reduce(function (acc, o) {
+      return acc + (o.status === 'paid' ? Number(o.amount_toman || 0) : 0);
+    }, 0);
+
+    var searchIn = el('input', {
+      type: 'text',
+      className: 'search-input',
+      placeholder: 'Search order code or email...',
+      value: state.ordersQuery
+    });
+    searchIn.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        state.ordersQuery = searchIn.value.trim();
+        renderActiveTab();
+      }
+    });
+
+    var statusBar = el('div', { className: 'chip-bar' }, [
+      ['', 'All'],
+      ['paid', 'Paid'],
+      ['pending', 'Pending'],
+      ['failed', 'Failed'],
+      ['expired', 'Expired']
+    ].map(function (pair) {
+      return el('button', {
+        type: 'button',
+        className: 'chip-btn' + (state.ordersStatus === pair[0] ? ' active' : ''),
+        text: pair[1],
+        onClick: function () {
+          state.ordersStatus = pair[0];
+          renderActiveTab();
+        }
+      });
+    }));
+
+    var toolbar = el('div', { className: 'toolbar' }, [
+      el('div', { className: 'toolbar-group' }, [
+        searchIn,
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-sm',
+          text: 'Search',
+          onClick: function () {
+            state.ordersQuery = searchIn.value.trim();
+            renderActiveTab();
+          }
+        }),
+        statusBar
+      ]),
+      el('div', { className: 'toolbar-group' }, [
+        badgeEl('Settled: ' + formatToman(settledTotal), 'ok'),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary btn-sm',
+          text: 'Export CSV',
+          onClick: function () { exportOrdersCsv(list); }
+        }),
+        canFinance
+          ? el('button', {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              text: state.ordersShowManual ? 'Close Form' : '+ Record Manual Order',
+              onClick: function () {
+                state.ordersShowManual = !state.ordersShowManual;
+                renderActiveTab();
+              }
+            })
+          : null
       ])
-    );
-    toast('Exported ' + filtered.length + ' user(s) to CSV.');
-  });
-  actionsGroup.appendChild(exportBtn);
-  actionsGroup.appendChild(toggleCreateBtn);
-  topRow.appendChild(actionsGroup);
-  toolbarCard.appendChild(topRow);
+    ]);
 
-  // Collapsible Add User Form
-  const createForm = document.createElement('form');
-  createForm.className = 'stack-md hidden';
-  const fGrid = el('div', null, 'form-grid-4');
-  const emailInp = makeInput('email', '', 'user@example.com');
-  emailInp.required = true;
-  const daysInp = makeInput('number', '30', 'Days');
-  daysInp.min = '0';
-  daysInp.max = '365';
-  const devInp = makeInput('number', '1', 'Max devices');
-  devInp.min = '1';
-  devInp.max = '5';
-  const gamingSel = makeSelect([['true', 'Include Gaming (1, 6, 7)'], ['false', 'Standard Only (1, 6)']], 'true');
-  fGrid.appendChild(makeField('User Email', emailInp));
-  fGrid.appendChild(makeField('Initial Subscription Days', daysInp));
-  fGrid.appendChild(makeField('Max Devices', devInp));
-  fGrid.appendChild(makeField('Server Groups', gamingSel));
-  createForm.appendChild(fGrid);
-  const submitRow = el('div', null, 'row-gap');
-  const submitBtn = el('button', 'Provision User', 'btn btn-primary');
-  submitBtn.type = 'submit';
-  submitRow.appendChild(submitBtn);
-  createForm.appendChild(submitRow);
+    var manualPanel = null;
+    if (state.ordersShowManual && canFinance) {
+      var results = await Promise.all([api('/users?limit=100'), api('/plans')]);
+      var usersList = Array.isArray(results[0]) ? results[0] : [];
+      var plansList = (Array.isArray(results[1]) ? results[1] : []).filter(function (p) { return p.is_active; });
 
-  createForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      await api('/users', {
-        method: 'POST',
-        body: JSON.stringify({
-          email: emailInp.value.trim(),
-          days: Number(daysInp.value || 0),
-          max_devices: Number(devInp.value || 1),
-          include_gaming: gamingSel.value === 'true',
-        }),
-      });
-      toast('User provisioned successfully.');
-      await loadTab('users');
-    } catch (err) {
-      toast(err.message, true);
+      var userSel = el('select', null, usersList.length
+        ? usersList.map(function (u) { return el('option', { value: u.id, text: u.email }); })
+        : [el('option', { value: '', text: 'No users available' })]);
+      var planSel = el('select', null, plansList.length
+        ? plansList.map(function (p) {
+            return el('option', { value: p.id, text: p.name_en + ' (' + formatToman(p.price_toman) + ')' });
+          })
+        : [el('option', { value: '', text: 'No active plans' })]);
+      var methodSel = el('select', null, [
+        el('option', { value: 'card_to_card', text: 'Card-to-Card' }),
+        el('option', { value: 'bank_transfer', text: 'Bank Transfer' }),
+        el('option', { value: 'manual', text: 'Manual Settlement' })
+      ]);
+      var noteIn = el('input', { type: 'text', placeholder: 'Receipt reference (optional)' });
+
+      manualPanel = el('form', {
+        className: 'inline-form-panel form-grid',
+        onSubmit: async function (ev) {
+          ev.preventDefault();
+          if (!userSel.value || !planSel.value) {
+            showToast('Select both a user and an active plan', 'err');
+            return;
+          }
+          try {
+            await api('/orders/manual', {
+              method: 'POST',
+              body: {
+                user_id: userSel.value,
+                plan_id: planSel.value,
+                method: methodSel.value,
+                note: noteIn.value.trim()
+              }
+            });
+            state.ordersShowManual = false;
+            showToast('Manual order recorded and subscription activated', 'ok');
+            renderActiveTab();
+          } catch (err) {
+            showToast(err.message, 'err');
+          }
+        }
+      }, [
+        el('div', { className: 'field' }, [el('label', { text: 'User Account' }), userSel]),
+        el('div', { className: 'field' }, [el('label', { text: 'Plan' }), planSel]),
+        el('div', { className: 'field' }, [el('label', { text: 'Method' }), methodSel]),
+        el('div', { className: 'field' }, [el('label', { text: 'Note' }), noteIn]),
+        el('button', { type: 'submit', className: 'btn btn-primary', text: 'Record & Activate' })
+      ]);
     }
-  });
 
-  toggleCreateBtn.addEventListener('click', () => {
-    createForm.classList.toggle('hidden');
-  });
+    var tableContent = list.length === 0
+      ? emptyStateBox('No data yet')
+      : el('div', { className: 'table-wrap' }, [
+          el('table', { className: 'data-table' }, [
+            el('thead', null, el('tr', null, [
+              el('th', { text: 'Order' }),
+              el('th', { text: 'User & Plan' }),
+              el('th', { text: 'Amount' }),
+              el('th', { text: 'Method / Card' }),
+              el('th', { text: 'Status' }),
+              el('th', { className: 'align-right', text: 'Actions' })
+            ])),
+            el(
+              'tbody',
+              null,
+              list.map(function (o) {
+                var variant = o.status === 'paid' ? 'ok' : o.status === 'pending' ? 'warn' : 'danger';
+                return el('tr', null, [
+                  el('td', null, [
+                    el('div', { className: 'cell-primary mono', text: o.order_code }),
+                    el('div', { className: 'cell-sub', text: formatDateTime(o.created_at) })
+                  ]),
+                  el('td', null, [
+                    el('div', { className: 'cell-primary', text: o.user_email || o.user_id }),
+                    el('div', { className: 'cell-sub', text: o.plan_name_en || o.plan_code || o.plan_id })
+                  ]),
+                  el('td', null, [
+                    el('div', { className: 'cell-primary mono', text: formatToman(o.amount_toman) }),
+                    o.discount_toman > 0 ? el('div', { className: 'cell-sub', text: 'Discount: ' + formatToman(o.discount_toman) }) : null
+                  ]),
+                  el('td', { text: [o.method || o.gateway_provider || '-', o.masked_card].filter(Boolean).join(' · ') }),
+                  el('td', null, badgeEl(o.status, variant)),
+                  el('td', null, el('div', { className: 'actions-cell' }, [
+                    o.status === 'pending' && canFinance
+                      ? el('button', {
+                          type: 'button',
+                          className: 'btn btn-secondary btn-sm',
+                          text: 'Verify & Activate',
+                          onClick: async function () {
+                            try {
+                              await api('/orders/' + encodeURIComponent(o.id) + '/mark-paid', {
+                                method: 'POST',
+                                body: { method: 'manual_verify', note: 'Verified in admin console' }
+                              });
+                              showToast('Order ' + o.order_code + ' marked paid & activated', 'ok');
+                              renderActiveTab();
+                            } catch (err) {
+                              showToast(err.message, 'err');
+                            }
+                          }
+                        })
+                      : el('span', { className: 'muted-sm', text: o.paid_at ? 'Paid ' + formatDateTime(o.paid_at) : '—' })
+                  ]))
+                ]);
+              })
+            )
+          ])
+        ]);
 
-  toolbarCard.appendChild(createForm);
-  box.appendChild(toolbarCard);
-
-  // Users Table
-  const tableCard = el('section', null, 'card');
-  if (!filtered.length) {
-    const empty = el('div', null, 'empty-state');
-    empty.appendChild(el('strong', 'No matching users found'));
-    empty.appendChild(el('p', 'Registered app users will appear here automatically, or click "Add User" above to provision one manually.', 'muted'));
-    tableCard.appendChild(empty);
-  } else {
-    const wrap = el('div', null, 'table-wrap');
-    const table = document.createElement('table');
-    const thead = document.createElement('thead');
-    const hr = document.createElement('tr');
-    ['Email', 'Status', 'Plan', 'Expires', 'Devices', 'Risk', 'Actions'].forEach((h) => hr.appendChild(el('th', h)));
-    thead.appendChild(hr);
-    table.appendChild(thead);
-    const tbody = document.createElement('tbody');
-    filtered.forEach((u) => {
-      const tr = document.createElement('tr');
-      tr.appendChild(el('td', u.email));
-      tr.appendChild(el('td', u.status, statusClass(u.status)));
-      tr.appendChild(el('td', u.subscription ? u.subscription.kind : 'none'));
-      tr.appendChild(el('td', u.subscription ? formatDate(u.subscription.expires_at) : '-', 'mono'));
-      tr.appendChild(el('td', String(u.devices_count || 0), 'mono'));
-      tr.appendChild(el('td', String(u.risk_score), 'mono'));
-      const act = document.createElement('td');
-      const actRow = el('div', null, 'row-gap');
-      actRow.appendChild(
-        makeBtn(
-          '+30d',
-          'btn-secondary btn-sm',
-          async () => {
-            try {
-              await api('/users/' + u.id + '/extend', {
-                method: 'POST',
-                body: JSON.stringify({ days: 30, include_gaming: true }),
-              });
-              toast('Extended ' + u.email + ' by 30 days.');
-              await loadTab('users');
-            } catch (err) {
-              toast(err.message, true);
-            }
-          },
-          !canEdit
-        )
-      );
-      actRow.appendChild(
-        makeBtn('Devices', 'btn-secondary btn-sm', () => openDevicesModal(u))
-      );
-      actRow.appendChild(
-        makeBtn(
-          u.status === 'blocked' ? 'Unblock' : 'Block',
-          u.status === 'blocked' ? 'btn-secondary btn-sm' : 'btn-danger btn-sm',
-          async () => {
-            try {
-              await api('/users/' + u.id + '/block', {
-                method: 'POST',
-                body: JSON.stringify({ blocked: u.status !== 'blocked' }),
-              });
-              toast(u.status === 'blocked' ? 'User unblocked.' : 'User blocked.');
-              await loadTab('users');
-            } catch (err) {
-              toast(err.message, true);
-            }
-          },
-          !canEdit
-        )
-      );
-      act.appendChild(actRow);
-      tr.appendChild(act);
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-    tableCard.appendChild(wrap);
+    root.appendChild(el('div', { className: 'card' }, [toolbar, manualPanel, tableContent]));
   }
-  box.appendChild(tableCard);
-}
 
-/* ==================== TAB 3: ORDERS & BILLING ==================== */
-async function renderOrders(box) {
-  const qs = state.orderStatusFilter !== 'all' ? '?status=' + encodeURIComponent(state.orderStatusFilter) + '&limit=200' : '?limit=200';
-  const orders = await api('/orders' + qs);
-  const settledTotal = orders.filter((o) => o.status === 'paid').reduce((s, o) => s + Number(o.amount_toman || 0), 0);
-
-  box.textContent = '';
-
-  const bar = el('section', null, 'card row-between');
-  const seg = el('div', null, 'segmented');
-  [
-    ['all', 'All'],
-    ['paid', 'Paid'],
-    ['pending', 'Pending'],
-    ['failed', 'Failed'],
-    ['expired', 'Expired'],
-  ].forEach(([val, label]) => {
-    const b = el('button', label, state.orderStatusFilter === val ? 'active' : '');
-    b.type = 'button';
-    b.addEventListener('click', () => {
-      state.orderStatusFilter = val;
-      loadTab('orders');
+  function exportOrdersCsv(rows) {
+    if (!rows.length) {
+      showToast('No data yet to export', 'err');
+      return;
+    }
+    var lines = [['order_code', 'user_email', 'plan', 'amount_toman', 'status', 'method', 'created_at', 'paid_at'].join(',')];
+    rows.forEach(function (o) {
+      lines.push([
+        o.order_code,
+        o.user_email || o.user_id,
+        o.plan_name_en || o.plan_id,
+        o.amount_toman,
+        o.status,
+        o.method || o.gateway_provider || '',
+        o.created_at,
+        o.paid_at || ''
+      ].map(buildCsvCell).join(','));
     });
-    seg.appendChild(b);
-  });
-  bar.appendChild(seg);
+    downloadCsv('persiaping-orders.csv', lines.join('\n'));
+  }
 
-  const right = el('div', null, 'row-gap');
-  right.appendChild(el('span', 'Settled: ' + formatNum(settledTotal) + ' Toman', 'tabular'));
-  right.appendChild(
-    makeBtn('Export CSV', 'btn-secondary', () => {
-      downloadCsv(
-        'persiaping-orders.csv',
-        ['Order Code', 'Amount (Toman)', 'Status', 'Gateway', 'Method', 'Card', 'Created', 'Paid At'],
-        orders.map((o) => [
-          o.order_code,
-          o.amount_toman,
-          o.status,
-          o.gateway_provider,
-          o.method || '',
-          o.masked_card || '',
-          o.created_at,
-          o.paid_at || '',
+  /* -------------------- TAB 4: Plans, Trial & Support -------------------- */
+
+  async function renderPlans(root) {
+    var results = await Promise.all([
+      api('/plans'),
+      api('/settings/trial'),
+      api('/settings/support'),
+      state.overviewCache ? Promise.resolve(state.overviewCache) : api('/overview')
+    ]);
+    var plans = Array.isArray(results[0]) ? results[0] : [];
+    var trial = results[1] || {};
+    var support = results[2] || {};
+    var overview = results[3] || {};
+    updateLiveStrip(overview);
+    clearNode(root);
+
+    var canFinance = hasRole('finance');
+    var canTrial = hasRole('finance', 'operations');
+    var canSupport = hasRole('operations', 'support');
+
+    var addPlanPanel = null;
+    if (state.plansShowAdd && canFinance) {
+      var codeIn = el('input', { type: 'text', placeholder: 'monthly_1u', required: true });
+      var nameEnIn = el('input', { type: 'text', placeholder: 'Monthly Unlimited — 1 User', required: true });
+      var nameFaIn = el('input', { type: 'text', placeholder: 'ماهانه نامحدود — ۱ کاربره', required: true });
+      var durIn = el('input', { type: 'number', value: '30', min: '1', max: '365', required: true });
+      var devIn = el('select', null, [
+        el('option', { value: '1', text: '1 User (1 slot)' }),
+        el('option', { value: '2', text: '2 Users (2 slots)' })
+      ]);
+      var priceIn = el('input', { type: 'number', value: '180000', min: '1000', required: true });
+
+      addPlanPanel = el('form', {
+        className: 'inline-form-panel stack-md',
+        onSubmit: async function (ev) {
+          ev.preventDefault();
+          try {
+            await api('/plans', {
+              method: 'POST',
+              body: {
+                code: codeIn.value.trim(),
+                name_en: nameEnIn.value.trim(),
+                name_fa: nameFaIn.value.trim(),
+                duration_days: Number(durIn.value),
+                max_devices: Number(devIn.value),
+                price_toman: Number(priceIn.value),
+                group_ids: [1, 6, 7],
+                is_active: true
+              }
+            });
+            state.plansShowAdd = false;
+            showToast('Subscription plan created', 'ok');
+            renderActiveTab();
+          } catch (err) {
+            showToast(err.message, 'err');
+          }
+        }
+      }, [
+        el('div', { className: 'form-grid' }, [
+          el('div', { className: 'field' }, [el('label', { text: 'Plan Code' }), codeIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Name (EN)' }), nameEnIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Name (FA)' }), nameFaIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Duration (Days)' }), durIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'User Tier' }), devIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Price (Toman)' }), priceIn])
+        ]),
+        el('div', { className: 'row-gap' }, [
+          el('button', { type: 'submit', className: 'btn btn-primary btn-sm', text: 'Create Plan' })
         ])
-      );
-      toast('Exported ' + orders.length + ' order(s) to CSV.');
-    })
-  );
-  bar.appendChild(right);
-  box.appendChild(bar);
-
-  const card = el('section', null, 'card');
-  if (!orders.length) {
-    const empty = el('div', null, 'empty-state');
-    empty.appendChild(el('strong', 'No orders in this filter'));
-    empty.appendChild(el('p', 'Checkout orders from Tetra98 payment gateway will appear here in real time.', 'muted'));
-    card.appendChild(empty);
-  } else {
-    const wrap = el('div', null, 'table-wrap');
-    const table = document.createElement('table');
-    const thead = document.createElement('thead');
-    const hr = document.createElement('tr');
-    ['Order Code', 'Amount (Toman)', 'Status', 'Method', 'Masked Card', 'Created'].forEach((h) => hr.appendChild(el('th', h)));
-    thead.appendChild(hr);
-    table.appendChild(thead);
-    const tbody = document.createElement('tbody');
-    orders.forEach((o) => {
-      const tr = document.createElement('tr');
-      tr.appendChild(el('td', o.order_code, 'mono'));
-      tr.appendChild(el('td', formatNum(o.amount_toman), 'mono'));
-      tr.appendChild(el('td', o.status, statusClass(o.status)));
-      tr.appendChild(el('td', o.method || '-'));
-      tr.appendChild(el('td', o.masked_card || '-', 'mono'));
-      tr.appendChild(el('td', formatDateTime(o.created_at), 'mono'));
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-    card.appendChild(wrap);
-  }
-  box.appendChild(card);
-}
-
-/* ==================== TAB 4: PLANS, TRIAL & SUPPORT ==================== */
-async function renderPlans(box) {
-  const [plans, trial, supportCfg] = await Promise.all([
-    api('/plans'),
-    api('/settings/trial'),
-    api('/settings/support'),
-  ]);
-  const canFinance = canRole('finance');
-  const canTrial = canRole('finance', 'operations');
-  const canSupport = canRole('operations', 'support');
-
-  box.textContent = '';
-
-  // Plans Card
-  const plansCard = el('section', null, 'card stack-md');
-  const pHeader = el('div', null, 'card-header');
-  const pLeft = el('div');
-  pLeft.appendChild(el('h2', 'Subscription Plans (Toman)', 'card-title'));
-  pLeft.appendChild(el('p', 'Prices and active status apply immediately to new checkout orders in the mobile app.', 'card-subtitle'));
-  pHeader.appendChild(pLeft);
-  const toggleAddPlanBtn = makeBtn('New Plan', 'btn-primary', null, !canFinance);
-  pHeader.appendChild(toggleAddPlanBtn);
-  plansCard.appendChild(pHeader);
-
-  // New Plan Form
-  const addPlanForm = document.createElement('form');
-  addPlanForm.className = 'stack-md hidden';
-  const pg1 = el('div', null, 'form-grid-3');
-  const codeInp = makeInput('text', '', 'e.g. quarterly_unlimited_2');
-  codeInp.required = true;
-  const nameEnInp = makeInput('text', '', 'Quarterly Unlimited — 2 Users');
-  nameEnInp.required = true;
-  const nameFaInp = makeInput('text', '', 'سه‌ماهه نامحدود — ۲ کاربره');
-  nameFaInp.required = true;
-  pg1.appendChild(makeField('Plan Code', codeInp));
-  pg1.appendChild(makeField('English Name', nameEnInp));
-  pg1.appendChild(makeField('Persian Name', nameFaInp));
-
-  const pg2 = el('div', null, 'form-grid-3');
-  const durInp = makeInput('number', '90');
-  durInp.min = '1';
-  const maxDevInp = makeInput('number', '2');
-  maxDevInp.min = '1';
-  maxDevInp.max = '5';
-  const priceInp = makeInput('number', '790000');
-  priceInp.min = '1000';
-  pg2.appendChild(makeField('Duration (Days)', durInp));
-  pg2.appendChild(makeField('Max Devices', maxDevInp));
-  pg2.appendChild(makeField('Price (Toman)', priceInp));
-
-  addPlanForm.appendChild(pg1);
-  addPlanForm.appendChild(pg2);
-  const addPlanSubmit = el('button', 'Create Plan', 'btn btn-primary');
-  addPlanSubmit.type = 'submit';
-  addPlanForm.appendChild(el('div', null, 'row-gap')).appendChild(addPlanSubmit);
-
-  addPlanForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      await api('/plans', {
-        method: 'POST',
-        body: JSON.stringify({
-          code: codeInp.value.trim(),
-          name_en: nameEnInp.value.trim(),
-          name_fa: nameFaInp.value.trim(),
-          duration_days: Number(durInp.value),
-          max_devices: Number(maxDevInp.value),
-          price_toman: Number(priceInp.value),
-          group_ids: [1, 6, 7],
-          is_active: true,
-        }),
-      });
-      toast('Plan created.');
-      await loadTab('plans');
-    } catch (err) {
-      toast(err.message, true);
+      ]);
     }
-  });
-  toggleAddPlanBtn.addEventListener('click', () => addPlanForm.classList.toggle('hidden'));
-  plansCard.appendChild(addPlanForm);
 
-  const pWrap = el('div', null, 'table-wrap');
-  const pTable = document.createElement('table');
-  const pHead = document.createElement('thead');
-  const pHr = document.createElement('tr');
-  ['Plan', 'Duration', 'Devices', 'Status', 'Price (Toman)', 'Actions'].forEach((h) => pHr.appendChild(el('th', h)));
-  pHead.appendChild(pHr);
-  pTable.appendChild(pHead);
-  const pBody = document.createElement('tbody');
-  plans.forEach((p) => {
-    const tr = document.createElement('tr');
-    const titleTd = document.createElement('td');
-    titleTd.appendChild(el('div', p.name_en, 'check-title'));
-    titleTd.appendChild(el('div', p.name_fa + ' · ' + p.code, 'check-detail'));
-    tr.appendChild(titleTd);
-    tr.appendChild(el('td', p.duration_days + 'd', 'mono'));
-    tr.appendChild(el('td', String(p.max_devices), 'mono'));
-    tr.appendChild(el('td', p.is_active ? 'active' : 'paused', p.is_active ? 'status-ok' : 'status-warn'));
+    var plansCard = el('div', { className: 'card' }, [
+      el('div', { className: 'card-head' }, [
+        el('div', null, [
+          el('h2', { className: 'card-title', text: 'Unlimited Plans (Toman)' }),
+          el('p', { className: 'card-desc', text: '1-User & 2-User plans · All server groups [1, 6, 7] · Tetra98 settlement' })
+        ]),
+        canFinance
+          ? el('button', {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              text: state.plansShowAdd ? 'Close' : '+ New Plan',
+              onClick: function () {
+                state.plansShowAdd = !state.plansShowAdd;
+                renderActiveTab();
+              }
+            })
+          : null
+      ]),
+      addPlanPanel,
+      plans.length === 0
+        ? emptyStateBox('No data yet')
+        : el(
+            'div',
+            null,
+            plans.map(function (p) {
+              var priceEdit = el('input', { type: 'number', value: String(p.price_toman), min: '1000', disabled: !canFinance });
+              return el('div', { className: 'plan-row' }, [
+                el('div', { className: 'row-between' }, [
+                  el('div', null, [
+                    el('div', { className: 'cell-primary', text: p.name_en }),
+                    el('div', { className: 'cell-sub' }, [
+                      p.duration_days + 'd · ' + p.max_devices + (p.max_devices === 1 ? ' User · ' : ' Users · '),
+                      el('span', { dir: 'rtl', text: p.name_fa })
+                    ])
+                  ]),
+                  el('div', { className: 'row-gap' }, [
+                    el('span', { className: 'plan-price', text: formatToman(p.price_toman) }),
+                    badgeEl(p.is_active ? 'Active' : 'Paused', p.is_active ? 'ok' : 'neutral')
+                  ])
+                ]),
+                el('div', { className: 'row-gap' }, [
+                  el('div', { className: 'flex-1' }, priceEdit),
+                  canFinance
+                    ? el('button', {
+                        type: 'button',
+                        className: 'btn btn-primary btn-sm',
+                        text: 'Save Price',
+                        onClick: async function () {
+                          try {
+                            await api('/plans/' + encodeURIComponent(p.id), {
+                              method: 'PUT',
+                              body: { price_toman: Number(priceEdit.value) }
+                            });
+                            showToast('Updated price for ' + p.name_en, 'ok');
+                            renderActiveTab();
+                          } catch (err) {
+                            showToast(err.message, 'err');
+                          }
+                        }
+                      })
+                    : null,
+                  canFinance
+                    ? el('button', {
+                        type: 'button',
+                        className: 'btn btn-secondary btn-sm',
+                        text: p.is_active ? 'Pause' : 'Activate',
+                        onClick: async function () {
+                          try {
+                            await api('/plans/' + encodeURIComponent(p.id), {
+                              method: 'PUT',
+                              body: { is_active: !p.is_active }
+                            });
+                            showToast((p.is_active ? 'Paused ' : 'Activated ') + p.name_en, 'ok');
+                            renderActiveTab();
+                          } catch (err) {
+                            showToast(err.message, 'err');
+                          }
+                        }
+                      })
+                    : null
+                ])
+              ]);
+            })
+          )
+    ]);
 
-    const priceTd = document.createElement('td');
-    const inp = makeInput('number', p.price_toman);
-    inp.style.width = '140px';
-    inp.disabled = !canFinance;
-    priceTd.appendChild(inp);
-    tr.appendChild(priceTd);
+    var trialDaysIn = el('input', { type: 'number', value: String(trial.trial_days || 3), min: '1', max: '30', disabled: !canTrial });
+    var trialDailyIn = el('input', { type: 'number', value: String(trial.trial_daily_mb || 1024), min: '100', max: '102400', disabled: !canTrial });
+    var postTrialIn = el('input', { type: 'number', value: String(trial.post_trial_daily_mb || 100), min: '10', max: '10240', disabled: !canTrial });
+    var trialEnabledChk = el('input', { type: 'checkbox', checked: Boolean(trial.trial_enabled !== false), disabled: !canTrial });
+    var noLogsChk = el('input', { type: 'checkbox', checked: Boolean(trial.show_no_logs_claim !== false), disabled: !canTrial });
 
-    const actTd = document.createElement('td');
-    const actRow = el('div', null, 'row-gap');
-    actRow.appendChild(
-      makeBtn(
-        'Save Price',
-        'btn-primary btn-sm',
-        async () => {
-          try {
-            await api('/plans/' + p.id, {
-              method: 'PUT',
-              body: JSON.stringify({ price_toman: Number(inp.value) }),
-            });
-            toast('Updated price for ' + p.name_en + '.');
-            await loadTab('plans');
-          } catch (err) {
-            toast(err.message, true);
-          }
-        },
-        !canFinance
-      )
-    );
-    actRow.appendChild(
-      makeBtn(
-        p.is_active ? 'Pause' : 'Activate',
-        'btn-secondary btn-sm',
-        async () => {
-          try {
-            await api('/plans/' + p.id, {
-              method: 'PUT',
-              body: JSON.stringify({ is_active: !p.is_active }),
-            });
-            toast(p.is_active ? 'Plan paused.' : 'Plan activated.');
-            await loadTab('plans');
-          } catch (err) {
-            toast(err.message, true);
-          }
-        },
-        !canFinance
-      )
-    );
-    actTd.appendChild(actRow);
-    tr.appendChild(actTd);
-    pBody.appendChild(tr);
-  });
-  pTable.appendChild(pBody);
-  pWrap.appendChild(pTable);
-  plansCard.appendChild(pWrap);
-  box.appendChild(plansCard);
-
-  // Trial + Support 2-column row
-  const lowerGrid = el('div', null, 'grid-2');
-
-  const trialCard = el('section', null, 'card stack-md');
-  trialCard.appendChild(el('h2', 'Trial & Free Tier Settings (Groups 1 & 6 Only)', 'card-title'));
-  trialCard.appendChild(el('p', 'Phase 1 runs for Trial Duration at Trial Daily Quota, then moves active users to the Post-Trial Free Allowance. Gaming Group 7 is strictly excluded.', 'card-subtitle'));
-  const tEnabled = makeCheckbox('Enable free trial for new verified users', trial.trial_enabled, !canTrial);
-  const tNoLogs = makeCheckbox('Show No-Logs claim on onboarding slide', trial.show_no_logs_claim, !canTrial);
-  const tGrid = el('div', null, 'form-grid-3');
-  const dInp = makeInput('number', trial.trial_days);
-  dInp.min = '1';
-  dInp.max = '30';
-  dInp.disabled = !canTrial;
-  const dailyInp = makeInput('number', trial.trial_daily_mb);
-  dailyInp.min = '100';
-  dailyInp.max = '102400';
-  dailyInp.disabled = !canTrial;
-  const postInp = makeInput('number', trial.post_trial_daily_mb);
-  postInp.min = '10';
-  postInp.max = '10240';
-  postInp.disabled = !canTrial;
-  tGrid.appendChild(makeField('Trial Duration (Days)', dInp));
-  tGrid.appendChild(makeField('Trial Daily Quota (MiB/day)', dailyInp));
-  tGrid.appendChild(makeField('Post-Trial Free Allowance (MiB/day)', postInp));
-  trialCard.appendChild(tEnabled.wrapper);
-  trialCard.appendChild(tNoLogs.wrapper);
-  trialCard.appendChild(tGrid);
-  trialCard.appendChild(
-    el('div', null, 'row-gap')
-  ).appendChild(
-    makeBtn(
-      'Save Trial Settings',
-      'btn-primary',
-      async () => {
+    var trialCard = el('form', {
+      className: 'card stack-md',
+      onSubmit: async function (ev) {
+        ev.preventDefault();
         try {
           await api('/settings/trial', {
             method: 'PUT',
-            body: JSON.stringify({
-              trial_enabled: tEnabled.input.checked,
-              trial_days: Number(dInp.value),
-              trial_daily_mb: Number(dailyInp.value),
-              post_trial_daily_mb: Number(postInp.value),
-              show_no_logs_claim: tNoLogs.input.checked,
-            }),
+            body: {
+              trial_enabled: trialEnabledChk.checked,
+              trial_days: Number(trialDaysIn.value),
+              trial_daily_mb: Number(trialDailyIn.value),
+              post_trial_daily_mb: Number(postTrialIn.value),
+              show_no_logs_claim: noLogsChk.checked
+            }
           });
-          toast('Trial settings saved.');
-          await loadTab('plans');
+          showToast('Trial and post-trial allowance policy saved', 'ok');
+          renderActiveTab();
         } catch (err) {
-          toast(err.message, true);
+          showToast(err.message, 'err');
         }
-      },
-      !canTrial
-    )
-  );
-  lowerGrid.appendChild(trialCard);
+      }
+    }, [
+      el('div', null, [
+        el('h2', { className: 'card-title', text: 'Smart Free Trial & Daily Allowance' }),
+        el('p', { className: 'card-desc', text: 'Phase 1: 3 days @ 1 GiB/day → Phase 2: 100 MiB/day free forever · Groups [1, 6] only (Gaming excluded)' })
+      ]),
+      el('div', { className: 'form-grid-3' }, [
+        el('div', { className: 'field' }, [el('label', { text: 'Trial Days' }), trialDaysIn]),
+        el('div', { className: 'field' }, [el('label', { text: 'Trial Daily (MiB)' }), trialDailyIn]),
+        el('div', { className: 'field' }, [el('label', { text: 'Post-Trial (MiB)' }), postTrialIn])
+      ]),
+      el('label', { className: 'checkbox-row' }, [
+        trialEnabledChk,
+        el('span', { text: 'Enable automatic two-phase trial & post-trial free allowance' })
+      ]),
+      el('label', { className: 'checkbox-row' }, [
+        noLogsChk,
+        el('span', { text: 'Expose SHOW_NO_LOGS_CLAIM privacy badge in mobile app' })
+      ]),
+      canTrial
+        ? el('div', null, [el('button', { type: 'submit', className: 'btn btn-primary', text: 'Save Trial Settings' })])
+        : null
+    ]);
 
-  const supCard = el('section', null, 'card stack-md');
-  supCard.appendChild(el('h2', 'Telegram Support Link', 'card-title'));
-  supCard.appendChild(el('p', 'Returned by GET /v1/me and opened by the in-app Support button.', 'card-subtitle'));
-  const supInp = makeInput('url', supportCfg.support_telegram_url || '', 'https://t.me/YourSupportHandle');
-  supInp.disabled = !canSupport;
-  supCard.appendChild(makeField('Support Telegram URL', supInp));
-  supCard.appendChild(el('div', null, 'row-gap')).appendChild(
-    makeBtn(
-      'Save Support Link',
-      'btn-primary',
-      async () => {
+    var gw = overview.gateway || {};
+    var gwCard = el('div', { className: 'card stack-sm' }, [
+      el('div', { className: 'row-between' }, [
+        el('div', null, [
+          el('h2', { className: 'card-title', text: 'Tetra98 v1 Payment Gateway' }),
+          el('p', { className: 'card-desc', text: 'IRR conversion (Toman × 10) & HMAC-SHA256 webhook verification' })
+        ]),
+        badgeEl(String(gw.mode || 'live').toUpperCase(), gw.mode === 'sandbox' ? 'warn' : 'ok')
+      ]),
+      el('div', { className: 'row-gap' }, [
+        badgeEl(gw.configured ? 'API Key Configured' : 'API Key Missing', gw.configured ? 'ok' : 'danger'),
+        badgeEl(gw.webhook_configured ? 'HMAC Webhook Set' : 'Webhook Secret Missing', gw.webhook_configured ? 'ok' : 'warn')
+      ]),
+      el('p', { className: 'muted-sm', text: 'Gateway credentials are managed exclusively via server environment variables and are never exposed to browsers.' })
+    ]);
+
+    var supportIn = el('input', {
+      type: 'url',
+      value: support.support_telegram_url || '',
+      placeholder: 'https://t.me/Echclub_Admin',
+      disabled: !canSupport
+    });
+    var supportCard = el('form', {
+      className: 'card stack-md',
+      onSubmit: async function (ev) {
+        ev.preventDefault();
         try {
           await api('/settings/support', {
             method: 'PUT',
-            body: JSON.stringify({ support_telegram_url: supInp.value.trim() }),
+            body: { support_telegram_url: supportIn.value.trim() }
           });
-          toast('Telegram support link saved.');
-          await loadTab('plans');
+          showToast('Telegram support link saved', 'ok');
+          renderActiveTab();
         } catch (err) {
-          toast(err.message, true);
+          showToast(err.message, 'err');
         }
-      },
-      !canSupport
-    )
-  );
-  lowerGrid.appendChild(supCard);
+      }
+    }, [
+      el('div', { className: 'row-gap' }, [
+        iconWell('send', 'well-blue'),
+        el('div', null, [
+          el('h2', { className: 'card-title', text: 'Telegram Support Destination' }),
+          el('p', { className: 'card-desc', text: 'Synced live to mobile app Settings and Account support actions (https://t.me/...)' })
+        ])
+      ]),
+      el('div', { className: 'row-gap' }, [
+        el('div', { className: 'flex-1' }, supportIn),
+        canSupport ? el('button', { type: 'submit', className: 'btn btn-primary', text: 'Save Support Link' }) : null
+      ])
+    ]);
 
-  box.appendChild(lowerGrid);
-}
+    root.appendChild(el('div', { className: 'two-col-equal' }, [
+      plansCard,
+      el('div', { className: 'stack-lg' }, [trialCard, gwCard])
+    ]));
+    root.appendChild(supportCard);
+  }
 
-/* ==================== TAB 5: SERVER FLEET ==================== */
-async function renderServers(box) {
-  const qs = state.serverGroupFilter !== 'all' ? '?group_id=' + state.serverGroupFilter : '';
-  const nodes = await api('/servers' + qs);
-  const canOps = canRole('operations');
+  /* -------------------- TAB 5: Upstream Probed Catalog (No Fake Node Controls) -------------------- */
 
-  box.textContent = '';
+  async function renderCatalog(root) {
+    var cat = await api('/catalog');
+    clearNode(root);
 
-  const bar = el('section', null, 'card stack-md');
-  const topRow = el('div', null, 'row-between');
-  const seg = el('div', null, 'segmented');
-  [
-    ['all', 'All Groups'],
-    ['1', 'Group 1 · Standard'],
-    ['6', 'Group 6 · Iran Gateway'],
-    ['7', 'Group 7 · Gaming'],
-  ].forEach(([val, label]) => {
-    const b = el('button', label, String(state.serverGroupFilter) === val ? 'active' : '');
-    b.type = 'button';
-    b.addEventListener('click', () => {
-      state.serverGroupFilter = val;
-      loadTab('servers');
+    var canOps = hasRole('operations');
+    var categories = Array.isArray(cat.categories) ? cat.categories : [];
+
+    var statusBanner = el('div', { className: 'card stack-md' }, [
+      el('div', { className: 'row-between' }, [
+        el('div', { className: 'row-gap' }, [
+          iconWell('globe', cat.panel_reachable ? 'well-emerald' : cat.panel_configured ? 'well-amber' : 'well-danger'),
+          el('div', null, [
+            el('h2', { className: 'card-title', text: 'Upstream Reseller Panel Catalog' }),
+            el('p', {
+              className: 'card-desc',
+              text: 'Read-only normalized inventory probed from upstream reseller groups [1, 6, 7]. Node-level edits are intentionally disabled.'
+            })
+          ])
+        ]),
+        el('div', { className: 'row-gap' }, [
+          canOps
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-primary btn-sm',
+                text: 'Probe Upstream Now',
+                onClick: async function () {
+                  try {
+                    var r = await api('/servers/probe', { method: 'POST' });
+                    showToast('Probed ' + (r.probed_servers || 0) + ' server(s) · status: ' + r.status, 'ok');
+                    renderActiveTab();
+                  } catch (err) {
+                    showToast(err.message, 'err');
+                  }
+                }
+              })
+            : null,
+          canOps
+            ? el('button', {
+                type: 'button',
+                className: 'btn btn-secondary btn-sm',
+                text: 'Retry Failed Revocations (' + (cat.failed_revocations || 0) + ')',
+                onClick: async function () {
+                  try {
+                    var s = await api('/panel/retry-revocations', { method: 'POST' });
+                    showToast('Attempted ' + s.attempted + ': ' + s.succeeded + ' succeeded, ' + s.failed + ' failed', 'ok');
+                    renderActiveTab();
+                  } catch (err) {
+                    showToast(err.message, 'err');
+                  }
+                }
+              })
+            : null
+        ])
+      ]),
+      el('div', { className: 'row-gap' }, [
+        badgeEl(
+          !cat.panel_configured ? 'Panel Not Configured' : cat.panel_reachable ? 'Panel Reachable' : 'Panel Awaiting Probe / Degraded',
+          cat.panel_reachable ? 'ok' : cat.panel_configured ? 'warn' : 'danger'
+        ),
+        badgeEl('Circuit: ' + (cat.circuit || 'closed'), cat.circuit === 'closed' ? 'ok' : 'danger'),
+        badgeEl('Last probe: ' + formatDateTime(cat.last_probe_at), 'neutral'),
+        badgeEl('Total probed: ' + (cat.total_servers || 0), 'blue')
+      ])
+    ]);
+
+    var flatServers = [];
+    categories.forEach(function (c) {
+      (c.servers || []).forEach(function (srv) {
+        flatServers.push(Object.assign({}, srv, {
+          category_slug: c.slug,
+          category_name: c.name_en || c.slug
+        }));
+      });
     });
-    seg.appendChild(b);
-  });
-  topRow.appendChild(seg);
 
-  const right = el('div', null, 'row-gap');
-  right.appendChild(
-    makeBtn(
-      'Probe Upstream Panel',
-      'btn-secondary',
-      async () => {
+    var chipItems = [{ slug: 'all', label: 'All (' + flatServers.length + ')' }].concat(
+      categories.map(function (c) {
+        return { slug: c.slug, label: (c.name_en || c.slug) + ' (' + (c.servers ? c.servers.length : 0) + ')' };
+      })
+    );
+
+    var filteredServers = state.catalogCategory === 'all'
+      ? flatServers
+      : flatServers.filter(function (s) { return s.category_slug === state.catalogCategory; });
+
+    var inventoryCard = el('div', { className: 'card stack-md' }, [
+      el('div', { className: 'row-between' }, [
+        el('h2', { className: 'card-title', text: 'Normalized Probed Servers' }),
+        el('div', { className: 'chip-bar' }, chipItems.map(function (ci) {
+          return el('button', {
+            type: 'button',
+            className: 'chip-btn' + (state.catalogCategory === ci.slug ? ' active' : ''),
+            text: ci.label,
+            onClick: function () {
+              state.catalogCategory = ci.slug;
+              renderActiveTab();
+            }
+          });
+        }))
+      ]),
+      filteredServers.length === 0
+        ? emptyStateBox('No data yet')
+        : el('div', { className: 'table-wrap' }, [
+            el('table', { className: 'data-table' }, [
+              el('thead', null, el('tr', null, [
+                el('th', { text: 'Display Label' }),
+                el('th', { text: 'Category' }),
+                el('th', { text: 'Country' }),
+                el('th', { text: 'Upstream Group' }),
+                el('th', { text: 'Protocol' })
+              ])),
+              el(
+                'tbody',
+                null,
+                filteredServers.map(function (srv) {
+                  var isIran = srv.category_slug === 'iran' || srv.country_code === 'IR' || Number(srv.group_id) === 6;
+                  return el('tr', null, [
+                    el('td', null, [
+                      el('div', { className: 'cell-primary', text: srv.display_name_en || srv.label || srv.id }),
+                      isIran ? el('div', { className: 'cell-sub', text: 'Neutral Shield icon · For Iranians abroad' }) : null
+                    ]),
+                    el('td', null, badgeEl(srv.category_name, isIran ? 'blue' : srv.category_slug === 'gaming' ? 'warn' : 'neutral')),
+                    el('td', { text: isIran ? 'Shield (No IR Flag)' : (srv.country_code || '—') }),
+                    el('td', null, el('span', { className: 'mono', text: 'Group ' + (srv.group_id || '-') })),
+                    el('td', { text: srv.protocol || srv.type || 'sing-box' })
+                  ]);
+                })
+              )
+            ])
+          ])
+    ]);
+
+    root.appendChild(statusBanner);
+    root.appendChild(inventoryCard);
+  }
+
+  /* -------------------- TAB 6: Promos & Broadcast (Backed by Real /v1/orders + /v1/app-config) -------------------- */
+
+  async function renderGrowth(root) {
+    var results = await Promise.all([api('/promos'), api('/settings/remote-config')]);
+    var promos = Array.isArray(results[0]) ? results[0] : [];
+    var rc = results[1] || {};
+    clearNode(root);
+
+    var canPromos = hasRole('finance', 'operations');
+    var canRc = hasRole('operations');
+
+    var addPromoForm = null;
+    if (state.promosShowAdd && canPromos) {
+      var pCode = el('input', { type: 'text', placeholder: 'NOWRUZ20', required: true });
+      var pKind = el('select', null, [
+        el('option', { value: 'percent', text: 'Percent Discount (%)' }),
+        el('option', { value: 'bonus_days', text: 'Bonus Days (+days)' })
+      ]);
+      var pVal = el('input', { type: 'number', value: '20', min: '1', max: '90', required: true });
+      var pMax = el('input', { type: 'number', value: '200', min: '1', required: true });
+
+      addPromoForm = el('form', {
+        className: 'inline-form-panel form-grid',
+        onSubmit: async function (ev) {
+          ev.preventDefault();
+          try {
+            await api('/promos', {
+              method: 'POST',
+              body: {
+                code: pCode.value.trim().toUpperCase(),
+                kind: pKind.value,
+                value: Number(pVal.value),
+                max_uses: Number(pMax.value),
+                is_active: true
+              }
+            });
+            state.promosShowAdd = false;
+            showToast('Promo code created', 'ok');
+            renderActiveTab();
+          } catch (err) {
+            showToast(err.message, 'err');
+          }
+        }
+      }, [
+        el('div', { className: 'field' }, [el('label', { text: 'Code' }), pCode]),
+        el('div', { className: 'field' }, [el('label', { text: 'Type' }), pKind]),
+        el('div', { className: 'field' }, [el('label', { text: 'Value (1-90)' }), pVal]),
+        el('div', { className: 'field' }, [el('label', { text: 'Max Uses' }), pMax]),
+        el('button', { type: 'submit', className: 'btn btn-primary', text: 'Create Promo' })
+      ]);
+    }
+
+    var promosCard = el('div', { className: 'card stack-md' }, [
+      el('div', { className: 'card-head' }, [
+        el('div', null, [
+          el('h2', { className: 'card-title', text: 'Promo Codes' }),
+          el('p', { className: 'card-desc', text: 'Atomically redeemed in /v1/orders with max-use protection' })
+        ]),
+        canPromos
+          ? el('button', {
+              type: 'button',
+              className: 'btn btn-primary btn-sm',
+              text: state.promosShowAdd ? 'Close' : '+ New Promo',
+              onClick: function () {
+                state.promosShowAdd = !state.promosShowAdd;
+                renderActiveTab();
+              }
+            })
+          : null
+      ]),
+      addPromoForm,
+      promos.length === 0
+        ? emptyStateBox('No data yet')
+        : el('div', { className: 'table-wrap' }, [
+            el('table', { className: 'data-table' }, [
+              el('thead', null, el('tr', null, [
+                el('th', { text: 'Code' }),
+                el('th', { text: 'Reward' }),
+                el('th', { text: 'Usage' }),
+                el('th', { text: 'State' }),
+                el('th', { className: 'align-right', text: 'Actions' })
+              ])),
+              el(
+                'tbody',
+                null,
+                promos.map(function (pr) {
+                  return el('tr', null, [
+                    el('td', { className: 'cell-primary mono', text: pr.code }),
+                    el('td', { text: pr.kind === 'percent' ? pr.value + '% off' : '+' + pr.value + ' bonus days' }),
+                    el('td', { className: 'mono', text: pr.used_count + ' / ' + pr.max_uses }),
+                    el('td', null, badgeEl(pr.is_active ? 'Active' : 'Paused', pr.is_active ? 'ok' : 'neutral')),
+                    el('td', null, el('div', { className: 'actions-cell' }, [
+                      canPromos
+                        ? el('button', {
+                            type: 'button',
+                            className: 'btn-link',
+                            text: pr.is_active ? 'Pause' : 'Enable',
+                            onClick: async function () {
+                              try {
+                                await api('/promos/' + encodeURIComponent(pr.id), {
+                                  method: 'PATCH',
+                                  body: { is_active: !pr.is_active }
+                                });
+                                showToast('Updated promo ' + pr.code, 'ok');
+                                renderActiveTab();
+                              } catch (err) {
+                                showToast(err.message, 'err');
+                              }
+                            }
+                          })
+                        : null,
+                      canPromos
+                        ? el('button', {
+                            type: 'button',
+                            className: 'btn-link btn-link-danger',
+                            text: 'Delete',
+                            onClick: async function () {
+                              try {
+                                await api('/promos/' + encodeURIComponent(pr.id), { method: 'DELETE' });
+                                showToast('Deleted promo ' + pr.code, 'ok');
+                                renderActiveTab();
+                              } catch (err) {
+                                showToast(err.message, 'err');
+                              }
+                            }
+                          })
+                        : null
+                    ]))
+                  ]);
+                })
+              )
+            ])
+          ])
+    ]);
+
+    var otpChk = el('input', { type: 'checkbox', checked: Boolean(rc.email_otp_enabled), disabled: !canRc });
+    var minVerIn = el('input', { type: 'text', value: rc.min_supported_version || '1.0.0', disabled: !canRc });
+    var latestVerIn = el('input', { type: 'text', value: rc.latest_version || '1.0.0', disabled: !canRc });
+    var forceUpdChk = el('input', { type: 'checkbox', checked: Boolean(rc.force_update), disabled: !canRc });
+    var maintChk = el('input', { type: 'checkbox', checked: Boolean(rc.maintenance_mode), disabled: !canRc });
+    var maintMsgIn = el('input', { type: 'text', value: rc.maintenance_message || '', placeholder: 'Optional maintenance message', disabled: !canRc });
+    var bannerChk = el('input', { type: 'checkbox', checked: Boolean(rc.broadcast_banner_enabled), disabled: !canRc });
+    var bannerFaIn = el('input', { type: 'text', value: rc.broadcast_banner_fa || '', placeholder: 'Persian banner text', disabled: !canRc });
+    var bannerEnIn = el('input', { type: 'text', value: rc.broadcast_banner_en || '', placeholder: 'English banner text', disabled: !canRc });
+
+    var rcCard = el('form', {
+      className: 'card stack-md',
+      onSubmit: async function (ev) {
+        ev.preventDefault();
         try {
-          const res = await api('/servers/probe', { method: 'POST' });
-          toast('Probe status: ' + res.status + ' (' + res.probed_servers + ' servers, circuit ' + res.circuit + ')');
+          await api('/settings/remote-config', {
+            method: 'PUT',
+            body: {
+              email_otp_enabled: otpChk.checked,
+              min_supported_version: minVerIn.value.trim(),
+              latest_version: latestVerIn.value.trim(),
+              force_update: forceUpdChk.checked,
+              maintenance_mode: maintChk.checked,
+              maintenance_message: maintMsgIn.value.trim(),
+              broadcast_banner_enabled: bannerChk.checked,
+              broadcast_banner_fa: bannerFaIn.value.trim(),
+              broadcast_banner_en: bannerEnIn.value.trim()
+            }
+          });
+          showToast('Remote app configuration saved', 'ok');
+          renderActiveTab();
         } catch (err) {
-          toast(err.message, true);
+          showToast(err.message, 'err');
         }
-      },
-      !canOps
-    )
-  );
-  const toggleAddBtn = makeBtn('Add Server Node', 'btn-primary', null, !canOps);
-  right.appendChild(toggleAddBtn);
-  topRow.appendChild(right);
-  bar.appendChild(topRow);
+      }
+    }, [
+      el('div', null, [
+        el('h2', { className: 'card-title', text: 'Remote App Config & Broadcast' }),
+        el('p', { className: 'card-desc', text: 'Controls mobile app gates, Email OTP toggle, and bilingual announcement banners' })
+      ]),
+      el('div', { className: 'form-grid' }, [
+        el('div', { className: 'field' }, [el('label', { text: 'Min Supported Version' }), minVerIn]),
+        el('div', { className: 'field' }, [el('label', { text: 'Latest Version' }), latestVerIn]),
+        el('div', { className: 'field' }, [el('label', { text: 'Maintenance Message' }), maintMsgIn])
+      ]),
+      el('div', { className: 'form-grid' }, [
+        el('div', { className: 'field' }, [el('label', { text: 'Broadcast Banner (FA)' }), bannerFaIn]),
+        el('div', { className: 'field' }, [el('label', { text: 'Broadcast Banner (EN)' }), bannerEnIn])
+      ]),
+      el('label', { className: 'checkbox-row' }, [otpChk, el('span', { text: 'Enable Email OTP login in mobile app' })]),
+      el('label', { className: 'checkbox-row' }, [forceUpdChk, el('span', { text: 'Require Force Update below min supported version' })]),
+      el('label', { className: 'checkbox-row' }, [maintChk, el('span', { text: 'Enable Maintenance Kill-Switch (blocks app launch)' })]),
+      el('label', { className: 'checkbox-row' }, [bannerChk, el('span', { text: 'Show broadcast announcement banner in mobile app' })]),
+      canRc ? el('div', null, [el('button', { type: 'submit', className: 'btn btn-primary', text: 'Save Remote Config' })]) : null
+    ]);
 
-  // Add Server Node Form
-  const form = document.createElement('form');
-  form.className = 'stack-md hidden';
-  const g1 = el('div', null, 'form-grid-4');
-  const ccInp = makeInput('text', 'DE', 'DE');
-  ccInp.maxLength = 4;
-  ccInp.required = true;
-  const countryInp = makeInput('text', 'Germany', 'Germany');
-  countryInp.required = true;
-  const cityInp = makeInput('text', 'Frankfurt', 'Frankfurt');
-  cityInp.required = true;
-  const grpSel = makeSelect([['1', 'Group 1 · Standard'], ['6', 'Group 6 · Iran Gateway'], ['7', 'Group 7 · Gaming']], '1');
-  g1.appendChild(makeField('Country Code', ccInp));
-  g1.appendChild(makeField('Country', countryInp));
-  g1.appendChild(makeField('City', cityInp));
-  g1.appendChild(makeField('Group', grpSel));
+    root.appendChild(promosCard);
+    root.appendChild(rcCard);
+  }
 
-  const g2 = el('div', null, 'form-grid-4');
-  const protoSel = makeSelect(
-    [['VLESS Reality', 'VLESS Reality'], ['Trojan TLS', 'Trojan TLS'], ['WireGuard', 'WireGuard'], ['Hysteria2', 'Hysteria2']],
-    'VLESS Reality'
-  );
-  const hostInp = makeInput('text', '', 'de-fra-01.edge.persiaping.net');
-  hostInp.required = true;
-  const pingInp = makeInput('number', '42');
-  const maxTunInp = makeInput('number', '800');
-  g2.appendChild(makeField('Protocol', protoSel));
-  g2.appendChild(makeField('Hostname', hostInp));
-  g2.appendChild(makeField('Ping (ms)', pingInp));
-  g2.appendChild(makeField('Max Tunnels', maxTunInp));
+  /* -------------------- TAB 7: Category Rules & Live Normalizer Preview -------------------- */
 
-  form.appendChild(g1);
-  form.appendChild(g2);
-  const submitNodeBtn = el('button', 'Save Server Node', 'btn btn-primary');
-  submitNodeBtn.type = 'submit';
-  form.appendChild(el('div', null, 'row-gap')).appendChild(submitNodeBtn);
+  async function renderRules(root) {
+    var rules = await api('/category-rules');
+    clearNode(root);
 
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      await api('/servers', {
-        method: 'POST',
-        body: JSON.stringify({
-          country_code: ccInp.value.trim().toUpperCase(),
-          country_en: countryInp.value.trim(),
-          city_en: cityInp.value.trim(),
-          group_id: Number(grpSel.value),
-          protocol: protoSel.value,
-          host: hostInp.value.trim(),
-          ping_ms: Number(pingInp.value || 40),
-          max_tunnels: Number(maxTunInp.value || 800),
-        }),
-      });
-      toast('Server node added.');
-      await loadTab('servers');
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-  toggleAddBtn.addEventListener('click', () => form.classList.toggle('hidden'));
-  bar.appendChild(form);
-  box.appendChild(bar);
+    var canOps = hasRole('operations');
+    var list = Array.isArray(rules) ? rules : [];
 
-  const listCard = el('section', null, 'card');
-  if (!nodes.length) {
-    const empty = el('div', null, 'empty-state');
-    empty.appendChild(el('strong', 'No server nodes tracked yet'));
-    empty.appendChild(el('p', 'Add your VPN edge nodes above or probe your upstream Marzban/PasarGuard panel.', 'muted'));
-    listCard.appendChild(empty);
-  } else {
-    const wrap = el('div', null, 'table-wrap');
-    const table = document.createElement('table');
-    const thead = document.createElement('thead');
-    const hr = document.createElement('tr');
-    ['Location', 'Host', 'Group', 'Protocol', 'Ping', 'Status', 'Actions'].forEach((h) => hr.appendChild(el('th', h)));
-    thead.appendChild(hr);
-    table.appendChild(thead);
-    const tbody = document.createElement('tbody');
-    const cycleNext = { online: 'maintenance', maintenance: 'degraded', degraded: 'online' };
-    nodes.forEach((n) => {
-      const tr = document.createElement('tr');
-      tr.appendChild(el('td', n.country_code + ' · ' + n.country_en + ' / ' + n.city_en));
-      tr.appendChild(el('td', n.host, 'mono'));
-      tr.appendChild(el('td', 'G' + n.group_id, 'mono'));
-      tr.appendChild(el('td', n.protocol));
-      tr.appendChild(el('td', n.ping_ms + ' ms', 'mono'));
-      tr.appendChild(el('td', n.status, statusClass(n.status)));
-      const act = document.createElement('td');
-      const actRow = el('div', null, 'row-gap');
-      actRow.appendChild(
-        makeBtn(
-          'Set ' + (cycleNext[n.status] || 'online'),
-          'btn-secondary btn-sm',
-          async () => {
+    var slugIn = el('input', { type: 'text', placeholder: 'streaming', required: true });
+    var nameEnIn = el('input', { type: 'text', placeholder: 'Streaming', required: true });
+    var nameFaIn = el('input', { type: 'text', placeholder: 'استریم', required: true });
+    var matchTypeSel = el('select', null, [
+      el('option', { value: 'regex', text: 'regex' }),
+      el('option', { value: 'group_id', text: 'group_id' }),
+      el('option', { value: 'compound_flags', text: 'compound_flags' })
+    ]);
+    var matchValIn = el('input', { type: 'text', placeholder: 'Regex or group ID', required: true });
+    var priorityIn = el('input', { type: 'number', value: '80', min: '0', max: '1000' });
+
+    var addRuleForm = canOps
+      ? el('form', {
+          className: 'inline-form-panel form-grid',
+          onSubmit: async function (ev) {
+            ev.preventDefault();
             try {
-              await api('/servers/' + n.id, {
-                method: 'PATCH',
-                body: JSON.stringify({ status: cycleNext[n.status] || 'online' }),
+              await api('/category-rules', {
+                method: 'POST',
+                body: {
+                  category_slug: slugIn.value.trim().toLowerCase(),
+                  name_en: nameEnIn.value.trim(),
+                  name_fa: nameFaIn.value.trim(),
+                  match_type: matchTypeSel.value,
+                  match_value: matchValIn.value.trim(),
+                  priority: Number(priorityIn.value || 50),
+                  sort_order: 10,
+                  is_active: true
+                }
               });
-              toast('Updated node status.');
-              await loadTab('servers');
+              showToast('Category rule added', 'ok');
+              renderActiveTab();
             } catch (err) {
-              toast(err.message, true);
+              showToast(err.message, 'err');
             }
-          },
-          !canOps
-        )
-      );
-      actRow.appendChild(
-        makeBtn(
-          'Delete',
-          'btn-danger btn-sm',
-          async () => {
-            try {
-              await api('/servers/' + n.id, { method: 'DELETE' });
-              toast('Removed server node.');
-              await loadTab('servers');
-            } catch (err) {
-              toast(err.message, true);
-            }
-          },
-          !canOps
-        )
-      );
-      act.appendChild(actRow);
-      tr.appendChild(act);
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-    listCard.appendChild(wrap);
-  }
-  box.appendChild(listCard);
-}
-
-/* ==================== TAB 6: GROWTH & REMOTE CONFIG ==================== */
-async function renderGrowth(box) {
-  const [promos, cfg] = await Promise.all([api('/promos'), api('/settings/remote-config')]);
-  const canPromos = canRole('finance', 'operations');
-  const canRemote = canRole('operations');
-
-  box.textContent = '';
-  const grid = el('div', null, 'grid-2');
-
-  // Promo Codes Card
-  const promoCard = el('section', null, 'card stack-md');
-  promoCard.appendChild(el('h2', 'Discount & Gift Promo Codes', 'card-title'));
-  promoCard.appendChild(el('p', 'Create launch discount codes or bonus subscription day vouchers.', 'card-subtitle'));
-
-  const pForm = document.createElement('form');
-  pForm.className = 'stack-md';
-  const pf1 = el('div', null, 'form-grid-2');
-  const codeInp = makeInput('text', '', 'e.g. LAUNCH25');
-  codeInp.required = true;
-  codeInp.disabled = !canPromos;
-  const kindSel = makeSelect([['percent', 'Percentage Off (%)'], ['bonus_days', 'Bonus Days (+d)']], 'percent');
-  kindSel.disabled = !canPromos;
-  pf1.appendChild(makeField('Code', codeInp));
-  pf1.appendChild(makeField('Type', kindSel));
-
-  const pf2 = el('div', null, 'form-grid-3');
-  const valInp = makeInput('number', '25');
-  valInp.min = '1';
-  valInp.max = '90';
-  valInp.disabled = !canPromos;
-  const maxInp = makeInput('number', '250');
-  maxInp.min = '1';
-  maxInp.disabled = !canPromos;
-  const expInp = makeInput('date', '2027-03-30');
-  expInp.disabled = !canPromos;
-  pf2.appendChild(makeField('Value (% or Days)', valInp));
-  pf2.appendChild(makeField('Max Uses', maxInp));
-  pf2.appendChild(makeField('Expires (optional)', expInp));
-
-  pForm.appendChild(pf1);
-  pForm.appendChild(pf2);
-  const pSubmit = el('button', 'Create Promo Code', 'btn btn-primary');
-  pSubmit.type = 'submit';
-  pSubmit.disabled = !canPromos;
-  pForm.appendChild(el('div', null, 'row-gap')).appendChild(pSubmit);
-
-  pForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      const expiresVal = expInp.value ? expInp.value + 'T23:59:59Z' : null;
-      await api('/promos', {
-        method: 'POST',
-        body: JSON.stringify({
-          code: codeInp.value.trim().toUpperCase(),
-          kind: kindSel.value,
-          value: Number(valInp.value),
-          max_uses: Number(maxInp.value),
-          expires_at: expiresVal,
-          is_active: true,
-        }),
-      });
-      toast('Promo code created.');
-      await loadTab('growth');
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-  promoCard.appendChild(pForm);
-  promoCard.appendChild(el('div', null, 'divider'));
-
-  if (!promos.length) {
-    promoCard.appendChild(el('p', 'No promo codes created yet.', 'muted'));
-  } else {
-    const wrap = el('div', null, 'table-wrap');
-    const table = document.createElement('table');
-    const thead = document.createElement('thead');
-    const hr = document.createElement('tr');
-    ['Code', 'Reward', 'Usage', 'Status', 'Actions'].forEach((h) => hr.appendChild(el('th', h)));
-    thead.appendChild(hr);
-    table.appendChild(thead);
-    const tbody = document.createElement('tbody');
-    promos.forEach((p) => {
-      const tr = document.createElement('tr');
-      tr.appendChild(el('td', p.code, 'mono'));
-      tr.appendChild(el('td', p.kind === 'percent' ? p.value + '% off' : '+' + p.value + ' days'));
-      tr.appendChild(el('td', p.used_count + ' / ' + p.max_uses, 'mono'));
-      tr.appendChild(el('td', p.is_active ? 'active' : 'paused', p.is_active ? 'status-ok' : 'status-warn'));
-      const act = document.createElement('td');
-      const actRow = el('div', null, 'row-gap');
-      actRow.appendChild(
-        makeBtn(
-          p.is_active ? 'Pause' : 'Resume',
-          'btn-secondary btn-sm',
-          async () => {
-            try {
-              await api('/promos/' + p.id, {
-                method: 'PATCH',
-                body: JSON.stringify({ is_active: !p.is_active }),
-              });
-              toast('Promo updated.');
-              await loadTab('growth');
-            } catch (err) {
-              toast(err.message, true);
-            }
-          },
-          !canPromos
-        )
-      );
-      actRow.appendChild(
-        makeBtn(
-          'Delete',
-          'btn-danger btn-sm',
-          async () => {
-            try {
-              await api('/promos/' + p.id, { method: 'DELETE' });
-              toast('Promo deleted.');
-              await loadTab('growth');
-            } catch (err) {
-              toast(err.message, true);
-            }
-          },
-          !canPromos
-        )
-      );
-      act.appendChild(actRow);
-      tr.appendChild(act);
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-    promoCard.appendChild(wrap);
-  }
-  grid.appendChild(promoCard);
-
-  // Remote Config & Kill-Switch Card
-  const cfgCard = el('section', null, 'card stack-md');
-  cfgCard.appendChild(el('h2', 'App Remote Config & Kill-Switch', 'card-title'));
-  cfgCard.appendChild(el('p', 'Control minimum Android app version, maintenance mode, and in-app broadcast notices.', 'card-subtitle'));
-
-  const cForm = document.createElement('form');
-  cForm.className = 'stack-md';
-  const vGrid = el('div', null, 'form-grid-2');
-  const minVerInp = makeInput('text', cfg.min_supported_version || '1.0.0');
-  minVerInp.disabled = !canRemote;
-  const latVerInp = makeInput('text', cfg.latest_version || '1.0.0');
-  latVerInp.disabled = !canRemote;
-  vGrid.appendChild(makeField('Min Supported Version', minVerInp));
-  vGrid.appendChild(makeField('Latest Version', latVerInp));
-  cForm.appendChild(vGrid);
-
-  const emailOtpCb = makeCheckbox('Enable Email OTP Login in Android App (requires SMTP)', Boolean(cfg.email_otp_enabled), !canRemote);
-  const forceCb = makeCheckbox('Force update below minimum version', cfg.force_update, !canRemote);
-  const maintCb = makeCheckbox('Enable Maintenance Mode (Kill-Switch)', cfg.maintenance_mode, !canRemote);
-  const bannerCb = makeCheckbox('Show Broadcast Banner in App', cfg.broadcast_banner_enabled, !canRemote);
-  cForm.appendChild(emailOtpCb.wrapper);
-  cForm.appendChild(forceCb.wrapper);
-  cForm.appendChild(maintCb.wrapper);
-
-  const maintMsg = makeInput('text', cfg.maintenance_message || '', 'Scheduled maintenance notice...');
-  maintMsg.disabled = !canRemote;
-  cForm.appendChild(makeField('Maintenance Message', maintMsg));
-
-  cForm.appendChild(bannerCb.wrapper);
-  const bFa = makeInput('text', cfg.broadcast_banner_fa || '', 'متن اطلاعیه فارسی...');
-  bFa.disabled = !canRemote;
-  const bEn = makeInput('text', cfg.broadcast_banner_en || '', 'English broadcast message...');
-  bEn.disabled = !canRemote;
-  cForm.appendChild(makeField('Broadcast Banner (Persian)', bFa));
-  cForm.appendChild(makeField('Broadcast Banner (English)', bEn));
-
-  const saveCfgBtn = el('button', 'Save Remote Config', 'btn btn-primary');
-  saveCfgBtn.type = 'submit';
-  saveCfgBtn.disabled = !canRemote;
-  cForm.appendChild(el('div', null, 'row-gap')).appendChild(saveCfgBtn);
-
-  cForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      await api('/settings/remote-config', {
-        method: 'PUT',
-        body: JSON.stringify({
-          email_otp_enabled: emailOtpCb.input.checked,
-          min_supported_version: minVerInp.value.trim(),
-          latest_version: latVerInp.value.trim(),
-          force_update: forceCb.input.checked,
-          maintenance_mode: maintCb.input.checked,
-          maintenance_message: maintMsg.value.trim(),
-          broadcast_banner_enabled: bannerCb.input.checked,
-          broadcast_banner_fa: bFa.value.trim(),
-          broadcast_banner_en: bEn.value.trim(),
-        }),
-      });
-      toast('Remote config saved.');
-      await loadTab('growth');
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-  cfgCard.appendChild(cForm);
-  grid.appendChild(cfgCard);
-
-  box.appendChild(grid);
-}
-
-/* ==================== TAB 7: CATEGORY RULES & NORMALIZER ==================== */
-async function renderRules(box) {
-  const rules = await api('/category-rules');
-  const canOps = canRole('operations');
-
-  box.textContent = '';
-
-  const rulesCard = el('section', null, 'card stack-md');
-  const header = el('div', null, 'card-header');
-  const hLeft = el('div');
-  hLeft.appendChild(el('h2', 'Server Normalization Category Rules', 'card-title'));
-  hLeft.appendChild(el('p', 'Rules map raw upstream panel tags into clean app categories (Disruption, Gaming, Iran, Streaming).', 'card-subtitle'));
-  header.appendChild(hLeft);
-  const toggleBtn = makeBtn('Add Rule', 'btn-primary', null, !canOps);
-  header.appendChild(toggleBtn);
-  rulesCard.appendChild(header);
-
-  // Create Rule Form
-  const rForm = document.createElement('form');
-  rForm.className = 'stack-md hidden';
-  const rg1 = el('div', null, 'form-grid-3');
-  const slugInp = makeInput('text', '', 'e.g. streaming');
-  slugInp.required = true;
-  const enInp = makeInput('text', '', 'Streaming');
-  enInp.required = true;
-  const faInp = makeInput('text', '', 'استریم');
-  faInp.required = true;
-  rg1.appendChild(makeField('Category Slug', slugInp));
-  rg1.appendChild(makeField('English Name', enInp));
-  rg1.appendChild(makeField('Persian Name', faInp));
-
-  const rg2 = el('div', null, 'form-grid-4');
-  const mType = makeSelect([['regex', 'Regex'], ['group_id', 'Group ID'], ['compound_flags', 'Compound Flags']], 'regex');
-  const mVal = makeInput('text', '', '(?i)netflix|youtube');
-  mVal.required = true;
-  const prioInp = makeInput('number', '75');
-  const sortInp = makeInput('number', '6');
-  rg2.appendChild(makeField('Match Type', mType));
-  rg2.appendChild(makeField('Match Value', mVal));
-  rg2.appendChild(makeField('Priority', prioInp));
-  rg2.appendChild(makeField('Sort Order', sortInp));
-
-  rForm.appendChild(rg1);
-  rForm.appendChild(rg2);
-  const addRuleSubmit = el('button', 'Create Rule', 'btn btn-primary');
-  addRuleSubmit.type = 'submit';
-  rForm.appendChild(el('div', null, 'row-gap')).appendChild(addRuleSubmit);
-
-  rForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      await api('/category-rules', {
-        method: 'POST',
-        body: JSON.stringify({
-          category_slug: slugInp.value.trim().toLowerCase(),
-          name_en: enInp.value.trim(),
-          name_fa: faInp.value.trim(),
-          match_type: mType.value,
-          match_value: mVal.value.trim(),
-          priority: Number(prioInp.value || 50),
-          sort_order: Number(sortInp.value || 10),
-          is_active: true,
-        }),
-      });
-      toast('Category rule created.');
-      await loadTab('rules');
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-  toggleBtn.addEventListener('click', () => rForm.classList.toggle('hidden'));
-  rulesCard.appendChild(rForm);
-
-  const wrap = el('div', null, 'table-wrap');
-  const table = document.createElement('table');
-  const thead = document.createElement('thead');
-  const hr = document.createElement('tr');
-  ['Category', 'Match Type', 'Match Value', 'Priority', 'Status', 'Actions'].forEach((h) => hr.appendChild(el('th', h)));
-  thead.appendChild(hr);
-  table.appendChild(thead);
-  const tbody = document.createElement('tbody');
-  rules.forEach((r) => {
-    const tr = document.createElement('tr');
-    tr.appendChild(el('td', r.category_slug + ' (' + r.name_en + ' / ' + r.name_fa + ')'));
-    tr.appendChild(el('td', r.match_type, 'mono'));
-    tr.appendChild(el('td', r.match_value, 'mono'));
-    tr.appendChild(el('td', String(r.priority), 'mono'));
-    tr.appendChild(el('td', r.is_active ? 'active' : 'paused', r.is_active ? 'status-ok' : 'status-warn'));
-    const act = document.createElement('td');
-    const actRow = el('div', null, 'row-gap');
-    actRow.appendChild(
-      makeBtn(
-        r.is_active ? 'Disable' : 'Enable',
-        'btn-secondary btn-sm',
-        async () => {
-          try {
-            await api('/category-rules/' + r.id, {
-              method: 'PUT',
-              body: JSON.stringify({
-                category_slug: r.category_slug,
-                name_fa: r.name_fa,
-                name_en: r.name_en,
-                subtitle_fa: r.subtitle_fa,
-                subtitle_en: r.subtitle_en,
-                match_type: r.match_type,
-                match_value: r.match_value,
-                priority: r.priority,
-                sort_order: r.sort_order,
-                is_active: !r.is_active,
-              }),
-            });
-            toast('Rule updated.');
-            await loadTab('rules');
-          } catch (err) {
-            toast(err.message, true);
           }
-        },
-        !canOps
-      )
-    );
-    actRow.appendChild(
-      makeBtn(
-        'Delete',
-        'btn-danger btn-sm',
-        async () => {
-          try {
-            await api('/category-rules/' + r.id, { method: 'DELETE' });
-            toast('Category rule deleted.');
-            await loadTab('rules');
-          } catch (err) {
-            toast(err.message, true);
-          }
-        },
-        !canOps
-      )
-    );
-    act.appendChild(actRow);
-    tr.appendChild(act);
-    tbody.appendChild(tr);
-  });
-  table.appendChild(tbody);
-  wrap.appendChild(table);
-  rulesCard.appendChild(wrap);
-  box.appendChild(rulesCard);
+        }, [
+          el('div', { className: 'field' }, [el('label', { text: 'Slug' }), slugIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Name (EN)' }), nameEnIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Name (FA)' }), nameFaIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Match Type' }), matchTypeSel]),
+          el('div', { className: 'field' }, [el('label', { text: 'Pattern / Group' }), matchValIn]),
+          el('div', { className: 'field' }, [el('label', { text: 'Priority' }), priorityIn]),
+          el('button', { type: 'submit', className: 'btn btn-primary', text: '+ Add Rule' })
+        ])
+      : null;
 
-  // Live Normalizer Dry-Run Preview
-  const prevCard = el('section', null, 'card stack-md');
-  prevCard.appendChild(el('h2', 'Normalizer Dry-Run Preview', 'card-title'));
-  prevCard.appendChild(el('p', 'Test active database category rules against sample raw panel server tags.', 'card-subtitle'));
-  const sampleArea = document.createElement('textarea');
-  sampleArea.className = 'mono';
-  sampleArea.value = JSON.stringify(
-    [
-      { group_id: 1, tag: '🇩🇪 Germany Frankfurt #1' },
-      { group_id: 1, tag: '🇮🇷🇩🇪 Disruption Relay' },
-      { group_id: 7, tag: '🇳🇱 Gaming Low-Ping' },
-      { group_id: 6, tag: '🇮🇷 Tehran Direct Gateway' },
-    ],
-    null,
-    2
-  );
-  const outPre = el('pre', 'Click "Run Preview" to test rules against these samples.', 'code-preview');
-  const runBtn = makeBtn('Run Preview', 'btn-primary', async () => {
-    try {
-      const parsed = JSON.parse(sampleArea.value);
-      const res = await api('/normalizer/preview', { method: 'POST', body: JSON.stringify(parsed) });
-      outPre.textContent = JSON.stringify(res, null, 2);
-    } catch (err) {
-      outPre.textContent = 'Error: ' + err.message;
-    }
-  });
-  prevCard.appendChild(sampleArea);
-  prevCard.appendChild(el('div', null, 'row-gap')).appendChild(runBtn);
-  prevCard.appendChild(outPre);
-  box.appendChild(prevCard);
-}
+    var rulesCard = el('div', { className: 'card stack-md' }, [
+      el('div', null, [
+        el('h2', { className: 'card-title', text: 'Category Mapping Rules' }),
+        el('p', { className: 'card-desc', text: 'Stored in PostgreSQL · Empty categories are automatically hidden from the mobile app' })
+      ]),
+      list.length === 0
+        ? emptyStateBox('No data yet')
+        : el('div', { className: 'table-wrap' }, [
+            el('table', { className: 'data-table' }, [
+              el('thead', null, el('tr', null, [
+                el('th', { text: 'Category' }),
+                el('th', { text: 'Match Type' }),
+                el('th', { text: 'Pattern / Group' }),
+                el('th', { text: 'Priority' }),
+                el('th', { text: 'State' }),
+                el('th', { className: 'align-right', text: 'Actions' })
+              ])),
+              el(
+                'tbody',
+                null,
+                list.map(function (r) {
+                  return el('tr', null, [
+                    el('td', null, [
+                      el('div', { className: 'cell-primary', text: r.name_en + ' · ' + r.name_fa }),
+                      r.subtitle_en ? el('div', { className: 'cell-sub', text: r.subtitle_en }) : null
+                    ]),
+                    el('td', { className: 'mono', text: r.match_type }),
+                    el('td', { className: 'mono', text: r.match_value }),
+                    el('td', { className: 'mono', text: String(r.priority) }),
+                    el('td', null, badgeEl(r.is_active ? 'Active' : 'Paused', r.is_active ? 'ok' : 'neutral')),
+                    el('td', null, el('div', { className: 'actions-cell' }, [
+                      canOps
+                        ? el('button', {
+                            type: 'button',
+                            className: 'btn-link',
+                            text: r.is_active ? 'Pause' : 'Enable',
+                            onClick: async function () {
+                              try {
+                                await api('/category-rules/' + encodeURIComponent(r.id), {
+                                  method: 'PUT',
+                                  body: {
+                                    category_slug: r.category_slug,
+                                    name_fa: r.name_fa,
+                                    name_en: r.name_en,
+                                    subtitle_fa: r.subtitle_fa,
+                                    subtitle_en: r.subtitle_en,
+                                    match_type: r.match_type,
+                                    match_value: r.match_value,
+                                    priority: r.priority,
+                                    sort_order: r.sort_order,
+                                    is_active: !r.is_active
+                                  }
+                                });
+                                showToast('Updated rule ' + r.category_slug, 'ok');
+                                renderActiveTab();
+                              } catch (err) {
+                                showToast(err.message, 'err');
+                              }
+                            }
+                          })
+                        : null,
+                      canOps
+                        ? el('button', {
+                            type: 'button',
+                            className: 'btn-link btn-link-danger',
+                            text: 'Delete',
+                            onClick: async function () {
+                              try {
+                                await api('/category-rules/' + encodeURIComponent(r.id), { method: 'DELETE' });
+                                showToast('Deleted rule ' + r.category_slug, 'ok');
+                                renderActiveTab();
+                              } catch (err) {
+                                showToast(err.message, 'err');
+                              }
+                            }
+                          })
+                        : null
+                    ]))
+                  ]);
+                })
+              )
+            ])
+          ]),
+      addRuleForm
+    ]);
 
-/* ==================== TAB 8: SECURITY, OPERATORS & AUDIT LOG ==================== */
-async function renderSecurity(box) {
-  const qs = state.auditSearch ? '?q=' + encodeURIComponent(state.auditSearch) + '&limit=150' : '?limit=150';
-  const [operators, policy, logs] = await Promise.all([
-    api('/operators'),
-    api('/settings/security'),
-    api('/audit-logs' + qs),
-  ]);
-  const isSuperAdmin = canRole();
+    var previewResultsWrap = el('div', { className: 'stack-sm' });
 
-  box.textContent = '';
-
-  const topGrid = el('div', null, 'grid-2');
-
-  // Operators & RBAC Card
-  const opCard = el('section', null, 'card stack-md');
-  opCard.appendChild(el('h2', 'Operators & Access Control (RBAC)', 'card-title'));
-  opCard.appendChild(el('p', 'Super Admins can invite team operators with scoped roles. Every operator must enroll TOTP 2FA on first sign-in.', 'card-subtitle'));
-
-  const opForm = document.createElement('form');
-  opForm.className = 'stack-md';
-  const og1 = el('div', null, 'form-grid-2');
-  const uInp = makeInput('text', '', 'ops_mina');
-  uInp.required = true;
-  uInp.disabled = !isSuperAdmin;
-  const eInp = makeInput('email', '', 'mina@persiaping.app');
-  eInp.disabled = !isSuperAdmin;
-  og1.appendChild(makeField('Username', uInp));
-  og1.appendChild(makeField('Email (optional)', eInp));
-
-  const og2 = el('div', null, 'form-grid-2');
-  const roleSel = makeSelect(
-    [
-      ['super_admin', 'Super Admin'],
-      ['operations', 'Operations'],
-      ['finance', 'Finance'],
-      ['support', 'Support'],
-    ],
-    'support'
-  );
-  roleSel.disabled = !isSuperAdmin;
-  const passInp = makeInput('password', '', 'Min 10 characters');
-  passInp.minLength = 10;
-  passInp.required = true;
-  passInp.disabled = !isSuperAdmin;
-  og2.appendChild(makeField('Role', roleSel));
-  og2.appendChild(makeField('Initial Password', passInp));
-
-  opForm.appendChild(og1);
-  opForm.appendChild(og2);
-  const addOpSubmit = el('button', 'Create Operator', 'btn btn-primary');
-  addOpSubmit.type = 'submit';
-  addOpSubmit.disabled = !isSuperAdmin;
-  opForm.appendChild(el('div', null, 'row-gap')).appendChild(addOpSubmit);
-
-  opForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      await api('/operators', {
-        method: 'POST',
-        body: JSON.stringify({
-          username: uInp.value.trim(),
-          email: eInp.value.trim() || null,
-          role: roleSel.value,
-          password: passInp.value,
-        }),
-      });
-      toast('Operator created. They must enroll 2FA on first sign-in.');
-      await loadTab('security');
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-  opCard.appendChild(opForm);
-  opCard.appendChild(el('div', null, 'divider'));
-
-  const opWrap = el('div', null, 'table-wrap');
-  const opTable = document.createElement('table');
-  const opHead = document.createElement('thead');
-  const opHr = document.createElement('tr');
-  ['Username', 'Role', '2FA', 'Status', 'Action'].forEach((h) => opHr.appendChild(el('th', h)));
-  opHead.appendChild(opHr);
-  opTable.appendChild(opHead);
-  const opBody = document.createElement('tbody');
-  operators.forEach((op) => {
-    const tr = document.createElement('tr');
-    const nameTd = document.createElement('td');
-    nameTd.appendChild(el('div', op.username, 'check-title'));
-    if (op.email) nameTd.appendChild(el('div', op.email, 'check-detail'));
-    tr.appendChild(nameTd);
-    tr.appendChild(el('td', op.role, 'mono'));
-    tr.appendChild(el('td', op.totp_enabled ? 'enabled' : 'pending', op.totp_enabled ? 'status-ok' : 'status-warn'));
-    tr.appendChild(el('td', op.is_active ? 'active' : 'disabled', op.is_active ? 'status-ok' : 'status-bad'));
-    const act = document.createElement('td');
-    const isSelf = currentAdmin && currentAdmin.id === op.id;
-    act.appendChild(
-      makeBtn(
-        op.is_active ? 'Disable' : 'Enable',
-        op.is_active ? 'btn-danger btn-sm' : 'btn-secondary btn-sm',
-        async () => {
-          try {
-            await api('/operators/' + op.id, {
-              method: 'PATCH',
-              body: JSON.stringify({ is_active: !op.is_active }),
-            });
-            toast('Operator status updated.');
-            await loadTab('security');
-          } catch (err) {
-            toast(err.message, true);
-          }
-        },
-        !isSuperAdmin || isSelf
-      )
-    );
-    tr.appendChild(act);
-    opBody.appendChild(tr);
-  });
-  opTable.appendChild(opBody);
-  opWrap.appendChild(opTable);
-  opCard.appendChild(opWrap);
-  topGrid.appendChild(opCard);
-
-  // Security Policy Card
-  const polCard = el('section', null, 'card stack-md');
-  polCard.appendChild(el('h2', 'Security Policy', 'card-title'));
-  polCard.appendChild(el('p', 'Stored in database settings and audited on every modification.', 'card-subtitle'));
-
-  const polForm = document.createElement('form');
-  polForm.className = 'stack-md';
-  const twoFaNote = el('div', 'Mandatory TOTP 2FA: Always Enforced (cannot be disabled via web console)', 'check-detail');
-  const cbInt = makeCheckbox('Require Play Integrity attestation on mobile auth', policy.play_integrity_enforce, !isSuperAdmin);
-  const cbDisp = makeCheckbox('Block disposable email domains', policy.block_disposable_emails, !isSuperAdmin);
-  polForm.appendChild(twoFaNote);
-  polForm.appendChild(cbInt.wrapper);
-  polForm.appendChild(cbDisp.wrapper);
-
-  const pg = el('div', null, 'form-grid-3');
-  const maxDev = makeInput('number', policy.max_devices_per_account);
-  maxDev.disabled = !isSuperAdmin;
-  const ttlMin = makeInput('number', policy.admin_session_ttl_minutes);
-  ttlMin.disabled = !isSuperAdmin;
-  const rl5m = makeInput('number', policy.rate_limit_login_per_5m);
-  rl5m.disabled = !isSuperAdmin;
-  pg.appendChild(makeField('Max Devices', maxDev));
-  pg.appendChild(makeField('Session TTL (min)', ttlMin));
-  pg.appendChild(makeField('Login Limit / 5m', rl5m));
-  polForm.appendChild(pg);
-
-  const cidrInp = makeInput('text', policy.allowed_admin_cidrs || '', 'e.g. 203.0.113.0/24 (optional)');
-  cidrInp.disabled = !isSuperAdmin;
-  polForm.appendChild(makeField('Allowed Admin CIDRs', cidrInp));
-
-  const savePolBtn = el('button', 'Save Security Policy', 'btn btn-primary');
-  savePolBtn.type = 'submit';
-  savePolBtn.disabled = !isSuperAdmin;
-  polForm.appendChild(el('div', null, 'row-gap')).appendChild(savePolBtn);
-
-  polForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    try {
-      await api('/settings/security', {
-        method: 'PUT',
-        body: JSON.stringify({
-          play_integrity_enforce: cbInt.input.checked,
-          block_disposable_emails: cbDisp.input.checked,
-          max_devices_per_account: Number(maxDev.value),
-          admin_session_ttl_minutes: Number(ttlMin.value),
-          rate_limit_login_per_5m: Number(rl5m.value),
-          allowed_admin_cidrs: cidrInp.value.trim(),
-        }),
-      });
-      toast('Security policy saved.');
-      await loadTab('security');
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-  polCard.appendChild(polForm);
-  topGrid.appendChild(polCard);
-
-  box.appendChild(topGrid);
-
-  // Audit Log Table
-  const logCard = el('section', null, 'card stack-md');
-  const logHeader = el('div', null, 'row-between');
-  logHeader.appendChild(el('h2', 'Audit Log', 'card-title'));
-  const logSearchRow = el('div', null, 'row-gap');
-  const logSearchInp = makeInput('search', state.auditSearch, 'Filter action (e.g. plan_updated)');
-  logSearchInp.style.width = '240px';
-  const logFilterBtn = makeBtn('Filter', 'btn-secondary', () => {
-    state.auditSearch = logSearchInp.value.trim();
-    loadTab('security');
-  });
-  logSearchInp.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      state.auditSearch = logSearchInp.value.trim();
-      loadTab('security');
-    }
-  });
-  logSearchRow.appendChild(logSearchInp);
-  logSearchRow.appendChild(logFilterBtn);
-  logHeader.appendChild(logSearchRow);
-  logCard.appendChild(logHeader);
-
-  if (!logs.length) {
-    logCard.appendChild(el('p', 'No matching audit events.', 'muted'));
-  } else {
-    const wrap = el('div', null, 'table-wrap');
-    const table = document.createElement('table');
-    const thead = document.createElement('thead');
-    const hr = document.createElement('tr');
-    ['Time (UTC)', 'Actor', 'Action', 'Target', 'Details'].forEach((h) => hr.appendChild(el('th', h)));
-    thead.appendChild(hr);
-    table.appendChild(thead);
-    const tbody = document.createElement('tbody');
-    logs.forEach((l) => {
-      const tr = document.createElement('tr');
-      tr.appendChild(el('td', formatDateTime(l.created_at), 'mono'));
-      tr.appendChild(el('td', l.actor_type));
-      tr.appendChild(el('td', l.action, 'mono'));
-      tr.appendChild(el('td', l.target_type || '-'));
-      tr.appendChild(el('td', l.metadata ? JSON.stringify(l.metadata) : '-', 'mono'));
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-    logCard.appendChild(wrap);
-  }
-  box.appendChild(logCard);
-}
-
-/* ==================== CORE NAVIGATION & AUTH ==================== */
-async function loadTab(tab) {
-  currentTab = tab;
-  syncNavState(tab);
-  setMobileDrawer(false);
-  const box = document.getElementById('tabContent');
-  box.textContent = '';
-  const loadingCard = el('div', null, 'card');
-  loadingCard.appendChild(el('p', 'Loading ' + (TAB_TITLES[tab] || tab) + '...', 'muted'));
-  box.appendChild(loadingCard);
-
-  try {
-    if (tab === 'overview') {
-      await renderOverview(box);
-    } else if (tab === 'users') {
-      await renderUsers(box);
-    } else if (tab === 'orders') {
-      await renderOrders(box);
-    } else if (tab === 'plans') {
-      await renderPlans(box);
-    } else if (tab === 'servers') {
-      await renderServers(box);
-    } else if (tab === 'growth') {
-      await renderGrowth(box);
-    } else if (tab === 'rules') {
-      await renderRules(box);
-    } else if (tab === 'security') {
-      await renderSecurity(box);
-    }
-  } catch (err) {
-    box.textContent = '';
-    const errCard = el('div', null, 'card');
-    errCard.appendChild(el('div', 'Failed to load view: ' + err.message, 'error-banner'));
-    box.appendChild(errCard);
-  }
-}
-
-function showLoginError(msg) {
-  const errEl = document.getElementById('loginErr');
-  if (!msg) {
-    errEl.textContent = '';
-    errEl.classList.add('hidden');
-  } else {
-    errEl.textContent = msg;
-    errEl.classList.remove('hidden');
-  }
-}
-
-async function enterConsole(token, adminInfo) {
-  accessToken = token;
-  currentAdmin = adminInfo || null;
-  if (!currentAdmin) {
-    try {
-      currentAdmin = await api('/me');
-    } catch (_) {
-      currentAdmin = { username: 'Admin', role: 'super_admin' };
-    }
-  }
-  document.getElementById('operatorName').textContent = currentAdmin.username || 'Admin';
-  document.getElementById('operatorRole').textContent = currentAdmin.role || 'super_admin';
-  document.getElementById('totpSetupBox').classList.add('hidden');
-  document.getElementById('loginView').classList.add('hidden');
-  document.getElementById('appView').classList.remove('hidden');
-  showLoginError('');
-  await loadTab('overview');
-}
-
-function handleLogout() {
-  accessToken = null;
-  currentAdmin = null;
-  document.getElementById('totp').value = '';
-  document.getElementById('totpSetupBox').classList.add('hidden');
-  showLoginError('');
-  setMobileDrawer(false);
-  closeModal();
-  document.getElementById('appView').classList.add('hidden');
-  document.getElementById('loginView').classList.remove('hidden');
-}
-
-function initAdminApp() {
-  // Restore UI theme preference (non-sensitive)
-  try {
-    const savedTheme = localStorage.getItem('persiaping_admin_theme');
-    applyTheme(savedTheme === 'dark');
-  } catch (_) {
-    applyTheme(false);
-  }
-
-  document.getElementById('loginForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    showLoginError('');
-    try {
-      const username = document.getElementById('u').value.trim();
-      const password = document.getElementById('p').value;
-      const rawCode = document.getElementById('totp').value.trim();
-      const isSixDigit = /^\d{6}$/.test(rawCode);
-      const payload = {
-        username,
-        password,
-        totp_code: isSixDigit ? rawCode : null,
-        backup_code: rawCode && !isSixDigit ? rawCode : null,
-      };
-      const res = await api('/auth/login', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      if (res.totp_setup_required) {
-        document.getElementById('totpUri').textContent = res.totp_uri;
-        document.getElementById('totpSetupBox').classList.remove('hidden');
+    function renderNormalizerOutput() {
+      clearNode(previewResultsWrap);
+      if (!state.normalizerResult) {
+        previewResultsWrap.appendChild(emptyStateBox('Click "Run Live Normalizer" to test active DB rules'));
         return;
       }
-      await enterConsole(res.access_token, res.admin);
-    } catch (err) {
-      showLoginError(err.message);
-    }
-  });
-
-  document.getElementById('copyTotpUriBtn').addEventListener('click', async () => {
-    const uri = document.getElementById('totpUri').textContent || '';
-    if (!uri) return;
-    try {
-      await navigator.clipboard.writeText(uri);
-      toast('Copied otpauth URI to clipboard.');
-    } catch (_) {
-      toast('Select and copy the URI manually.', true);
-    }
-  });
-
-  document.getElementById('confirmTotpBtn').addEventListener('click', async () => {
-    showLoginError('');
-    try {
-      const username = document.getElementById('u').value.trim();
-      const password = document.getElementById('p').value;
-      const totp_code = document.getElementById('totp').value.trim();
-      const res = await api('/auth/totp/confirm', {
-        method: 'POST',
-        body: JSON.stringify({ username, password, totp_code }),
+      var cats = Array.isArray(state.normalizerResult.categories) ? state.normalizerResult.categories : [];
+      var rows = [];
+      var iranFlagLeaked = false;
+      cats.forEach(function (c) {
+        (c.servers || []).forEach(function (srv) {
+          var serialized = JSON.stringify(srv);
+          if (containsIranFlag(serialized)) iranFlagLeaked = true;
+          rows.push({
+            category: c.name_en || c.slug,
+            slug: c.slug,
+            label: srv.display_name_en || srv.label || srv.id,
+            group_id: srv.group_id,
+            flag: srv.country_code === 'IR' || c.slug === 'iran' ? 'Neutral Shield' : (srv.country_code || '—')
+          });
+        });
       });
-      await enterConsole(res.access_token, res.admin);
-      if (Array.isArray(res.backup_codes) && res.backup_codes.length) {
-        openModal('Save Your One-Time Recovery Backup Codes', (body) => {
-          body.appendChild(
-            el(
-              'p',
-              'Store these single-use recovery codes in a password manager. They are shown only once and can be entered in the 2FA field if you lose your authenticator.',
-              'muted'
-            )
-          );
-          const pre = el('pre', res.backup_codes.join('\n'), 'code-preview mono');
-          body.appendChild(pre);
+
+      previewResultsWrap.appendChild(el('div', { className: 'row-gap' }, [
+        badgeEl(iranFlagLeaked ? 'Iran Flag Detected!' : 'Zero Iran Flag Verified', iranFlagLeaked ? 'danger' : 'ok'),
+        badgeEl(rows.length + ' normalized server(s)', 'blue')
+      ]));
+
+      if (rows.length === 0) {
+        previewResultsWrap.appendChild(emptyStateBox('No data yet'));
+        return;
+      }
+
+      previewResultsWrap.appendChild(el('div', { className: 'table-wrap' }, [
+        el('table', { className: 'data-table' }, [
+          el('thead', null, el('tr', null, [
+            el('th', { text: 'Output Label' }),
+            el('th', { text: 'Assigned Category' }),
+            el('th', { text: 'Group' }),
+            el('th', { text: 'Badge' })
+          ])),
+          el(
+            'tbody',
+            null,
+            rows.map(function (row) {
+              return el('tr', null, [
+                el('td', { className: 'cell-primary', text: row.label }),
+                el('td', null, badgeEl(row.category, row.slug === 'iran' ? 'blue' : 'neutral')),
+                el('td', { className: 'mono', text: 'Group ' + row.group_id }),
+                el('td', { text: row.flag })
+              ]);
+            })
+          )
+        ])
+      ]));
+    }
+
+    var newTagIn = el('input', { type: 'text', placeholder: 'e.g. 🇫🇷 France Paris #2 [Vless]' });
+    var newGrpSel = el('select', null, [
+      el('option', { value: '1', text: 'Group 1 (Global)' }),
+      el('option', { value: '6', text: 'Group 6 (Iran Gateway)' }),
+      el('option', { value: '7', text: 'Group 7 (Gaming)' })
+    ]);
+
+    var sampleList = el('div', { className: 'stack-sm' }, state.normalizerSamples.map(function (s, idx) {
+      return el('div', { className: 'status-row' }, [
+        el('div', null, [
+          el('div', { className: 'status-title', text: s.tag }),
+          el('div', { className: 'status-detail mono', text: 'Group ' + s.group_id + ' · ' + s.type })
+        ]),
+        el('button', {
+          type: 'button',
+          className: 'btn-link btn-link-danger',
+          text: 'Remove',
+          onClick: function () {
+            state.normalizerSamples.splice(idx, 1);
+            renderActiveTab();
+          }
+        })
+      ]);
+    }));
+
+    var normalizerCard = el('div', { className: 'card stack-md' }, [
+      el('div', { className: 'row-between' }, [
+        el('div', null, [
+          el('h2', { className: 'card-title', text: 'Live Server Normalizer Preview' }),
+          el('p', { className: 'card-desc', text: 'Runs active PostgreSQL rules via POST /admin/api/normalizer/preview and verifies zero Iran flag leakage' })
+        ]),
+        el('div', { className: 'chip-bar' }, [
+          el('button', {
+            type: 'button',
+            className: 'chip-btn' + (state.normalizerAudience === 'paid' ? ' active' : ''),
+            text: 'Paid (Groups 1, 6, 7)',
+            onClick: function () {
+              state.normalizerAudience = 'paid';
+              renderActiveTab();
+            }
+          }),
+          el('button', {
+            type: 'button',
+            className: 'chip-btn' + (state.normalizerAudience === 'trial' ? ' active' : ''),
+            text: 'Trial (Groups 1, 6 only)',
+            onClick: function () {
+              state.normalizerAudience = 'trial';
+              renderActiveTab();
+            }
+          })
+        ])
+      ]),
+      sampleList,
+      el('div', { className: 'form-grid' }, [
+        el('div', { className: 'field' }, [el('label', { text: 'Sample Raw Outbound Tag' }), newTagIn]),
+        el('div', { className: 'field' }, [el('label', { text: 'Upstream Group' }), newGrpSel]),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-secondary',
+          text: '+ Add Sample',
+          onClick: function () {
+            if (!newTagIn.value.trim()) return;
+            state.normalizerSamples.push({ tag: newTagIn.value.trim(), group_id: Number(newGrpSel.value), type: 'vless' });
+            renderActiveTab();
+          }
+        }),
+        el('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          text: 'Run Live Normalizer',
+          onClick: async function () {
+            try {
+              var allowed = state.normalizerAudience === 'trial' ? [1, 6] : [1, 6, 7];
+              var payload = state.normalizerSamples.filter(function (s) {
+                return allowed.indexOf(Number(s.group_id)) !== -1;
+              });
+              state.normalizerResult = await api('/normalizer/preview', { method: 'POST', body: payload });
+              renderNormalizerOutput();
+              showToast('Normalizer dry-run completed', 'ok');
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          }
+        })
+      ]),
+      previewResultsWrap
+    ]);
+
+    renderNormalizerOutput();
+    root.appendChild(rulesCard);
+    root.appendChild(normalizerCard);
+  }
+
+  /* -------------------- TAB 8: RBAC & Security (No Mock Role Switcher!) -------------------- */
+
+  async function renderSecurity(root) {
+    var isSuper = hasRole();
+    var calls = [
+      api('/settings/security'),
+      api('/audit-logs?limit=100' + (state.auditQuery ? '&q=' + encodeURIComponent(state.auditQuery) : ''))
+    ];
+    if (isSuper) calls.push(api('/operators'));
+
+    var results = await Promise.all(calls);
+    var policy = results[0] || {};
+    var logs = Array.isArray(results[1]) ? results[1] : [];
+    var operators = isSuper && Array.isArray(results[2]) ? results[2] : null;
+    clearNode(root);
+
+    var roleBanner = el('div', { className: 'card row-between' }, [
+      el('div', { className: 'row-gap' }, [
+        iconWell('shield', 'well-blue'),
+        el('div', null, [
+          el('h2', { className: 'card-title', text: 'Authenticated Session Role: ' + formatRoleLabel(state.admin && state.admin.role) }),
+          el('p', { className: 'card-desc', text: 'Permissions are enforced strictly server-side from your signed admin JWT. Mandatory TOTP 2FA cannot be disabled.' })
+        ])
+      ]),
+      badgeEl('2FA Always Enforced', 'ok')
+    ]);
+
+    var opCard;
+    if (!isSuper) {
+      opCard = el('div', { className: 'card' }, [
+        el('h2', { className: 'card-title', text: 'Admin Operators (RBAC)' }),
+        el('p', { className: 'card-desc', text: 'Only Super Admin operators can view or modify operator accounts.' })
+      ]);
+    } else {
+      var opUser = el('input', { type: 'text', placeholder: 'ops_reza', required: true });
+      var opEmail = el('input', { type: 'email', placeholder: 'ops@persiaping.app' });
+      var opRole = el('select', null, [
+        el('option', { value: 'support', text: 'Support' }),
+        el('option', { value: 'finance', text: 'Finance' }),
+        el('option', { value: 'operations', text: 'Operations' }),
+        el('option', { value: 'super_admin', text: 'Super Admin' })
+      ]);
+      var opPass = el('input', { type: 'password', placeholder: 'Min 10 characters', required: true });
+
+      opCard = el('div', { className: 'card stack-md' }, [
+        el('div', null, [
+          el('h2', { className: 'card-title', text: 'Admin Operators (RBAC)' }),
+          el('p', { className: 'card-desc', text: 'New operators must enroll TOTP 2FA on first sign-in before receiving a token' })
+        ]),
+        el('form', {
+          className: 'inline-form-panel form-grid',
+          onSubmit: async function (ev) {
+            ev.preventDefault();
+            try {
+              var body = {
+                username: opUser.value.trim(),
+                role: opRole.value,
+                password: opPass.value
+              };
+              if (opEmail.value.trim()) body.email = opEmail.value.trim();
+              await api('/operators', { method: 'POST', body: body });
+              showToast('Operator account created', 'ok');
+              renderActiveTab();
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          }
+        }, [
+          el('div', { className: 'field' }, [el('label', { text: 'Username' }), opUser]),
+          el('div', { className: 'field' }, [el('label', { text: 'Email (optional)' }), opEmail]),
+          el('div', { className: 'field' }, [el('label', { text: 'Role' }), opRole]),
+          el('div', { className: 'field' }, [el('label', { text: 'Temporary Password' }), opPass]),
+          el('button', { type: 'submit', className: 'btn btn-primary', text: '+ Add Operator' })
+        ]),
+        !operators || operators.length === 0
+          ? emptyStateBox('No data yet')
+          : el('div', { className: 'table-wrap' }, [
+              el('table', { className: 'data-table' }, [
+                el('thead', null, el('tr', null, [
+                  el('th', { text: 'Operator' }),
+                  el('th', { text: 'Role' }),
+                  el('th', { text: '2FA' }),
+                  el('th', { text: 'Status' }),
+                  el('th', { className: 'align-right', text: 'Actions' })
+                ])),
+                el(
+                  'tbody',
+                  null,
+                  operators.map(function (op) {
+                    var isSelf = state.admin && op.id === state.admin.id;
+                    return el('tr', null, [
+                      el('td', null, [
+                        el('div', { className: 'cell-primary', text: op.username + (isSelf ? ' (You)' : '') }),
+                        el('div', { className: 'cell-sub', text: op.email || 'No email' })
+                      ]),
+                      el('td', null, badgeEl(formatRoleLabel(op.role), 'blue')),
+                      el('td', null, badgeEl(op.totp_enabled ? 'Enrolled' : 'Pending 2FA', op.totp_enabled ? 'ok' : 'warn')),
+                      el('td', null, badgeEl(op.is_active ? 'Active' : 'Disabled', op.is_active ? 'ok' : 'danger')),
+                      el('td', null, el('div', { className: 'actions-cell' }, [
+                        !isSelf
+                          ? el('button', {
+                              type: 'button',
+                              className: op.is_active ? 'btn-link btn-link-danger' : 'btn-link',
+                              text: op.is_active ? 'Disable' : 'Enable',
+                              onClick: async function () {
+                                try {
+                                  await api('/operators/' + encodeURIComponent(op.id), {
+                                    method: 'PATCH',
+                                    body: { is_active: !op.is_active }
+                                  });
+                                  showToast('Updated operator ' + op.username, 'ok');
+                                  renderActiveTab();
+                                } catch (err) {
+                                  showToast(err.message, 'err');
+                                }
+                              }
+                            })
+                          : el('span', { className: 'muted-sm', text: 'Active session' })
+                      ]))
+                    ]);
+                  })
+                )
+              ])
+            ])
+      ]);
+    }
+
+    var piChk = el('input', { type: 'checkbox', checked: Boolean(policy.play_integrity_enforce), disabled: !isSuper });
+    var dispChk = el('input', { type: 'checkbox', checked: Boolean(policy.block_disposable_emails), disabled: !isSuper });
+    var maxDevIn = el('input', { type: 'number', value: String(policy.max_devices_per_account || 2), min: '1', max: '5', disabled: !isSuper });
+    var ttlIn = el('input', { type: 'number', value: String(policy.admin_session_ttl_minutes || 30), min: '5', max: '240', disabled: !isSuper });
+    var rateIn = el('input', { type: 'number', value: String(policy.rate_limit_login_per_5m || 10), min: '3', max: '100', disabled: !isSuper });
+    var cidrsIn = el('input', { type: 'text', value: policy.allowed_admin_cidrs || '', placeholder: 'Optional comma-separated CIDRs (e.g. 203.0.113.0/24)', disabled: !isSuper });
+
+    var policyCard = el('form', {
+      className: 'card stack-md',
+      onSubmit: async function (ev) {
+        ev.preventDefault();
+        try {
+          await api('/settings/security', {
+            method: 'PUT',
+            body: {
+              play_integrity_enforce: piChk.checked,
+              max_devices_per_account: Number(maxDevIn.value),
+              admin_session_ttl_minutes: Number(ttlIn.value),
+              rate_limit_login_per_5m: Number(rateIn.value),
+              block_disposable_emails: dispChk.checked,
+              allowed_admin_cidrs: cidrsIn.value.trim()
+            }
+          });
+          showToast('Security policy saved', 'ok');
+          renderActiveTab();
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
+      }
+    }, [
+      el('div', null, [
+        el('h2', { className: 'card-title', text: 'Security Policy & Rate Limits' }),
+        el('p', { className: 'card-desc', text: 'Super Admin editable · Server enforces mandatory 2FA regardless of payload' })
+      ]),
+      el('div', { className: 'form-grid-3' }, [
+        el('div', { className: 'field' }, [el('label', { text: 'Max Devices / Account' }), maxDevIn]),
+        el('div', { className: 'field' }, [el('label', { text: 'Admin Session TTL (min)' }), ttlIn]),
+        el('div', { className: 'field' }, [el('label', { text: 'Login Rate Limit / 5m' }), rateIn])
+      ]),
+      el('div', { className: 'field' }, [el('label', { text: 'Allowed Admin IP CIDRs (blank = any)' }), cidrsIn]),
+      el('label', { className: 'checkbox-row' }, [piChk, el('span', { text: 'Enforce Android Play Integrity hardware attestation' })]),
+      el('label', { className: 'checkbox-row' }, [dispChk, el('span', { text: 'Block disposable email domains on signup' })]),
+      isSuper ? el('div', null, [el('button', { type: 'submit', className: 'btn btn-primary', text: 'Save Security Policy' })]) : null
+    ]);
+
+    var auditSearch = el('input', {
+      type: 'text',
+      className: 'search-input',
+      placeholder: 'Filter audit actions...',
+      value: state.auditQuery
+    });
+    auditSearch.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        state.auditQuery = auditSearch.value.trim();
+        renderActiveTab();
+      }
+    });
+
+    var auditCard = el('div', { className: 'card stack-md' }, [
+      el('div', { className: 'row-between' }, [
+        el('div', null, [
+          el('h2', { className: 'card-title', text: 'Audit Log' }),
+          el('p', { className: 'card-desc', text: 'Immutable administrative and lifecycle event trail' })
+        ]),
+        el('div', { className: 'toolbar-group' }, [
+          auditSearch,
+          el('button', {
+            type: 'button',
+            className: 'btn btn-secondary btn-sm',
+            text: 'Filter',
+            onClick: function () {
+              state.auditQuery = auditSearch.value.trim();
+              renderActiveTab();
+            }
+          })
+        ])
+      ]),
+      logs.length === 0
+        ? emptyStateBox('No data yet')
+        : el('div', { className: 'table-wrap' }, [
+            el('table', { className: 'data-table' }, [
+              el('thead', null, el('tr', null, [
+                el('th', { text: 'Time' }),
+                el('th', { text: 'Actor' }),
+                el('th', { text: 'Action' }),
+                el('th', { text: 'Target' })
+              ])),
+              el(
+                'tbody',
+                null,
+                logs.map(function (l) {
+                  return el('tr', null, [
+                    el('td', { className: 'mono', text: formatDateTime(l.created_at) }),
+                    el('td', { className: 'mono', text: (l.actor_type || '-') + ':' + (l.actor_id || '-') }),
+                    el('td', { className: 'cell-primary mono', text: l.action }),
+                    el('td', { className: 'mono', text: (l.target_type || '-') + ' / ' + (l.target_id || '-') })
+                  ]);
+                })
+              )
+            ])
+          ])
+    ]);
+
+    root.appendChild(roleBanner);
+    root.appendChild(opCard);
+    root.appendChild(policyCard);
+    root.appendChild(auditCard);
+  }
+
+  /* -------------------- CSV Download Helper -------------------- */
+
+  function downloadCsv(filename, csvText) {
+    var blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    showToast('Exported ' + filename, 'ok');
+  }
+
+  /* -------------------- Bootstrap -------------------- */
+
+  function init() {
+    hydrateStaticIcons(document);
+
+    var savedTheme = 'light';
+    try {
+      savedTheme = window.localStorage.getItem('pp_admin_theme') || 'light';
+    } catch (_e) {
+      savedTheme = 'light';
+    }
+    applyTheme(savedTheme);
+
+    document.getElementById('loginForm').addEventListener('submit', handleLoginSubmit);
+    document.getElementById('confirmTotpBtn').addEventListener('click', handleConfirmTotp);
+    document.getElementById('copyTotpUriBtn').addEventListener('click', function () {
+      var uri = document.getElementById('totpUri').textContent;
+      if (uri && navigator.clipboard) {
+        navigator.clipboard.writeText(uri).then(function () {
+          showToast('2FA otpauth URI copied', 'ok');
         });
       }
-      toast('2FA enrolled and enabled.');
-    } catch (err) {
-      showLoginError(err.message);
-    }
-  });
-
-  document.getElementById('logoutBtn').addEventListener('click', handleLogout);
-
-  document.querySelectorAll('#sidebarNav .nav-item').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      loadTab(btn.dataset.tab);
     });
-  });
 
-  document.getElementById('refreshBtn').addEventListener('click', () => {
-    loadTab(currentTab);
-  });
+    document.getElementById('themeToggleBtn').addEventListener('click', toggleTheme);
+    document.getElementById('loginThemeToggleBtn').addEventListener('click', toggleTheme);
+    document.getElementById('refreshBtn').addEventListener('click', renderActiveTab);
+    document.getElementById('logoutBtn').addEventListener('click', function () { logout(''); });
+    document.getElementById('closeModalBtn').addEventListener('click', closeModal);
+    document.getElementById('modalOverlay').addEventListener('click', function (ev) {
+      if (ev.target === ev.currentTarget) closeModal();
+    });
 
-  document.getElementById('themeToggleBtn').addEventListener('click', () => {
-    const isDark = document.documentElement.classList.contains('dark');
-    applyTheme(!isDark);
-  });
+    document.getElementById('sidebarNav').addEventListener('click', function (ev) {
+      var btn = ev.target.closest('button[data-tab]');
+      if (!btn) return;
+      switchTab(btn.getAttribute('data-tab'));
+    });
 
-  document.getElementById('openSidebarBtn').addEventListener('click', () => setMobileDrawer(true));
-  document.getElementById('closeSidebarBtn').addEventListener('click', () => setMobileDrawer(false));
-  document.getElementById('sidebarBackdrop').addEventListener('click', () => setMobileDrawer(false));
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') closeModal();
+    });
+  }
 
-  document.getElementById('closeModalBtn').addEventListener('click', closeModal);
-  document.getElementById('modalOverlay').addEventListener('click', (e) => {
-    if (e.target === document.getElementById('modalOverlay')) {
-      closeModal();
-    }
-  });
-}
-
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initAdminApp);
-} else {
-  initAdminApp();
-}
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

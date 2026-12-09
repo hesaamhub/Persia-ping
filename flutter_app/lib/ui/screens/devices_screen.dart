@@ -3,6 +3,7 @@ import '../../core/i18n/app_strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models.dart';
 import '../../state/app_controller.dart';
+import '../widgets/liquid_glass.dart';
 
 class DevicesScreen extends StatefulWidget {
   final AppController controller;
@@ -60,10 +61,12 @@ class _DevicesScreenState extends State<DevicesScreen> {
       builder: (context, _) {
         final s = AppStrings(c.isPersian);
         final isDark = Theme.of(context).brightness == Brightness.dark;
+        final muted = isDark ? PersiaColors.mutedDark : PersiaColors.mutedLight;
 
         return Directionality(
           textDirection: c.isPersian ? TextDirection.rtl : TextDirection.ltr,
           child: Scaffold(
+            extendBodyBehindAppBar: true,
             appBar: AppBar(
               title: Text(s.devicesTitle),
               actions: [
@@ -74,211 +77,219 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 ),
               ],
             ),
-            body: ListView(
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 32),
-              children: [
-                Container(
-                  key: const Key('devices_cooldown_notice'),
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: PersiaColors.primaryBlue.withValues(alpha: 0.10),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: PersiaColors.primaryBlue.withValues(alpha: 0.25),
-                    ),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Icon(
-                        Icons.schedule_rounded,
-                        color: PersiaColors.primaryBlue,
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              s.cooldownNoticeTitle,
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .titleSmall
-                                  ?.copyWith(fontWeight: FontWeight.w700),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              s.cooldownNoticeBody,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (c.errorMessage != null) ...[
-                  const SizedBox(height: 12),
-                  Container(
-                    key: const Key('devices_error_banner'),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: PersiaColors.dangerRed.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: PersiaColors.dangerRed.withValues(alpha: 0.4),
-                      ),
-                    ),
-                    child: Text(
-                      c.errorMessage!,
-                      style: const TextStyle(color: PersiaColors.dangerRed),
-                    ),
-                  ),
-                ],
-                if (c.infoMessage != null) ...[
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: PersiaColors.mintSuccess.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: PersiaColors.mintSuccess.withValues(alpha: 0.4),
-                      ),
-                    ),
-                    child: Text(
-                      c.infoMessage!,
-                      style: const TextStyle(color: PersiaColors.mintSuccess),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 16),
-                if (c.loadingDevices && c.devices.isEmpty)
-                  const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(32),
-                      child: CircularProgressIndicator(),
-                    ),
-                  )
-                else if (c.devices.isEmpty)
-                  Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(32),
-                      child: Text(s.noDevicesFound),
-                    ),
-                  )
-                else
-                  ...c.devices.map(
-                    (device) => Container(
-                      key: Key('device_tile_${device.id}'),
-                      margin: const EdgeInsets.only(bottom: 12),
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: isDark
-                            ? Colors.white.withValues(alpha: 0.06)
-                            : Colors.white,
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: device.isCurrent
-                              ? PersiaColors.primaryBlue
-                              : isDark
-                                  ? Colors.white.withValues(alpha: 0.10)
-                                  : const Color(0xFFE2E8F0),
-                        ),
-                      ),
+            body: AmbientBackdrop(
+              child: SafeArea(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+                  children: [
+                    LiquidGlassCard(
+                      key: const Key('devices_cooldown_notice'),
+                      borderRadius: 22,
+                      padding: const EdgeInsets.all(14),
+                      overrideBorder:
+                          PersiaColors.skyAccent.withValues(alpha: 0.4),
                       child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Icon(
-                            Icons.smartphone_rounded,
-                            color: device.isCurrent
-                                ? PersiaColors.primaryBlue
-                                : null,
+                          const SquircleIconWell(
+                            icon: Icons.schedule_rounded,
+                            tone: SquircleTone.blue,
+                            size: 36,
+                            iconSize: 18,
                           ),
                           const SizedBox(width: 12),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Row(
-                                  children: [
-                                    Flexible(
-                                      child: Text(
-                                        device.deviceLabel,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .titleMedium
-                                            ?.copyWith(
-                                              fontWeight: FontWeight.w700,
-                                            ),
-                                      ),
-                                    ),
-                                    if (device.isCurrent) ...[
-                                      const SizedBox(width: 8),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 8,
-                                          vertical: 2,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: PersiaColors.primaryBlue
-                                              .withValues(alpha: 0.14),
-                                          borderRadius:
-                                              BorderRadius.circular(8),
-                                        ),
-                                        child: Text(
-                                          s.currentDeviceBadge,
-                                          style: const TextStyle(
-                                            color: PersiaColors.primaryBlue,
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ],
+                                Text(
+                                  s.cooldownNoticeTitle,
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w800,
+                                  ),
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  device.slotIndex != null
-                                      ? '${device.platform} · ${s.slotLabel(device.slotIndex!)}'
-                                      : '${device.platform} · ${s.unassignedSlot}',
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                                if (device.isCurrent) ...[
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    s.currentDeviceNonRemovable,
-                                    key: const Key(
-                                      'current_device_non_removable',
-                                    ),
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .bodySmall
-                                        ?.copyWith(
-                                          color: PersiaColors.primaryBlue,
-                                        ),
+                                  s.cooldownNoticeBody,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: muted,
+                                    height: 1.45,
                                   ),
-                                ],
+                                ),
                               ],
                             ),
                           ),
-                          if (!device.isCurrent)
-                            TextButton.icon(
-                              key: Key('remove_device_${device.id}'),
-                              style: TextButton.styleFrom(
-                                foregroundColor: PersiaColors.dangerRed,
-                              ),
-                              onPressed: c.busy
-                                  ? null
-                                  : () => _confirmRemove(context, device),
-                              icon: const Icon(Icons.delete_outline_rounded),
-                              label: Text(s.removeDeviceBtn),
-                            ),
                         ],
                       ),
                     ),
-                  ),
-              ],
+                    if (c.errorMessage != null) ...[
+                      const SizedBox(height: 12),
+                      LiquidGlassCard(
+                        key: const Key('devices_error_banner'),
+                        danger: true,
+                        borderRadius: 18,
+                        padding: const EdgeInsets.all(12),
+                        child: Text(
+                          c.errorMessage!,
+                          style: const TextStyle(
+                            color: PersiaColors.dangerRed,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (c.infoMessage != null) ...[
+                      const SizedBox(height: 12),
+                      LiquidGlassCard(
+                        borderRadius: 18,
+                        padding: const EdgeInsets.all(12),
+                        overrideBorder:
+                            PersiaColors.mintSuccess.withValues(alpha: 0.5),
+                        child: Text(
+                          c.infoMessage!,
+                          style: const TextStyle(
+                            color: PersiaColors.mintSuccess,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 16),
+                    if (c.loadingDevices && c.devices.isEmpty)
+                      const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(32),
+                          child: CircularProgressIndicator(),
+                        ),
+                      )
+                    else if (c.devices.isEmpty)
+                      LiquidGlassCard(
+                        borderRadius: 24,
+                        padding: const EdgeInsets.all(28),
+                        child: Center(
+                          child: Text(
+                            s.noDevicesFound,
+                            style: TextStyle(color: muted),
+                          ),
+                        ),
+                      )
+                    else
+                      ...c.devices.map(
+                        (device) => Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: LiquidGlassCard(
+                            key: Key('device_tile_${device.id}'),
+                            borderRadius: 22,
+                            highlighted: device.isCurrent,
+                            padding: const EdgeInsets.all(14),
+                            child: Row(
+                              children: [
+                                SquircleIconWell(
+                                  icon: Icons.smartphone_rounded,
+                                  tone: device.isCurrent
+                                      ? SquircleTone.activeBlue
+                                      : SquircleTone.slate,
+                                  size: 38,
+                                  iconSize: 19,
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              device.deviceLabel,
+                                              style: const TextStyle(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w800,
+                                              ),
+                                            ),
+                                          ),
+                                          if (device.isCurrent) ...[
+                                            const SizedBox(width: 8),
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 8,
+                                                vertical: 2,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: PersiaColors.primaryBlue
+                                                    .withValues(alpha: 0.14),
+                                                borderRadius:
+                                                    BorderRadius.circular(8),
+                                              ),
+                                              child: Text(
+                                                s.currentDeviceBadge,
+                                                style: const TextStyle(
+                                                  color:
+                                                      PersiaColors.primaryBlue,
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.w800,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        device.slotIndex != null
+                                            ? '${device.platform} · ${s.slotLabel(device.slotIndex!)}'
+                                            : '${device.platform} · ${s.unassignedSlot}',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: muted,
+                                        ),
+                                      ),
+                                      if (device.isCurrent) ...[
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          s.currentDeviceNonRemovable,
+                                          key: const Key(
+                                            'current_device_non_removable',
+                                          ),
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: PersiaColors.primaryBlue,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                if (!device.isCurrent)
+                                  TextButton.icon(
+                                    key: Key('remove_device_${device.id}'),
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: PersiaColors.dangerRed,
+                                    ),
+                                    onPressed: c.busy
+                                        ? null
+                                        : () => _confirmRemove(context, device),
+                                    icon: const Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 18,
+                                    ),
+                                    label: Text(s.removeDeviceBtn),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             ),
           ),
         );

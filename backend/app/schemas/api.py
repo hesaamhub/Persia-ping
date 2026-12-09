@@ -344,3 +344,27 @@ class AdminOperatorUpdateRequest(BaseModel):
     role: Optional[str] = Field(default=None, pattern=r"^(super_admin|operations|finance|support)$")
     is_active: Optional[bool] = None
     email: Optional[EmailStr] = None
+
+
+class AdminUpdateUserSubscriptionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_devices: Optional[int] = Field(default=None, ge=1, le=5)
+    include_gaming: Optional[bool] = None
+
+
+class AdminManualOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str = Field(min_length=1, max_length=64)
+    plan_id: str = Field(min_length=1, max_length=64)
+    method: str = Field(default="card_to_card", pattern=r"^(card_to_card|bank_transfer|manual|cash)$")
+    note: str = Field(default="", max_length=200)
+
+
+class AdminMarkOrderPaidRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    method: str = Field(default="manual_verify", min_length=2, max_length=40)
+    note: str = Field(default="", max_length=200)
+

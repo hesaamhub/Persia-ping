@@ -148,8 +148,9 @@ ok "compose config valid"
 # ---------------------------------------------------------------- 1. env guard
 step "1/7  Environment guard"
 
-set -a; # shellcheck disable=SC1090
-source "${ENV_FILE}"; set +a
+# shellcheck source=deploy/scripts/_env_gpg.sh
+source "${SCRIPT_DIR}/_env_gpg.sh"
+env_load_file "${ENV_FILE}" --override
 
 if ! grep -qE '^PLAY_INTEGRITY_ENFORCE=' "${ENV_FILE}"; then
   if [[ ${DRY_RUN} -eq 1 ]]; then
@@ -186,8 +187,7 @@ else
   ok "TRUSTED_PROXY_CIDRS / REQUIRE_REDIS_IN_PRODUCTION present"
 fi
 
-# shellcheck disable=SC1090
-set -a; source "${ENV_FILE}"; set +a
+env_load_file "${ENV_FILE}" --override
 
 if [[ -n "${PANEL_PROBE_USER_GROUP_1:-}" && "${PANEL_PROBE_USER_GROUP_1}" == "CHANGE_ME"* ]]; then
   warn "PANEL_PROBE_USER_GROUP_1 still looks like a placeholder"

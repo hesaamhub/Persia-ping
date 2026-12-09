@@ -9,6 +9,7 @@
 # Usage:
 #   ./deploy/scripts/migrate_server.sh --bundle /root/persia-handoff-20261209.tar.gz --dry-run
 #   ./deploy/scripts/migrate_server.sh --bundle /root/persia-handoff-20261209.tar.gz
+#   ./deploy/scripts/migrate_server.sh --dry-run     # files already copied into deploy/
 #
 # What it does (in order):
 #   1. preflight: docker, compose, disk, RAM, repo, clean tree
@@ -71,10 +72,15 @@ command -v docker >/dev/null || die "docker not installed"
 docker compose version >/dev/null 2>&1 || die "docker compose plugin not available"
 command -v gpg >/dev/null || die "gpg not installed"
 
-[[ -n "${BUNDLE}" ]] || die "--bundle /path/to/persia-handoff.tar.gz is required"
-[[ -r "${BUNDLE}" ]] || die "bundle not readable: ${BUNDLE}"
-tar tzf "${BUNDLE}" >/dev/null 2>&1 || die "bundle is not a valid tar.gz: ${BUNDLE}"
-ok "bundle readable"
+if [[ -n "${BUNDLE}" ]]; then
+  [[ -r "${BUNDLE}" ]] || die "bundle not readable: ${BUNDLE}"
+  tar tzf "${BUNDLE}" >/dev/null 2>&1 || die "bundle is not a valid tar.gz: ${BUNDLE}"
+  ok "bundle readable"
+else
+  info "no --bundle given: using deploy/.env, deploy/certs and deploy/backups as they are"
+  [[ -f "${ENV_FILE}" ]] || die "no --bundle and no ${ENV_FILE} — copy the secrets into deploy/ first"
+  ok "existing deploy/ files accepted"
+fi
 
 if [[ -f "${ENV_FILE}" ]]; then
   warn "deploy/.env already exists; it will NOT be overwritten"
@@ -108,7 +114,9 @@ step "2/5  Unpack bundle"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-if [[ ${DRY_RUN} -eq 1 ]]; then
+if [[ -z "${BUNDLE}" ]]; then
+  info "skipped: no bundle (files are already in ${DEPLOY_DIR})"
+elif [[ ${DRY_RUN} -eq 1 ]]; then
   info "would extract ${BUNDLE} into a temp dir and copy into ${DEPLOY_DIR}"
   BUNDLE_LISTING="$(tar tzf "${BUNDLE}")"
   grep -q '^\(deploy/\)\?deploy/\.env$\|^deploy/\.env$' <<<"${BUNDLE_LISTING}" \
@@ -121,7 +129,7 @@ else
 fi
 
 # .env (never overwrite)
-if [[ ${DRY_RUN} -eq 0 ]]; then
+if [[ -n "${BUNDLE}" && ${DRY_RUN} -eq 0 ]]; then
   if [[ -f "${WORK_DIR}/deploy/.env" ]]; then
     if [[ -f "${ENV_FILE}" ]]; then
       warn "keeping the existing deploy/.env (bundle copy left in ${WORK_DIR})"
@@ -150,7 +158,13 @@ if [[ -f "${WORK_DIR}/repo.bundle" ]]; then
 fi
 
 # certs (never overwrite)
-if [[ -d "${WORK_DIR}/deploy/certs" || ( ${DRY_RUN} -eq 1 && -n "$(grep -c "deploy/certs/" <<<"${BUNDLE_LISTING:-}")" ) ]]; then
+if [[ -z "${BUNDLE}" ]]; then
+  if compgen -G "${DEPLOY_DIR}/certs/*.pem" >/dev/null; then
+    ok "certificates already in place: $(cd "${DEPLOY_DIR}/certs" && ls -1 *.pem | paste -sd' ' -)"
+  else
+    warn "no certificates in ${DEPLOY_DIR}/certs — HTTPS will fail"
+  fi
+elif [[ -d "${WORK_DIR}/deploy/certs" || ( ${DRY_RUN} -eq 1 && -n "$(grep -c "deploy/certs/" <<<"${BUNDLE_LISTING:-}")" ) ]]; then
   if [[ ${DRY_RUN} -eq 0 ]]; then
     mkdir -p "${DEPLOY_DIR}/certs"
     for f in "${WORK_DIR}"/deploy/certs/*; do
@@ -170,7 +184,10 @@ fi
 
 # backups
 BACKUP_FILE=""
-if [[ -d "${WORK_DIR}/deploy/backups" || ( ${DRY_RUN} -eq 1 && -n "$(grep -c "deploy/backups/.*\.gpg" <<<"${BUNDLE_LISTING:-}")" ) ]]; then
+# no bundle: fall back to the newest dump already sitting in deploy/backups
+if [[ -z "${BUNDLE}" ]]; then
+  BACKUP_FILE="$(ls -1t "${DEPLOY_DIR}"/backups/*.sql.gz.gpg 2>/dev/null | head -1 || true)"
+elif [[ -d "${WORK_DIR}/deploy/backups" || ( ${DRY_RUN} -eq 1 && -n "$(grep -c "deploy/backups/.*\.gpg" <<<"${BUNDLE_LISTING:-}")" ) ]]; then
   mkdir -p "${DEPLOY_DIR}/backups"
   if [[ ${DRY_RUN} -eq 0 ]]; then
     for f in "${WORK_DIR}"/deploy/backups/*.sql.gz.gpg; do

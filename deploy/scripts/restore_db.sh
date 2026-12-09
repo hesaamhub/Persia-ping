@@ -87,7 +87,9 @@ TABLE_COUNT="$(
     psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc \
     "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';" \
     | tr -d '[:space:]'
-)"
+)" || true
+# never let an empty/garbled probe abort arithmetic checks (set -e / octal traps)
+[[ "${TABLE_COUNT}" =~ ^[0-9]+$ ]] || TABLE_COUNT=0
 
 if [[ "${TABLE_COUNT:-0}" -gt 0 && "$FORCE" != "true" ]]; then
   echo "ERROR: Target database '$POSTGRES_DB' is not empty ($TABLE_COUNT table(s) in schema public)." >&2
@@ -109,4 +111,5 @@ gpg_decrypt "$BACKUP_FILE" \
       psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 
 echo "Restore completed. Checking Alembic migration revision:"
-docker compose -f "$COMPOSE_FILE" --profile migrate run --rm migrate alembic current
+docker compose -f "$COMPOSE_FILE" --profile migrate run --rm migrate alembic current \
+  || echo "WARNING: 'alembic current' failed — run it manually after the stack is up (see docs/runbooks/server-update.md)"

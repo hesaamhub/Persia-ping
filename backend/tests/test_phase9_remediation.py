@@ -391,6 +391,11 @@ def test_c7_c10_alembic_0005_reversible_and_check_constraints(tmp_path: Path, mo
 
     cfg = Config(str(backend_dir / "alembic.ini"))
     cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    # Pin the throwaway SQLite file explicitly. Relying on the env var alone breaks
+    # because `app.core.config.get_settings()` is lru_cached and was already imported
+    # by other tests in the same session, so env.py would keep using the real
+    # PostgreSQL URL and this test would try to reach localhost:5432 on CI runners.
+    cfg.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{db_file}")
 
     command.upgrade(cfg, "head")
     command.downgrade(cfg, "0004_trial_two_phase_settings")

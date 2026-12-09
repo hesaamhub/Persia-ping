@@ -17,7 +17,11 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+# The URL set on the Alembic Config by the caller wins. `python -m alembic` and
+# `alembic upgrade head` set nothing here, so they fall back to the app settings;
+# tests and one-shot runners can pin a throwaway database without touching the env.
+if not config.get_main_option("sqlalchemy.url"):
+    config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
 
 target_metadata = Base.metadata
 

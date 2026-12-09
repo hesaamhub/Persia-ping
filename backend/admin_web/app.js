@@ -528,9 +528,8 @@
     try {
       var res = await api('/auth/login', { method: 'POST', body: payload });
       if (res && res.totp_setup_required) {
-        document.getElementById('totpUri').textContent = res.totp_uri || '';
-        document.getElementById('totpSetupBox').classList.remove('hidden');
-        showToast('Scan or copy the 2FA URI, then confirm with a 6-digit code.', 'ok');
+        renderTotpSetup(res);
+        showToast('Scan the QR code with your authenticator, then confirm with a 6-digit code.', 'ok');
         return;
       }
       if (res && res.access_token) {
@@ -543,6 +542,22 @@
     } finally {
       btn.disabled = false;
     }
+  }
+
+  function renderTotpSetup(res) {
+    var qrBox = document.getElementById('totpQr');
+    // Server-rendered SVG (segno). It is a static QR of the otpauth URI, so
+    // injecting it directly is safe; fall back to the plain URI if absent.
+    qrBox.innerHTML = (res && res.totp_qr_svg) || '';
+    var secretLine = document.getElementById('totpSecretLine');
+    if (res && res.totp_secret) {
+      document.getElementById('totpSecret').textContent = res.totp_secret;
+      secretLine.style.display = '';
+    } else {
+      secretLine.style.display = 'none';
+    }
+    document.getElementById('totpUri').textContent = (res && res.totp_uri) || '';
+    document.getElementById('totpSetupBox').classList.remove('hidden');
   }
 
   async function handleConfirmTotp() {

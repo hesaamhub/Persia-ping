@@ -403,6 +403,21 @@ textarea {
   color: var(--text);
 }
 
+.totp-qr {
+  display: flex;
+  justify-content: center;
+  padding: 12px;
+  margin: 12px 0;
+  border-radius: 12px;
+  background: #ffffff; /* QR codes must stay on a light background in dark mode */
+}
+
+.totp-qr svg {
+  width: 220px;
+  height: 220px;
+  display: block;
+}
+
 .totp-uri {
   display: block;
   font-family: var(--font-mono);

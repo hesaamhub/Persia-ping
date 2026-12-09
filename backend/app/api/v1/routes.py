@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -105,6 +106,8 @@ from app.services.tetra98_crypto import (
     validate_tetra98_settlement,
     verify_tetra98_webhook_signature,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["v1"])
 
@@ -981,6 +984,109 @@ async def get_servers(
     return catalog
 
 
+@router.get("/servers/diagnostics")
+async def servers_diagnostics(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """
+    Operator-facing view of what /v1/servers actually produces for the signed-in
+    device: how many entries upstream returned, which sing-box types they use and
+    why they were dropped. Never returns credentials (addresses are redacted).
+    """
+    now = datetime.now(timezone.utc)
+    sub = await db.scalar(
+        select(Subscription)
+        .where(
+            Subscription.user_id == auth.user.id,
+            Subscription.status == "active",
+            Subscription.expires_at > now,
+        )
+        .order_by(Subscription.expires_at.desc())
+    )
+    panel_acc = await db.scalar(
+        select(PanelAccount).where(
+            PanelAccount.user_id == auth.user.id,
+            PanelAccount.device_id == auth.device.id,
+            PanelAccount.status == "active",
+        )
+    )
+
+    report: dict[str, Any] = {
+        "subscription": {
+            "present": sub is not None,
+            "kind": getattr(sub, "kind", None),
+            "group_ids": list(getattr(sub, "group_ids", []) or []),
+        },
+        "panel_account": {
+            "present": panel_acc is not None,
+            "has_sub_url": bool(panel_acc and panel_acc.encrypted_sub_url),
+        },
+        "upstream": {},
+        "catalog": {},
+        "problems": [],
+    }
+
+    probe_servers, stale, _updated = [], True, None
+    try:
+        probe_servers, stale, _updated = await panel_client.get_cached_probe_catalog()
+    except Exception as exc:  # pragma: no cover - network dependent
+        report["problems"].append(f"probe catalog failed: {type(exc).__name__}")
+
+    tag_to_group = {str(p.raw_entry.get("tag", "")): p.group_id for p in probe_servers}
+    report["upstream"]["probe_tags"] = len(tag_to_group)
+    report["upstream"]["stale"] = stale
+
+    raw_entries: list[tuple[str, str, dict[str, Any]]] = []
+    if panel_acc and panel_acc.encrypted_sub_url:
+        encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
+        try:
+            sub_url = encryptor.decrypt(panel_acc.encrypted_sub_url)
+            user_singbox = await panel_client.fetch_singbox_subscription(
+                sub_url, cache_key=f"user_{panel_acc.id}"
+            )
+            raw_entries = [
+                (section, str(entry.get("tag", "")), entry)
+                for section, entry in extract_proxy_entries(user_singbox)
+            ]
+        except Exception as exc:
+            report["problems"].append(f"subscription fetch failed: {type(exc).__name__}")
+
+    type_counts: dict[str, int] = {}
+    unmatched_tags: list[str] = []
+    supported = 0
+    for section, tag, entry in raw_entries:
+        ptype = str(entry.get("type", "")).lower().strip()
+        type_counts[ptype or "<missing>"] = type_counts.get(ptype or "<missing>", 0) + 1
+        if ptype in {"vless", "shadowsocks", "wireguard"}:
+            supported += 1
+        if tag not in tag_to_group:
+            unmatched_tags.append(tag)
+
+    report["upstream"]["entries"] = len(raw_entries)
+    report["upstream"]["types"] = type_counts
+    report["upstream"]["supported_entries"] = supported
+    report["upstream"]["tags_missing_from_probe_group"] = unmatched_tags[:10]
+
+    if not sub:
+        report["problems"].append("no active subscription for this user")
+    if not panel_acc:
+        report["problems"].append("this device has no bound panel account (call POST /v1/devices/bind)")
+    if raw_entries and supported == 0:
+        report["problems"].append(
+            f"none of the {len(raw_entries)} subscription entries use a supported proxy type "
+            f"(got {sorted(type_counts)})"
+        )
+    if unmatched_tags:
+        report["problems"].append(
+            f"{len(unmatched_tags)} tag(s) are absent from the probe catalog, so they map to group 1"
+        )
+
+    return report
+
+
 # -------------------- Trial & Plans --------------------
 
 @router.post("/trial/claim", status_code=status.HTTP_201_CREATED)
@@ -1181,6 +1287,15 @@ async def create_order(
         )
     except PaymentProviderError as exc:
         await db.rollback()
+        # The client only needs a stable code; the operator needs the gateway's
+        # own message (bad key, sandbox/production mix-up, rejected amount ...).
+        logger.warning(
+            "Payment gateway rejected order %s: code=%s status=%s message=%s",
+            order_code,
+            exc.code,
+            exc.status_code,
+            exc,
+        )
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Gateway error: {exc.code}")
 
     expires_at = now + timedelta(minutes=30)

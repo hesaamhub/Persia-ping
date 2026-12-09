@@ -36,3 +36,6 @@ flutter_app/android/app/libs/*.aar
 
 # Uncommitted generated preview captures
 public/assets/aistudio/
+
+# local handoff artifacts (never commit bundles)
+out/

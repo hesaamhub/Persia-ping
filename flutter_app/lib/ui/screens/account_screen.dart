@@ -2,10 +2,64 @@ import 'package:flutter/material.dart';
 import '../../core/i18n/app_strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../state/app_controller.dart';
+import 'devices_screen.dart';
 
 class AccountScreen extends StatelessWidget {
   final AppController controller;
   const AccountScreen({super.key, required this.controller});
+
+  Future<void> _confirmDeleteAccount(BuildContext context) async {
+    final s = AppStrings(controller.isPersian);
+    final step1Confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('delete_account_step1_dialog'),
+        title: Text(s.deleteAccountStep1Title),
+        content: Text(s.deleteAccountStep1Body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(s.cancelBtn),
+          ),
+          FilledButton(
+            key: const Key('delete_account_step1_confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: PersiaColors.dangerRed,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(s.deleteAccountStep1Confirm),
+          ),
+        ],
+      ),
+    );
+    if (step1Confirmed != true || !context.mounted) return;
+
+    final step2Confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const Key('delete_account_step2_dialog'),
+        title: Text(s.deleteAccountStep2Title),
+        content: Text(s.deleteAccountStep2Body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(s.cancelBtn),
+          ),
+          FilledButton(
+            key: const Key('delete_account_step2_confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: PersiaColors.dangerRed,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(s.deleteAccountStep2Confirm),
+          ),
+        ],
+      ),
+    );
+    if (step2Confirmed == true) {
+      await controller.deleteAccount();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -26,6 +80,24 @@ class AccountScreen extends StatelessWidget {
                 .headlineSmall
                 ?.copyWith(fontWeight: FontWeight.w700),
           ),
+          if (controller.errorMessage != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('account_error_banner'),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: PersiaColors.dangerRed.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: PersiaColors.dangerRed.withValues(alpha: 0.4),
+                ),
+              ),
+              child: Text(
+                controller.errorMessage!,
+                style: const TextStyle(color: PersiaColors.dangerRed),
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           Container(
             padding: const EdgeInsets.all(18),
@@ -70,6 +142,27 @@ class AccountScreen extends StatelessWidget {
                       ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  key: const Key('manage_devices_btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size.fromHeight(44),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                  ),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => DevicesScreen(controller: controller),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.devices_rounded),
+                  label: Text(
+                    '${s.manageDevicesBtn} (${ent.devicesUsed}/${ent.maxDevices})',
+                  ),
                 ),
                 if (ent.trialEligible && !ent.isPaid && !ent.isTrial) ...[
                   const SizedBox(height: 14),
@@ -174,6 +267,18 @@ class AccountScreen extends StatelessWidget {
             onPressed: controller.signOut,
             icon: const Icon(Icons.logout_rounded),
             label: Text(s.signOut),
+          ),
+          const SizedBox(height: 12),
+          TextButton.icon(
+            key: const Key('delete_account_btn'),
+            style: TextButton.styleFrom(
+              minimumSize: const Size.fromHeight(48),
+              foregroundColor: PersiaColors.dangerRed,
+            ),
+            onPressed:
+                controller.busy ? null : () => _confirmDeleteAccount(context),
+            icon: const Icon(Icons.delete_forever_rounded),
+            label: Text(s.deleteAccount),
           ),
         ],
       ),

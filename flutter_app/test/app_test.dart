@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:persia_ping/core/config/app_env.dart';
 import 'package:persia_ping/core/theme/app_theme.dart';
 import 'package:persia_ping/data/api_client.dart';
 import 'package:persia_ping/data/auth_storage.dart';
@@ -12,8 +13,13 @@ import 'package:persia_ping/data/native_bridge.dart';
 import 'package:persia_ping/data/singbox_config_builder.dart';
 import 'package:persia_ping/main.dart';
 import 'package:persia_ping/state/app_controller.dart';
+import 'package:persia_ping/ui/screens/about_licenses_screen.dart';
+import 'package:persia_ping/ui/screens/account_screen.dart';
+import 'package:persia_ping/ui/screens/devices_screen.dart';
 import 'package:persia_ping/ui/screens/home_screen.dart';
+import 'package:persia_ping/ui/screens/locations_screen.dart';
 import 'package:persia_ping/ui/screens/login_screen.dart';
+import 'package:persia_ping/ui/screens/settings_screen.dart';
 
 class _FakeStorage extends AuthStorage {
   AuthSession? _session;
@@ -493,7 +499,7 @@ void main() {
     expect(normalized['is_hooking_detected'], isFalse);
   });
 
-  test('UserEntitlement.fromJson parses nested /v1/me subscription payload', () {
+  test('UserEntitlement.fromJson parses two-phase trial, post-trial free allowance, and paid payloads', () {
     final trial = UserEntitlement.fromJson({
       'user_id': 'u-1',
       'email': 'test@example.com',
@@ -501,8 +507,11 @@ void main() {
       'subscription': {
         'kind': 'trial',
         'status': 'active',
+        'trial_phase': 'trial',
         'plan_name_en': 'Free Trial',
         'days_left': 2,
+        'trial_days': 3,
+        'daily_limit_mb': 1024,
         'is_unlimited': false,
         'data_limit_bytes': 3 * 1024 * 1024 * 1024,
         'used_traffic_bytes': 512 * 1024 * 1024,
@@ -510,10 +519,41 @@ void main() {
       },
     });
     expect(trial.isTrial, isTrue);
+    expect(trial.isFreeActive, isFalse);
     expect(trial.isPaid, isFalse);
-    expect(trial.dailyLimitMb, 3072);
+    expect(trial.canConnect, isTrue);
+    expect(trial.hasGaming, isFalse);
+    expect(trial.dailyLimitMb, 1024);
     expect(trial.dailyUsedMb, 512);
     expect(trial.daysLeft, 2);
+    expect(trial.trialTotalDays, 3);
+
+    final postTrialFree = UserEntitlement.fromJson({
+      'user_id': 'u-1b',
+      'email': 'free@example.com',
+      'trial_eligible': false,
+      'subscription': {
+        'kind': 'free',
+        'status': 'active',
+        'trial_phase': 'post_trial',
+        'plan_name_en': 'Free Allowance',
+        'days_left': 3650,
+        'trial_days': 3,
+        'daily_limit_mb': 100,
+        'post_trial_daily_mb': 100,
+        'is_unlimited': false,
+        'data_limit_bytes': 100 * 1024 * 1024,
+        'used_traffic_bytes': 25 * 1024 * 1024,
+        'has_gaming': true, // Client must still reject gaming for non-paid
+      },
+    });
+    expect(postTrialFree.isFreeActive, isTrue);
+    expect(postTrialFree.isPaid, isFalse);
+    expect(postTrialFree.isTrial, isFalse);
+    expect(postTrialFree.canConnect, isTrue);
+    expect(postTrialFree.hasGaming, isFalse);
+    expect(postTrialFree.dailyLimitMb, 100);
+    expect(postTrialFree.dailyUsedMb, 25);
 
     final paid = UserEntitlement.fromJson({
       'user_id': 'u-2',
@@ -527,6 +567,9 @@ void main() {
       },
     });
     expect(paid.isPaid, isTrue);
+    expect(paid.isFreeActive, isFalse);
+    expect(paid.canConnect, isTrue);
+    expect(paid.hasGaming, isTrue);
     expect(paid.dailyLimitMb, 0);
     expect(paid.planName, 'Monthly Pro');
   });
@@ -719,5 +762,473 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('force_update_gate_screen')), findsOneWidget);
+  });
+
+  testWidgets('AccountScreen two-step deleteAccount calls POST /v1/account/delete, clears storage, and returns to LoginScreen',
+      (tester) async {
+    int deleteCalls = 0;
+    final mockHttp = MockClient((request) async {
+      if (request.url.path == '/v1/account/delete' && request.method == 'POST') {
+        deleteCalls += 1;
+        return http.Response(jsonEncode({'deleted': true}), 200);
+      }
+      return http.Response('{}', 200);
+    });
+
+    final storage = _FakeStorage();
+    const initialSession = AuthSession(
+      accessToken: 'tok-del',
+      refreshToken: 'ref-del',
+      userId: 'u-del-1',
+      email: 'del@example.com',
+    );
+    await storage.saveSession(initialSession);
+
+    final controller = AppController(
+      api: ApiClient(
+        nativeBridge: _FakeNativeBridge(),
+        httpClient: mockHttp,
+        baseUrlOverride: 'https://api.persiaping.test',
+      ),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.session = initialSession;
+    controller.isPersian = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: controller,
+          builder: (_, __) => controller.isAuthenticated
+              ? Scaffold(body: AccountScreen(controller: controller))
+              : LoginScreen(controller: controller),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Scroll to and tap Delete Account
+    final deleteBtn = find.byKey(const Key('delete_account_btn'));
+    await tester.ensureVisible(deleteBtn);
+    await tester.tap(deleteBtn);
+    await tester.pumpAndSettle();
+
+    // Step 1 confirmation dialog
+    expect(find.byKey(const Key('delete_account_step1_dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('delete_account_step1_confirm')));
+    await tester.pumpAndSettle();
+
+    // Step 2 final confirmation dialog
+    expect(find.byKey(const Key('delete_account_step2_dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('delete_account_step2_confirm')));
+    await tester.pumpAndSettle();
+
+    expect(deleteCalls, 1);
+    expect(controller.session, isNull);
+    expect(await storage.readSession(), isNull);
+    expect(find.byType(LoginScreen), findsOneWidget);
+  });
+
+  testWidgets('AccountScreen surfaces server error verbatim when account deletion fails',
+      (tester) async {
+    final mockHttp = MockClient((request) async {
+      if (request.url.path == '/v1/account/delete' && request.method == 'POST') {
+        return http.Response(
+          jsonEncode({'detail': 'Upstream purge temporarily locked'}),
+          503,
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    final storage = _FakeStorage();
+    const activeSession = AuthSession(
+      accessToken: 'tok-fail',
+      refreshToken: 'ref-fail',
+      userId: 'u-del-2',
+      email: 'fail@example.com',
+    );
+    await storage.saveSession(activeSession);
+
+    final controller = AppController(
+      api: ApiClient(
+        nativeBridge: _FakeNativeBridge(),
+        httpClient: mockHttp,
+        baseUrlOverride: 'https://api.persiaping.test',
+      ),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.session = activeSession;
+    controller.isPersian = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: controller,
+          builder: (_, __) => Scaffold(body: AccountScreen(controller: controller)),
+        ),
+      ),
+    );
+
+    final deleteBtn = find.byKey(const Key('delete_account_btn'));
+    await tester.ensureVisible(deleteBtn);
+    await tester.tap(deleteBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('delete_account_step1_confirm')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('delete_account_step2_confirm')));
+    await tester.pumpAndSettle();
+
+    // Session MUST stay intact and server error must appear verbatim
+    expect(controller.session, isNotNull);
+    expect(find.byKey(const Key('account_error_banner')), findsOneWidget);
+    expect(find.text('Upstream purge temporarily locked'), findsOneWidget);
+  });
+
+  testWidgets('Second-device 409/429 bind maps localized message and triggers paywall sheet in LocationsScreen',
+      (tester) async {
+    bool returnCooldown = false;
+    final mockHttp = MockClient((request) async {
+      if (request.url.path == '/v1/me') {
+        return http.Response(
+          jsonEncode({
+            'user_id': 'u-2dev',
+            'email': 'two@example.com',
+            'devices_used': 1,
+            'max_devices': 1,
+            'subscription': {
+              'kind': 'trial',
+              'status': 'active',
+              'days_left': 2,
+              'max_devices': 1,
+            },
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      if (request.url.path == '/v1/servers') {
+        return http.Response(jsonEncode({'detail': 'Device is not bound'}), 409);
+      }
+      if (request.url.path == '/v1/devices/bind') {
+        if (returnCooldown) {
+          return http.Response(
+            jsonEncode({
+              'detail': {
+                'code': 'SLOT_COOLDOWN',
+                'message': 'Cooldown active',
+                'retry_after_seconds': 7200,
+              },
+            }),
+            429,
+            headers: {'Retry-After': '7200'},
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'detail': {
+              'code': 'DEVICE_LIMIT_REACHED',
+              'message': 'No active device slot available.',
+            },
+          }),
+          409,
+        );
+      }
+      if (request.url.path == '/v1/plans') {
+        return http.Response(
+          jsonEncode([
+            {
+              'id': 'plan-2u',
+              'code': 'monthly_2u',
+              'name_fa': 'ماهانه ۲ کاربره',
+              'name_en': 'Monthly 2 Devices',
+              'duration_days': 30,
+              'max_devices': 2,
+              'price_toman': 290000,
+            },
+          ]),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    final storage = _FakeStorage();
+    const sess = AuthSession(
+      accessToken: 'tok-2dev',
+      refreshToken: 'ref-2dev',
+      userId: 'u-2dev',
+      email: 'two@example.com',
+    );
+    await storage.saveSession(sess);
+
+    final controller = AppController(
+      api: ApiClient(
+        nativeBridge: _FakeNativeBridge(),
+        httpClient: mockHttp,
+        baseUrlOverride: 'https://api.persiaping.test',
+      ),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.session = sess;
+    controller.isPersian = false;
+
+    await controller.refreshUserData();
+    expect(controller.servers, isEmpty);
+    expect(controller.bindBlockCode, 'DEVICE_LIMIT_REACHED');
+    expect(controller.paywallPromptPending, isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LocationsScreen(
+            controller: controller,
+            onServerSelected: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Paywall sheet automatically opened with plan & Manage Devices button
+    expect(find.byKey(const Key('device_limit_paywall_sheet')), findsOneWidget);
+    expect(find.text('Monthly 2 Devices'), findsOneWidget);
+    expect(find.byKey(const Key('paywall_manage_devices_btn')), findsOneWidget);
+
+    // Dismiss sheet and verify 429 SLOT_COOLDOWN maps Retry-After hours
+    Navigator.of(tester.element(find.byKey(const Key('device_limit_paywall_sheet')))).pop();
+    await tester.pumpAndSettle();
+
+    returnCooldown = true;
+    await controller.refreshUserData();
+    expect(controller.bindBlockCode, 'SLOT_COOLDOWN');
+    expect(controller.bindRetryAfterSeconds, 7200);
+    expect(controller.bindBlockMessage, contains('2 hour(s)'));
+  });
+
+  testWidgets('DevicesScreen lists devices, protects current device, and deletes secondary device with confirmation',
+      (tester) async {
+    final activeDevices = <Map<String, dynamic>>[
+      {
+        'id': 'dev-current',
+        'device_label': 'Pixel 9 Pro',
+        'platform': 'android',
+        'slot_index': 1,
+        'is_current': true,
+        'last_seen_at': '2026-12-09T01:00:00Z',
+      },
+      {
+        'id': 'dev-old',
+        'device_label': 'Galaxy S23',
+        'platform': 'android',
+        'slot_index': 2,
+        'is_current': false,
+        'last_seen_at': '2026-12-08T12:00:00Z',
+      },
+    ];
+    final deletedIds = <String>[];
+
+    final mockHttp = MockClient((request) async {
+      if (request.url.path == '/v1/devices' && request.method == 'GET') {
+        return http.Response(jsonEncode(activeDevices), 200);
+      }
+      if (request.url.path == '/v1/devices/dev-old' && request.method == 'DELETE') {
+        deletedIds.add('dev-old');
+        activeDevices.removeWhere((d) => d['id'] == 'dev-old');
+        return http.Response('', 204);
+      }
+      if (request.url.path == '/v1/me') {
+        return http.Response(
+          jsonEncode({
+            'user_id': 'u-dev',
+            'email': 'dev@example.com',
+            'devices_used': activeDevices.length,
+            'max_devices': 2,
+          }),
+          200,
+        );
+      }
+      return http.Response('{}', 200);
+    });
+
+    final storage = _FakeStorage();
+    const sess = AuthSession(
+      accessToken: 'tok-dev',
+      refreshToken: 'ref-dev',
+      userId: 'u-dev',
+      email: 'dev@example.com',
+    );
+    await storage.saveSession(sess);
+
+    final controller = AppController(
+      api: ApiClient(
+        nativeBridge: _FakeNativeBridge(),
+        httpClient: mockHttp,
+        baseUrlOverride: 'https://api.persiaping.test',
+      ),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.session = sess;
+    controller.isPersian = false;
+
+    await tester.pumpWidget(
+      MaterialApp(home: DevicesScreen(controller: controller)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('devices_cooldown_notice')), findsOneWidget);
+    expect(find.text('Pixel 9 Pro'), findsOneWidget);
+    expect(find.text('Galaxy S23'), findsOneWidget);
+    expect(find.byKey(const Key('current_device_non_removable')), findsOneWidget);
+    expect(find.byKey(const Key('remove_device_dev-current')), findsNothing);
+    expect(find.byKey(const Key('remove_device_dev-old')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('remove_device_dev-old')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('remove_device_confirm_dialog')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('confirm_remove_device_btn')));
+    await tester.pumpAndSettle();
+
+    expect(deletedIds, ['dev-old']);
+    expect(find.text('Galaxy S23'), findsNothing);
+    expect(find.text('Pixel 9 Pro'), findsOneWidget);
+  });
+
+  test('SingboxConfigBuilder configures Shadowsocks outbound with DoH DNS and IPv6 TUN', () {
+    const ssNode = VpnServerNode(
+      id: 'fi-ss-01',
+      countryCode: 'FI',
+      countryName: 'Finland',
+      countryNameFa: 'فنلاند',
+      city: 'Helsinki',
+      cityFa: 'هلسینکی',
+      host: 'fi.example.com',
+      port: 8388,
+      latencyMs: 61,
+      loadPercent: 14,
+      singboxSection: 'outbounds',
+      singboxConfig: {
+        'type': 'shadowsocks',
+        'server': 'fi.example.com',
+        'server_port': 8388,
+        'method': '2022-blake3-aes-128-gcm',
+        'password': 'test-ss-password',
+      },
+    );
+
+    final raw = SingboxConfigBuilder.buildConfigJson(ssNode, killSwitch: true);
+    final decoded = jsonDecode(raw) as Map<String, dynamic>;
+
+    final dnsServers = decoded['dns']['servers'] as List;
+    final remoteDns = dnsServers.firstWhere((s) => s['tag'] == 'remote-dns');
+    expect(remoteDns['address'], 'https://1.1.1.1/dns-query');
+    expect(remoteDns['detour'], 'proxy');
+
+    final routeRules = decoded['route']['rules'] as List;
+    expect(
+      routeRules.any((r) => r['protocol'] == 'dns' && r['action'] == 'hijack-dns'),
+      isTrue,
+    );
+    expect(decoded['route']['final'], 'proxy');
+
+    final tun = (decoded['inbounds'] as List).first as Map<String, dynamic>;
+    expect(tun['address'], contains('172.19.0.1/30'));
+    expect(tun['address'], contains('fdfe:dcba:9876::1/126'));
+
+    final outbounds = decoded['outbounds'] as List;
+    expect(outbounds.first['type'], 'shadowsocks');
+    expect(outbounds.first['tag'], 'proxy');
+  });
+
+  testWidgets('AboutLicensesScreen renders GPL-3.0, sing-box credit, source link, and opens URLs in EN and FA',
+      (tester) async {
+    final openedUris = <Uri>[];
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.isPersian = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AboutLicensesScreen(
+          controller: controller,
+          urlOpener: (uri) async {
+            openedUris.add(uri);
+            return true;
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('About & Licenses'), findsOneWidget);
+    expect(find.textContaining('GNU GPL v3.0'), findsOneWidget);
+    expect(find.textContaining('SagerNet/sing-box'), findsWidgets);
+    expect(find.textContaining('Vazirmatn'), findsOneWidget);
+    expect(find.textContaining('Plus Jakarta Sans'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('about_singbox_link')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('about_source_link')));
+    await tester.pumpAndSettle();
+
+    expect(openedUris.map((u) => u.toString()).toList(), [
+      AppEnv.singboxRepoUrl,
+      AppEnv.sourceRepoUrl,
+    ]);
+
+    // Switch to Persian (RTL) and verify localized About & Licenses content
+    controller.isPersian = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AboutLicensesScreen(
+          controller: controller,
+          urlOpener: (uri) async => true,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('درباره برنامه و مجوزها'), findsOneWidget);
+    expect(find.textContaining('sing-box'), findsWidgets);
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('about_flutter_licenses_btn')),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.byKey(const Key('about_flutter_licenses_btn')), findsOneWidget);
+  });
+
+  testWidgets('SettingsScreen navigates to AboutLicensesScreen when tile is tapped',
+      (tester) async {
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.isPersian = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SettingsScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final tile = find.byKey(const Key('settings_about_licenses_tile'));
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(AboutLicensesScreen), findsOneWidget);
+    expect(find.byKey(const Key('about_singbox_link')), findsOneWidget);
   });
 }

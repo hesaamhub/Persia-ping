@@ -49,8 +49,15 @@ class AppController extends ChangeNotifier {
   UserEntitlement entitlement = const UserEntitlement();
   List<VpnServerNode> servers = const [];
   List<SubscriptionPlan> plans = const [];
+  List<DeviceInfo> devices = const [];
+  bool loadingDevices = false;
   VpnServerNode? selectedServer;
   String? pendingOrderId;
+
+  bool paywallPromptPending = false;
+  String? bindBlockCode;
+  int? bindRetryAfterSeconds;
+  String? bindBlockMessage;
 
   VpnConnectionPhase vpnPhase = VpnConnectionPhase.disconnected;
   DateTime? connectedSince;
@@ -197,6 +204,12 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void clearPaywallPrompt() {
+    if (!paywallPromptPending) return;
+    paywallPromptPending = false;
+    notifyListeners();
+  }
+
   Future<void> refreshPublicData() async {
     try {
       plans = await api.fetchPlans();
@@ -217,7 +230,7 @@ class AppController extends ChangeNotifier {
       return;
     }
 
-    if (entitlement.isPaid || entitlement.isTrial) {
+    if (entitlement.canConnect) {
       try {
         servers = await _fetchServersWithBind(currentAccessToken);
         if (servers.isEmpty) {
@@ -247,12 +260,41 @@ class AppController extends ChangeNotifier {
 
   Future<List<VpnServerNode>> _fetchServersWithBind(String accessToken) async {
     try {
-      return await api.fetchServers(accessToken);
+      final result = await api.fetchServers(accessToken);
+      bindBlockCode = null;
+      bindRetryAfterSeconds = null;
+      bindBlockMessage = null;
+      return result;
     } on ApiException catch (e) {
       if (e.statusCode == 409) {
         final token = session?.accessToken ?? accessToken;
-        await api.bindDevice(token);
-        return await api.fetchServers(session?.accessToken ?? token);
+        try {
+          await api.bindDevice(token);
+        } on ApiException catch (bindErr) {
+          if (bindErr.statusCode == 409 || bindErr.statusCode == 429) {
+            final s = AppStrings(isPersian);
+            final code = bindErr.code ??
+                (bindErr.statusCode == 429
+                    ? 'SLOT_COOLDOWN'
+                    : 'DEVICE_LIMIT_REACHED');
+            bindBlockCode = code;
+            bindRetryAfterSeconds = bindErr.retryAfterSeconds;
+            if (code == 'SLOT_COOLDOWN' || bindErr.statusCode == 429) {
+              bindBlockMessage = s.slotCooldownMessage(bindErr.retryAfterSeconds);
+            } else {
+              bindBlockMessage = s.deviceLimitReachedMessage;
+            }
+            errorMessage = bindBlockMessage;
+            paywallPromptPending = true;
+            return const [];
+          }
+          rethrow;
+        }
+        final result = await api.fetchServers(session?.accessToken ?? token);
+        bindBlockCode = null;
+        bindRetryAfterSeconds = null;
+        bindBlockMessage = null;
+        return result;
       }
       rethrow;
     }
@@ -558,6 +600,103 @@ class AppController extends ChangeNotifier {
     await refreshUserData();
   }
 
+  Future<void> loadDevices() async {
+    final activeSession = session;
+    if (activeSession == null) return;
+    loadingDevices = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      devices = await api.fetchDevices(activeSession.accessToken);
+    } on ApiException catch (e) {
+      errorMessage = e.message;
+    } catch (e) {
+      errorMessage = e.toString();
+    } finally {
+      loadingDevices = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> removeDevice(String deviceId) async {
+    final activeSession = session;
+    if (activeSession == null) return false;
+    final isCurrent = devices.any((d) => d.id == deviceId && d.isCurrent);
+    if (isCurrent) {
+      errorMessage = AppStrings(isPersian).currentDeviceNonRemovable;
+      notifyListeners();
+      return false;
+    }
+    busy = true;
+    errorMessage = null;
+    infoMessage = null;
+    notifyListeners();
+    try {
+      await api.deleteDevice(
+        accessToken: activeSession.accessToken,
+        deviceId: deviceId,
+      );
+      devices = devices.where((d) => d.id != deviceId).toList();
+      infoMessage = AppStrings(isPersian).deviceRemovedMessage;
+      try {
+        devices = await api.fetchDevices(
+          session?.accessToken ?? activeSession.accessToken,
+        );
+        entitlement = await api.fetchEntitlement(
+          session?.accessToken ?? activeSession.accessToken,
+        );
+      } catch (_) {}
+      return true;
+    } on ApiException catch (e) {
+      errorMessage = e.message;
+      return false;
+    } catch (e) {
+      errorMessage = e.toString();
+      return false;
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> deleteAccount() async {
+    final activeSession = session;
+    if (activeSession == null) return false;
+    busy = true;
+    errorMessage = null;
+    infoMessage = null;
+    notifyListeners();
+    try {
+      await api.deleteAccount(activeSession.accessToken);
+      await nativeBridge.disconnectVpn();
+      await storage.clearSession();
+      vpnPhase = VpnConnectionPhase.disconnected;
+      connectedSince = null;
+      session = null;
+      entitlement = const UserEntitlement();
+      servers = const [];
+      devices = const [];
+      selectedServer = null;
+      pendingOrderId = null;
+      otpRequested = false;
+      paywallPromptPending = false;
+      bindBlockCode = null;
+      bindRetryAfterSeconds = null;
+      bindBlockMessage = null;
+      infoMessage = AppStrings(isPersian).accountDeletedMessage;
+      return true;
+    } on ApiException catch (e) {
+      errorMessage = e.message;
+      return false;
+    } catch (e) {
+      errorMessage = e.toString();
+      return false;
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
+  }
+
   Future<void> signOut() async {
     final activeSession = session;
     if (activeSession != null) {
@@ -574,9 +713,14 @@ class AppController extends ChangeNotifier {
     connectedSince = null;
     session = null;
     servers = const [];
+    devices = const [];
     selectedServer = null;
     pendingOrderId = null;
     otpRequested = false;
+    paywallPromptPending = false;
+    bindBlockCode = null;
+    bindRetryAfterSeconds = null;
+    bindBlockMessage = null;
     notifyListeners();
   }
 }

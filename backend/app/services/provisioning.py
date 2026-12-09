@@ -8,7 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.security_primitives import generate_panel_username, hash_identifier
 from app.models import (
     AppSetting,
@@ -25,52 +25,68 @@ from app.models import (
 )
 from app.services.auth_service import FieldEncryptor
 from app.services.panel_client import PanelClient
-from app.services.security_policy import get_security_policy
+from app.services.security_policy import get_security_policy, resolve_effective_max_devices
 
 logger = logging.getLogger(__name__)
 
-# 1 GiB/day for 3 days = 3 GiB trial window, then 100 MiB/day forever
+# Two-phase free tier policy (intentional):
+# Phase 1: first `trial_days` (default 3) days at `trial_daily_mb` (default 1024 MiB/day = 1 GiB/day)
+# Phase 2: post-trial free allowance of `post_trial_daily_mb` (default 100 MiB/day) — account stays active unless blocked
 TRIAL_DAYS_DEFAULT = 3
-TRIAL_DATA_GB_DEFAULT = 3
 TRIAL_DAILY_MB_DEFAULT = 1024
 POST_TRIAL_DAILY_MB_DEFAULT = 100
-TRIAL_DATA_LIMIT_BYTES = TRIAL_DATA_GB_DEFAULT * (1024 ** 3)
+POST_TRIAL_ACTIVE_WINDOW_DAYS = 3650
 TRIAL_ALLOWED_GROUPS = [1, 6]  # Global+ (1) and Iran Gateway (6) ONLY; Gaming (7) is paid-only!
 SLOT_REBIND_COOLDOWN_HOURS = 24
+MIB = 1024 * 1024
 
 
 class ProvisioningError(RuntimeError):
-    def __init__(self, message: str, status_code: int = 400, code: str = "PROVISIONING_ERROR") -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        code: str = "PROVISIONING_ERROR",
+        retry_after_seconds: Optional[int] = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.retry_after_seconds = retry_after_seconds
 
 
 def validate_trial_group_ids(group_ids: list[int]) -> list[int]:
-    """Guarantee Gaming (group 7) is NEVER included in any trial subscription."""
+    """Guarantee Gaming (group 7) is NEVER included in any trial or post-trial free subscription."""
     cleaned = sorted({int(g) for g in group_ids if int(g) in (1, 6)})
     return cleaned or [1, 6]
 
 
 def normalize_trial_settings(raw: dict[str, Any], *, default_show_no_logs: bool) -> dict[str, Any]:
     """
-    Canonicalize trial settings around `trial_days` + `trial_data_gb` as the single
-    source of truth, deriving `trial_daily_mb` and backfilling legacy rows.
+    Canonicalize two-phase trial settings around three independent authoritative fields:
+      - `trial_days` (default 3)
+      - `trial_daily_mb` (default 1024 MiB/day)
+      - `post_trial_daily_mb` (default 100 MiB/day)
+    Migrates legacy rows that only stored `trial_data_gb` without `trial_daily_mb`.
     """
     trial_days = max(1, int(raw.get("trial_days") or TRIAL_DAYS_DEFAULT))
-    raw_gb = raw.get("trial_data_gb")
-    if raw_gb is not None:
-        trial_data_gb = max(1, int(raw_gb))
+    raw_daily_mb = raw.get("trial_daily_mb")
+    if raw_daily_mb is not None:
+        trial_daily_mb = max(1, int(raw_daily_mb))
+    elif raw.get("trial_data_gb") is not None:
+        legacy_gb = max(1, int(raw["trial_data_gb"]))
+        trial_daily_mb = max(1, (legacy_gb * 1024) // trial_days)
     else:
-        legacy_daily_mb = int(raw.get("trial_daily_mb") or TRIAL_DAILY_MB_DEFAULT)
-        trial_data_gb = max(1, round((trial_days * legacy_daily_mb) / 1024))
-    derived_daily_mb = max(1, (trial_data_gb * 1024) // trial_days)
+        trial_daily_mb = TRIAL_DAILY_MB_DEFAULT
+
+    raw_post_mb = raw.get("post_trial_daily_mb")
+    post_trial_daily_mb = max(1, int(raw_post_mb)) if raw_post_mb is not None else POST_TRIAL_DAILY_MB_DEFAULT
+
     return {
         "trial_enabled": bool(raw.get("trial_enabled", True)),
         "trial_days": trial_days,
-        "trial_data_gb": trial_data_gb,
-        "trial_daily_mb": derived_daily_mb,
-        "post_trial_daily_mb": int(raw.get("post_trial_daily_mb") or POST_TRIAL_DAILY_MB_DEFAULT),
+        "trial_daily_mb": trial_daily_mb,
+        "post_trial_daily_mb": post_trial_daily_mb,
         "trial_group_ids": validate_trial_group_ids(raw.get("trial_group_ids", TRIAL_ALLOWED_GROUPS)),
         "show_no_logs_claim": bool(raw.get("show_no_logs_claim", default_show_no_logs)),
     }
@@ -87,7 +103,7 @@ async def get_trial_settings(db: AsyncSession, settings: Settings) -> dict[str, 
         {
             "trial_enabled": True,
             "trial_days": TRIAL_DAYS_DEFAULT,
-            "trial_data_gb": TRIAL_DATA_GB_DEFAULT,
+            "trial_daily_mb": TRIAL_DAILY_MB_DEFAULT,
             "post_trial_daily_mb": POST_TRIAL_DAILY_MB_DEFAULT,
             "trial_group_ids": list(TRIAL_ALLOWED_GROUPS),
             "show_no_logs_claim": settings.SHOW_NO_LOGS_CLAIM,
@@ -105,8 +121,9 @@ async def claim_free_trial(
     settings: Settings,
 ) -> Subscription:
     """
-    Grant 3-day, 1 GiB/day trial (3 GiB total, then 100 MiB/day free tier) on groups [1, 6]
-    (Global+ & Iran Gateway ONLY).
+    Grant Phase-1 free trial: `trial_days` (default 3) days at `trial_daily_mb` (default 1024 MiB/day),
+    followed automatically by the Phase-2 free allowance of `post_trial_daily_mb` (default 100 MiB/day).
+    Strictly restricted to groups [1, 6] (Global+ & Iran Gateway ONLY; Gaming group 7 is paid-only).
     Enforces once per verified email AND per device via unique DB constraints on hashed IDs.
     """
     if not user.email_verified:
@@ -142,8 +159,9 @@ async def claim_free_trial(
         )
 
     trial_days = int(trial_cfg["trial_days"])
-    trial_data_gb = int(trial_cfg["trial_data_gb"])
-    data_limit_bytes = trial_data_gb * (1024 ** 3)
+    trial_daily_mb = int(trial_cfg["trial_daily_mb"])
+    post_trial_daily_mb = int(trial_cfg["post_trial_daily_mb"])
+    data_limit_bytes = trial_days * trial_daily_mb * MIB
     group_ids = validate_trial_group_ids(trial_cfg.get("trial_group_ids", TRIAL_ALLOWED_GROUPS))
     expires_at = now + timedelta(days=trial_days)
 
@@ -159,12 +177,15 @@ async def claim_free_trial(
         await db.rollback()
         raise ProvisioningError("Free trial has already been claimed", status_code=409, code="TRIAL_ALREADY_CLAIMED") from exc
 
+    sec_policy = await get_security_policy(db, settings)
+    effective_trial_devices = resolve_effective_max_devices(1, sec_policy)
+
     sub = Subscription(
         user_id=user.id,
         plan_id=None,
         kind="trial",
         status="active",
-        max_devices=1,
+        max_devices=effective_trial_devices,
         data_limit_bytes=data_limit_bytes,
         group_ids=group_ids,
         starts_at=now,
@@ -190,8 +211,9 @@ async def claim_free_trial(
             target_type="subscription",
             target_id=sub.id,
             metadata_json={
-                "days": trial_days,
-                "trial_data_gb": trial_data_gb,
+                "trial_days": trial_days,
+                "trial_daily_mb": trial_daily_mb,
+                "post_trial_daily_mb": post_trial_daily_mb,
                 "data_limit_bytes": data_limit_bytes,
                 "group_ids": group_ids,
             },
@@ -257,9 +279,14 @@ async def bind_device_slot(
     )
 
     cooldown_blocked = False
+    min_retry_after: Optional[int] = None
+    cooldown_window = timedelta(hours=SLOT_REBIND_COOLDOWN_HOURS)
     for candidate in unbound_candidates:
-        if candidate.last_rebound_at and (now - candidate.last_rebound_at) < timedelta(hours=SLOT_REBIND_COOLDOWN_HOURS):
+        if candidate.last_rebound_at and (now - candidate.last_rebound_at) < cooldown_window:
             cooldown_blocked = True
+            remaining = max(1, int((cooldown_window - (now - candidate.last_rebound_at)).total_seconds()))
+            if min_retry_after is None or remaining < min_retry_after:
+                min_retry_after = remaining
             continue
         candidate.device_id = device.id
         device.slot_index = candidate.slot_index
@@ -273,12 +300,13 @@ async def bind_device_slot(
             "Device slot can only be re-bound once every 24 hours",
             status_code=429,
             code="SLOT_COOLDOWN",
+            retry_after_seconds=min_retry_after or (SLOT_REBIND_COOLDOWN_HOURS * 3600),
         )
 
     raise ProvisioningError(
-        "No active device slot available. Remove an existing device to free a slot.",
+        "No active device slot available. Remove an existing device or upgrade your plan to free a slot.",
         status_code=409,
-        code="NO_SLOT_AVAILABLE",
+        code="DEVICE_LIMIT_REACHED",
     )
 
 
@@ -306,10 +334,12 @@ async def _ensure_panel_slots(
         ).all()
     )
     by_slot = {acc.slot_index: acc for acc in existing_accounts}
+    sec_policy = await get_security_policy(db, settings)
+    effective_max_devices = resolve_effective_max_devices(sub.max_devices, sec_policy)
     now = datetime.now(timezone.utc)
     result: list[PanelAccount] = []
 
-    for slot_idx in range(1, sub.max_devices + 1):
+    for slot_idx in range(1, effective_max_devices + 1):
         acc = by_slot.get(slot_idx)
         if acc is None:
             panel_username = generate_panel_username()
@@ -421,8 +451,7 @@ async def fulfill_paid_order_idempotently(
         raise ProvisioningError("Order references missing plan or user", status_code=404)
 
     sec_policy = await get_security_policy(db, settings)
-    policy_max_devices = max(1, int(sec_policy.get("max_devices_per_account", 5)))
-    effective_max_devices = min(plan.max_devices, policy_max_devices)
+    effective_max_devices = resolve_effective_max_devices(plan.max_devices, sec_policy)
     total_duration_days = int(plan.duration_days) + max(0, int(getattr(locked_order, "bonus_days", 0) or 0))
 
     now = datetime.now(timezone.utc)
@@ -502,7 +531,10 @@ async def fulfill_paid_order_idempotently(
     if active_sub and active_sub.kind == "paid":
         new_expiry = active_sub.expires_at + timedelta(days=total_duration_days)
         active_sub.plan_id = plan.id
-        active_sub.max_devices = min(policy_max_devices, max(active_sub.max_devices, effective_max_devices))
+        active_sub.max_devices = resolve_effective_max_devices(
+            max(active_sub.max_devices, effective_max_devices),
+            sec_policy,
+        )
         active_sub.data_limit_bytes = plan.data_limit_bytes  # None = unlimited
         active_sub.group_ids = list(plan.group_ids)  # [1, 6, 7]
         active_sub.expires_at = new_expiry
@@ -828,16 +860,98 @@ async def retry_failed_panel_revocations(
     return {"attempted": attempted, "succeeded": succeeded, "failed": still_failing}
 
 
+async def transition_trial_to_free_allowance(
+    *,
+    db: AsyncSession,
+    sub: Subscription,
+    user: User,
+    panel_client: PanelClient,
+    settings: Settings,
+    now: Optional[datetime] = None,
+) -> Subscription:
+    """
+    Transition an ended Phase-1 `trial` subscription for an active (non-blocked) user
+    into the Phase-2 post-trial free allowance (`kind='free'`, `status='active'`,
+    `post_trial_daily_mb` MiB/day, groups strictly [1, 6]).
+    The panel account MUST stay active — never expired or disabled.
+    """
+    ts = now or datetime.now(timezone.utc)
+    trial_cfg = await get_trial_settings(db, settings)
+    post_trial_daily_mb = int(trial_cfg["post_trial_daily_mb"])
+    free_limit_bytes = post_trial_daily_mb * MIB
+    free_groups = validate_trial_group_ids(trial_cfg.get("trial_group_ids", TRIAL_ALLOWED_GROUPS))
+    free_expires_at = ts + timedelta(days=POST_TRIAL_ACTIVE_WINDOW_DAYS)
+
+    sub.kind = "free"
+    sub.status = "active"
+    sub.group_ids = free_groups
+    sub.data_limit_bytes = free_limit_bytes
+    sub.expires_at = free_expires_at
+
+    accounts = (
+        await db.scalars(
+            select(PanelAccount).where(
+                PanelAccount.user_id == user.id,
+                PanelAccount.status != "deleted",
+            )
+        )
+    ).all()
+    for acc in accounts:
+        acc.subscription_id = sub.id
+        acc.status = "active"
+        acc.group_ids = list(free_groups)
+        acc.data_limit_bytes = free_limit_bytes
+        acc.expires_at = free_expires_at
+        try:
+            await panel_client.modify_user(
+                username=acc.panel_username,
+                data_limit_bytes=free_limit_bytes,
+                expire=free_expires_at,
+                group_ids=list(free_groups),
+                status="active",
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to update panel_username=%s to post-trial free allowance (%s)",
+                acc.panel_username,
+                type(exc).__name__,
+            )
+
+    db.add(
+        AuditLog(
+            actor_type="system",
+            actor_id="lifecycle_sweeper",
+            action="trial.transitioned_to_free_tier",
+            target_type="subscription",
+            target_id=sub.id,
+            metadata_json={
+                "user_id": user.id,
+                "post_trial_daily_mb": post_trial_daily_mb,
+                "data_limit_bytes": free_limit_bytes,
+                "group_ids": free_groups,
+            },
+        )
+    )
+    return sub
+
+
 async def expire_stale_subscriptions(
     *,
     db: AsyncSession,
     panel_client: PanelClient,
+    settings: Optional[Settings] = None,
 ) -> int:
     """
-    Transition active subscriptions whose `expires_at <= now` to `status='expired'`
-    and disable their active panel accounts upstream (best-effort) so DB state,
-    admin metrics, and upstream panel stay consistent.
+    Process active subscriptions whose `expires_at <= now`:
+    - Ended `trial` subscriptions for non-blocked active users are NOT expired or disabled;
+      they transition automatically to the Phase-2 free post-trial allowance (`post_trial_daily_mb`,
+      groups [1, 6]) with panel accounts kept active.
+    - Ended `trial` subscriptions for blocked/deleted users ARE expired and their panel accounts disabled.
+    - Expired `paid` subscriptions ARE marked `status='expired'` and their active panel accounts
+      disabled upstream (unless the user has another live active subscription).
+    Returns the number of subscriptions actually expired (paid or blocked).
     """
+    resolved_settings = settings or get_settings()
     now = datetime.now(timezone.utc)
     stale_subs = list(
         (
@@ -853,9 +967,27 @@ async def expire_stale_subscriptions(
         return 0
 
     expired_count = 0
+    mutated = False
     for sub in stale_subs:
+        user = await db.get(User, sub.user_id)
+
+        # Phase-1 -> Phase-2: ended trial moves to free allowance unless user is blocked/deleted
+        if sub.kind == "trial" and user is not None and user.status == "active":
+            await transition_trial_to_free_allowance(
+                db=db,
+                sub=sub,
+                user=user,
+                panel_client=panel_client,
+                settings=resolved_settings,
+                now=now,
+            )
+            mutated = True
+            continue
+
+        # Only expired paid subscriptions (or blocked/deleted users' ended trials) get expired & disabled
         sub.status = "expired"
         expired_count += 1
+        mutated = True
 
         # Only disable panel accounts linked to this subscription if user has no other active sub
         other_active = await db.scalar(
@@ -903,5 +1035,6 @@ async def expire_stale_subscriptions(
             )
         )
 
-    await db.commit()
+    if mutated:
+        await db.commit()
     return expired_count

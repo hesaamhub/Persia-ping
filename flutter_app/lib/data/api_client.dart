@@ -7,7 +7,15 @@ import 'native_bridge.dart';
 class ApiException implements Exception {
   final int statusCode;
   final String message;
-  const ApiException(this.statusCode, this.message);
+  final String? code;
+  final int? retryAfterSeconds;
+
+  const ApiException(
+    this.statusCode,
+    this.message, {
+    this.code,
+    this.retryAfterSeconds,
+  });
 
   @override
   String toString() => 'ApiException($statusCode): $message';
@@ -154,6 +162,7 @@ class ApiClient {
 
     int statusCode;
     String rawBody;
+    int? retryAfterHeaderSeconds;
     if (nativeResp != null) {
       statusCode = nativeResp.statusCode;
       rawBody = nativeResp.body;
@@ -175,6 +184,10 @@ class ApiClient {
       }
       statusCode = resp.statusCode;
       rawBody = resp.body;
+      final retryHeader = resp.headers['retry-after'] ?? resp.headers['Retry-After'];
+      if (retryHeader != null) {
+        retryAfterHeaderSeconds = int.tryParse(retryHeader.trim());
+      }
     }
 
     if (statusCode == 401 &&
@@ -209,10 +222,28 @@ class ApiClient {
     }
 
     if (statusCode < 200 || statusCode >= 300) {
-      final detail = decoded['detail']?.toString() ??
-          decoded['message']?.toString() ??
-          'Request failed ($statusCode)';
-      throw ApiException(statusCode, detail);
+      final rawDetail = decoded['detail'];
+      String detailMessage;
+      String? errorCode;
+      int? retryAfter = retryAfterHeaderSeconds;
+      if (rawDetail is Map) {
+        errorCode = rawDetail['code']?.toString();
+        detailMessage = rawDetail['message']?.toString() ??
+            rawDetail['detail']?.toString() ??
+            'Request failed ($statusCode)';
+        retryAfter ??= (rawDetail['retry_after_seconds'] as num?)?.toInt();
+      } else {
+        errorCode = decoded['code']?.toString();
+        detailMessage = rawDetail?.toString() ??
+            decoded['message']?.toString() ??
+            'Request failed ($statusCode)';
+      }
+      throw ApiException(
+        statusCode,
+        detailMessage,
+        code: errorCode,
+        retryAfterSeconds: retryAfter,
+      );
     }
     return decoded;
   }
@@ -366,6 +397,41 @@ class ApiClient {
       accessToken: accessToken,
     );
     return (data['slot_index'] as num?)?.toInt() ?? 1;
+  }
+
+  Future<List<DeviceInfo>> fetchDevices(String accessToken) async {
+    final data = await _request(
+      'GET',
+      '/v1/devices',
+      accessToken: accessToken,
+    );
+    final list = (data['data'] as List?) ??
+        (data['devices'] as List?) ??
+        (data['items'] as List?) ??
+        const [];
+    return list
+        .whereType<Map<String, dynamic>>()
+        .map(DeviceInfo.fromJson)
+        .toList();
+  }
+
+  Future<void> deleteDevice({
+    required String accessToken,
+    required String deviceId,
+  }) async {
+    await _request(
+      'DELETE',
+      '/v1/devices/$deviceId',
+      accessToken: accessToken,
+    );
+  }
+
+  Future<void> deleteAccount(String accessToken) async {
+    await _request(
+      'POST',
+      '/v1/account/delete',
+      accessToken: accessToken,
+    );
   }
 
   Future<UserEntitlement> claimFreeTrial({

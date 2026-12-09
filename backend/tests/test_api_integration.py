@@ -964,37 +964,79 @@ async def _create_and_login_admin(
 
 
 @pytest.mark.asyncio
-async def test_trial_data_gb_propagation_and_group7_invariant(test_ctx: dict[str, Any]) -> None:
+async def test_trial_two_phase_settings_migration_and_group7_invariant(test_ctx: dict[str, Any]) -> None:
+    from app.models import AppSetting
+    from app.services.provisioning import normalize_trial_settings
+
     client: AsyncClient = test_ctx["client"]
     panel: FakePanelClient = test_ctx["panel"]
+    session_factory = test_ctx["session_factory"]
+
+    # Legacy row migration: row with only trial_data_gb backfills trial_daily_mb & post_trial_daily_mb
+    migrated = normalize_trial_settings(
+        {"trial_enabled": True, "trial_days": 3, "trial_data_gb": 3, "trial_group_ids": [1, 6, 7]},
+        default_show_no_logs=True,
+    )
+    assert migrated["trial_days"] == 3
+    assert migrated["trial_daily_mb"] == 1024
+    assert migrated["post_trial_daily_mb"] == 100
+    assert migrated["trial_group_ids"] == [1, 6]
+
+    # Seed a legacy DB row and verify GET /admin/api/settings/trial migrates it cleanly
+    async with session_factory() as db:
+        row = await db.get(AppSetting, "trial")
+        assert row is not None
+        row.value_json = {"trial_enabled": True, "trial_days": 4, "trial_data_gb": 2, "trial_group_ids": [1, 6, 7]}
+        await db.commit()
 
     admin_headers, _, _ = await _create_and_login_admin(test_ctx, username="trial_cfg_admin")
+    fetched = await client.get("/admin/api/settings/trial", headers=admin_headers)
+    assert fetched.status_code == 200
+    assert fetched.json()["trial_days"] == 4
+    assert fetched.json()["trial_daily_mb"] == 512
+    assert fetched.json()["post_trial_daily_mb"] == 100
+    assert fetched.json()["trial_group_ids"] == [1, 6]
+
+    # Admin updates all three authoritative two-phase settings
     upd = await client.put(
         "/admin/api/settings/trial",
         headers=admin_headers,
         json={
             "trial_enabled": True,
             "trial_days": 5,
-            "trial_data_gb": 7,
+            "trial_daily_mb": 1536,
+            "post_trial_daily_mb": 150,
             "show_no_logs_claim": True,
         },
     )
     assert upd.status_code == 200
-    assert upd.json()["trial_data_gb"] == 7
     assert upd.json()["trial_days"] == 5
+    assert upd.json()["trial_daily_mb"] == 1536
+    assert upd.json()["post_trial_daily_mb"] == 150
+    assert upd.json()["trial_group_ids"] == [1, 6]
 
     tokens = await _login_via_email(test_ctx, "gbuser@gmail.com", "device-gb-00001")
-    claim = await client.post(
-        "/v1/trial/claim",
-        headers={"Authorization": f"Bearer {tokens['access_token']}"},
-        json={},
-    )
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    claim = await client.post("/v1/trial/claim", headers=headers, json={})
     assert claim.status_code == 201
-    assert claim.json()["data_limit_bytes"] == 7 * (1024 ** 3)
+    expected_phase1_bytes = 5 * 1536 * 1024 * 1024
+    assert claim.json()["data_limit_bytes"] == expected_phase1_bytes
+    assert claim.json()["trial_days"] == 5
+    assert claim.json()["trial_daily_mb"] == 1536
+    assert claim.json()["post_trial_daily_mb"] == 150
     assert claim.json()["has_gaming"] is False
+    assert claim.json()["group_ids"] == [1, 6]
+
     p_rec = next(iter(panel.users.values()))
-    assert p_rec["data_limit"] == 7 * (1024 ** 3)
+    assert p_rec["data_limit"] == expected_phase1_bytes
     assert p_rec["group_ids"] == [1, 6]
+
+    me_phase1 = (await client.get("/v1/me", headers=headers)).json()
+    assert me_phase1["subscription"]["kind"] == "trial"
+    assert me_phase1["subscription"]["trial_phase"] == "trial"
+    assert me_phase1["subscription"]["daily_limit_mb"] == 1536
+    assert me_phase1["subscription"]["post_trial_daily_mb"] == 150
+    assert me_phase1["subscription"]["has_gaming"] is False
 
 
 @pytest.mark.asyncio
@@ -1040,12 +1082,13 @@ async def test_security_policy_switches_enforced_live(test_ctx: dict[str, Any]) 
     )
     assert limited.status_code == 429
 
-    # 3. admin_session_ttl_minutes=15 reflected in newly issued admin JWT
+    # 3. admin_session_ttl_minutes=15 reflected in BOTH JWT exp and response expires_in_seconds
     relogin = await client.post(
         "/admin/api/auth/login",
         json={"username": "sec_switch_admin", "password": "SuperSecret!2026", "backup_code": backup_codes[0]},
     )
     assert relogin.status_code == 200
+    assert relogin.json()["expires_in_seconds"] == 15 * 60
     decoded = jwt.decode(
         relogin.json()["access_token"],
         settings.ADMIN_JWT_SECRET_KEY,
@@ -1053,6 +1096,40 @@ async def test_security_policy_switches_enforced_live(test_ctx: dict[str, Any]) 
         issuer=settings.API_DOMAIN,
     )
     assert decoded["exp"] - decoded["iat"] == 15 * 60
+
+    # Also verify /admin/api/auth/totp/confirm returns policy-driven expires_in_seconds == 15 * 60
+    from urllib.parse import parse_qs, urlparse
+    from app.core.security_primitives import compute_totp_code, hash_password
+    from app.models import AdminUser
+
+    async with test_ctx["session_factory"]() as db:
+        db.add(
+            AdminUser(
+                username="ttl_confirm_admin",
+                email="ttl_confirm@persiaping.app",
+                role="support",
+                password_hash=hash_password("SuperSecret!2026", iterations=10_000),
+                totp_enabled=False,
+                is_active=True,
+            )
+        )
+        await db.commit()
+    tc1 = await client.post(
+        "/admin/api/auth/login",
+        json={"username": "ttl_confirm_admin", "password": "SuperSecret!2026"},
+    )
+    assert tc1.status_code == 200
+    tc_secret = parse_qs(urlparse(tc1.json()["totp_uri"]).query)["secret"][0]
+    tc2 = await client.post(
+        "/admin/api/auth/totp/confirm",
+        json={
+            "username": "ttl_confirm_admin",
+            "password": "SuperSecret!2026",
+            "totp_code": compute_totp_code(tc_secret),
+        },
+    )
+    assert tc2.status_code == 200
+    assert tc2.json()["expires_in_seconds"] == 15 * 60
 
     # 4. play_integrity_enforce=True rejects trial claim without attestation token
     upd_pi = await client.put(
@@ -1253,10 +1330,10 @@ async def test_readonly_servers_explicit_bind_concurrency_and_probe_cache(test_c
 
 
 @pytest.mark.asyncio
-async def test_subscription_expiry_sweeper_and_expired_trial_renewal(test_ctx: dict[str, Any]) -> None:
+async def test_trial_post_trial_free_allowance_and_paid_expiry_lifecycle(test_ctx: dict[str, Any]) -> None:
     from datetime import timedelta
     from sqlalchemy import select
-    from app.models import PanelAccount, Subscription
+    from app.models import PanelAccount, Subscription, User
     from app.services.provisioning import expire_stale_subscriptions
 
     client: AsyncClient = test_ctx["client"]
@@ -1264,32 +1341,87 @@ async def test_subscription_expiry_sweeper_and_expired_trial_renewal(test_ctx: d
     settings: Settings = test_ctx["settings"]
     session_factory = test_ctx["session_factory"]
 
-    tokens = await _login_via_email(test_ctx, "expireme@gmail.com", "device-exp-0001")
+    # 1. Active user claims default 3-day 1 GiB/day trial (groups [1, 6] ONLY)
+    tokens = await _login_via_email(test_ctx, "freetier@gmail.com", "device-free-0001")
     headers = {"Authorization": f"Bearer {tokens['access_token']}"}
-    assert (await client.post("/v1/trial/claim", headers=headers, json={})).status_code == 201
+    claim = await client.post("/v1/trial/claim", headers=headers, json={})
+    assert claim.status_code == 201
+    assert claim.json()["data_limit_bytes"] == 3 * 1024 * 1024 * 1024
+    assert claim.json()["trial_daily_mb"] == 1024
+    assert claim.json()["post_trial_daily_mb"] == 100
+    assert claim.json()["group_ids"] == [1, 6]
 
-    # Backdate trial expiry to the past
+    # Backdate Phase-1 trial expiry to the past
     async with session_factory() as db:
         sub = await db.scalar(select(Subscription))
         assert sub is not None
         sub.expires_at = datetime.now(timezone.utc) - timedelta(hours=2)
         await db.commit()
 
-        count = await expire_stale_subscriptions(db=db, panel_client=panel)
-        assert count == 1
+        # Ended trial for an active user MUST NOT expire or disable the panel account!
+        expired_count = await expire_stale_subscriptions(db=db, panel_client=panel, settings=settings)
+        assert expired_count == 0
 
         refreshed_sub = await db.scalar(select(Subscription))
-        assert refreshed_sub is not None and refreshed_sub.status == "expired"
-        acc = await db.scalar(select(PanelAccount))
-        assert acc is not None and acc.status == "disabled"
+        assert refreshed_sub is not None
+        assert refreshed_sub.status == "active"
+        assert refreshed_sub.kind == "free"
+        assert refreshed_sub.data_limit_bytes == 100 * 1024 * 1024
+        assert refreshed_sub.group_ids == [1, 6]
 
-    # Purchasing a paid plan after an expired trial creates a fresh paid subscription from now
+        acc = await db.scalar(select(PanelAccount))
+        assert acc is not None
+        assert acc.status == "active"
+        assert acc.data_limit_bytes == 100 * 1024 * 1024
+        assert acc.group_ids == [1, 6]
+        assert panel.users[acc.panel_username]["status"] == "active"
+        assert panel.users[acc.panel_username]["data_limit"] == 100 * 1024 * 1024
+        assert panel.users[acc.panel_username]["group_ids"] == [1, 6]
+
+    # Phase-2 user can still call /v1/me and /v1/servers (still strictly without Gaming group 7!)
+    me_free = (await client.get("/v1/me", headers=headers)).json()
+    assert me_free["subscription"]["kind"] == "free"
+    assert me_free["subscription"]["trial_phase"] == "post_trial"
+    assert me_free["subscription"]["daily_limit_mb"] == 100
+    assert me_free["subscription"]["has_gaming"] is False
+    assert me_free["subscription"]["group_ids"] == [1, 6]
+
+    srv_free = await client.get("/v1/servers", headers=headers)
+    assert srv_free.status_code == 200
+    free_slugs = [c["slug"] for c in srv_free.json()["categories"]]
+    assert "gaming" not in free_slugs
+    assert "iran" in free_slugs
+
+    # 2. Blocked user with ended trial MUST be expired and have their panel account disabled
+    blocked_tokens = await _login_via_email(test_ctx, "blockedtrial@gmail.com", "device-blk-0001")
+    blocked_headers = {"Authorization": f"Bearer {blocked_tokens['access_token']}"}
+    assert (await client.post("/v1/trial/claim", headers=blocked_headers, json={})).status_code == 201
+
+    async with session_factory() as db:
+        blk_user = await db.scalar(select(User).where(User.email == "blockedtrial@gmail.com"))
+        assert blk_user is not None
+        blk_user.status = "blocked"
+        blk_sub = await db.scalar(select(Subscription).where(Subscription.user_id == blk_user.id))
+        assert blk_sub is not None
+        blk_sub.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        await db.commit()
+
+        expired_blocked = await expire_stale_subscriptions(db=db, panel_client=panel, settings=settings)
+        assert expired_blocked == 1
+
+        refreshed_blk_sub = await db.scalar(select(Subscription).where(Subscription.user_id == blk_user.id))
+        assert refreshed_blk_sub is not None and refreshed_blk_sub.status == "expired"
+        blk_acc = await db.scalar(select(PanelAccount).where(PanelAccount.user_id == blk_user.id))
+        assert blk_acc is not None and blk_acc.status == "disabled"
+        assert panel.users[blk_acc.panel_username]["status"] == "disabled"
+
+    # 3. Upgrading from Phase-2 free allowance to a PAID plan grants groups [1, 6, 7] and Gaming servers
     plans = (await client.get("/v1/plans")).json()
     plan = plans[0]
     order = (await client.post("/v1/orders", headers=headers, json={"plan_id": plan["id"]})).json()
     payload = {
         "event": "payment.paid",
-        "event_id": "evt-after-exp-1",
+        "event_id": "evt-after-free-1",
         "token": f"tok_{order['order_code']}",
         "status": "paid",
         "order_id": order["order_code"],
@@ -1305,15 +1437,47 @@ async def test_subscription_expiry_sweeper_and_expired_trial_renewal(test_ctx: d
         headers={
             "Content-Type": "application/json",
             "X-TetraPay-Event": "payment.paid",
-            "X-TetraPay-Event-Id": "evt-after-exp-1",
+            "X-TetraPay-Event-Id": "evt-after-free-1",
             "X-TetraPay-Signature": sig,
         },
     )
     assert wh.status_code == 200 and wh.json()["fulfilled"] is True
 
-    me = (await client.get("/v1/me", headers=headers)).json()
-    assert me["subscription"]["kind"] == "paid"
-    assert me["subscription"]["days_left"] >= plan["duration_days"] - 1
+    me_paid = (await client.get("/v1/me", headers=headers)).json()
+    assert me_paid["subscription"]["kind"] == "paid"
+    assert me_paid["subscription"]["has_gaming"] is True
+    assert me_paid["subscription"]["group_ids"] == [1, 6, 7]
+    assert me_paid["subscription"]["days_left"] >= plan["duration_days"] - 1
+    assert me_paid["subscription"]["days_left"] <= plan["duration_days"]
+
+    srv_paid = await client.get("/v1/servers", headers=headers)
+    assert srv_paid.status_code == 200
+    paid_slugs = [c["slug"] for c in srv_paid.json()["categories"]]
+    assert "gaming" in paid_slugs
+
+    # 4. Expired PAID subscription MUST be marked expired and disable the panel account
+    async with session_factory() as db:
+        free_user = await db.scalar(select(User).where(User.email == "freetier@gmail.com"))
+        assert free_user is not None
+        paid_sub = await db.scalar(
+            select(Subscription).where(
+                Subscription.user_id == free_user.id,
+                Subscription.kind == "paid",
+                Subscription.status == "active",
+            )
+        )
+        assert paid_sub is not None
+        paid_sub.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        await db.commit()
+
+        expired_paid = await expire_stale_subscriptions(db=db, panel_client=panel, settings=settings)
+        assert expired_paid == 1
+
+        refreshed_paid = await db.scalar(select(Subscription).where(Subscription.id == paid_sub.id))
+        assert refreshed_paid is not None and refreshed_paid.status == "expired"
+        paid_acc = await db.scalar(select(PanelAccount).where(PanelAccount.user_id == free_user.id))
+        assert paid_acc is not None and paid_acc.status == "disabled"
+        assert panel.users[paid_acc.panel_username]["status"] == "disabled"
 
 
 @pytest.mark.asyncio
@@ -1460,6 +1624,177 @@ async def test_admin_rbac_matrix_and_speedfile_endpoint(test_ctx: dict[str, Any]
     assert spd.status_code == 200
     assert spd.headers.get("cache-control") == "no-store"
     assert len(spd.content) == 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_device_limit_enforced_at_login_plan_clamping_and_admin_paths(test_ctx: dict[str, Any]) -> None:
+    from sqlalchemy import select
+    from app.models import Device, PanelAccount
+
+    client: AsyncClient = test_ctx["client"]
+    settings: Settings = test_ctx["settings"]
+    session_factory = test_ctx["session_factory"]
+
+    admin_headers, _, _ = await _create_and_login_admin(test_ctx, username="devcap_admin")
+
+    # Default policy max_devices_per_account == 2
+    # 1. Login on device #1 and device #2 succeeds; device #3 is blocked with 409 DEVICE_LIMIT_REACHED
+    t1 = await _login_via_email(test_ctx, "capuser@gmail.com", "device-cap-0001")
+    headers1 = {"Authorization": f"Bearer {t1['access_token']}"}
+    # Claim 1-slot trial on device #1
+    assert (await client.post("/v1/trial/claim", headers=headers1, json={})).status_code == 201
+
+    limiter = test_ctx["client"]._transport.app.state.rate_limiter  # type: ignore[attr-defined]
+    limiter.reset_memory()
+
+    t2 = await _login_via_email(test_ctx, "capuser@gmail.com", "device-cap-0002")
+    headers2 = {"Authorization": f"Bearer {t2['access_token']}"}
+
+    # Device #2 has no free slot on a 1-slot trial -> POST /v1/devices/bind returns structured 409 DEVICE_LIMIT_REACHED
+    bind_no_slot = await client.post("/v1/devices/bind", headers=headers2)
+    assert bind_no_slot.status_code == 409
+    assert bind_no_slot.json()["detail"]["code"] == "DEVICE_LIMIT_REACHED"
+
+    # Device #3 login MUST fail closed at login with 409 DEVICE_LIMIT_REACHED, limit=2, active_devices=2
+    limiter.reset_memory()
+    r_req3 = await client.post(
+        "/v1/auth/email/request",
+        json={"email": "capuser@gmail.com", "device_id": "device-cap-0003"},
+    )
+    assert r_req3.status_code == 202
+    r_ver3 = await client.post(
+        "/v1/auth/email/verify",
+        json={
+            "email": "capuser@gmail.com",
+            "code": test_ctx["sent_otps"]["capuser@gmail.com"],
+            "device_id": "device-cap-0003",
+            "device_label": "Blocked 3rd Phone",
+        },
+    )
+    assert r_ver3.status_code == 409
+    detail3 = r_ver3.json()["detail"]
+    assert detail3["code"] == "DEVICE_LIMIT_REACHED"
+    assert detail3["limit"] == 2
+    assert detail3["active_devices"] == 2
+
+    # 2. Existing device #1 can still re-login at cap, and lowering policy cap to 1 never revokes existing devices
+    upd_cap1 = await client.put(
+        "/admin/api/settings/security",
+        headers=admin_headers,
+        json={
+            "play_integrity_enforce": False,
+            "max_devices_per_account": 1,
+            "admin_session_ttl_minutes": 60,
+            "rate_limit_login_per_5m": 10,
+            "block_disposable_emails": True,
+            "allowed_admin_cidrs": "",
+        },
+    )
+    assert upd_cap1.status_code == 200
+
+    limiter.reset_memory()
+    t1_again = await _login_via_email(test_ctx, "capuser@gmail.com", "device-cap-0001")
+    assert "access_token" in t1_again
+    # Both existing devices remain active (never auto-revoked!)
+    devs_after = (await client.get("/v1/devices", headers=headers1)).json()
+    assert len(devs_after) == 2
+
+    # 3. Removing device #1 frees slot 1 with 24h cooldown -> device #2 bind returns 429 SLOT_COOLDOWN + Retry-After
+    dev1_id = next(d["id"] for d in devs_after if d["is_current"])
+    del_d1 = await client.delete(f"/v1/devices/{dev1_id}", headers=headers1)
+    assert del_d1.status_code == 204
+
+    bind_cd = await client.post("/v1/devices/bind", headers=headers2)
+    assert bind_cd.status_code == 429
+    assert bind_cd.json()["detail"]["code"] == "SLOT_COOLDOWN"
+    assert int(bind_cd.headers["Retry-After"]) > 0
+
+    # 4. Restore policy cap to 2 and create a 5-device plan -> paid fulfillment clamps sub.max_devices & slots to 2
+    upd_cap2 = await client.put(
+        "/admin/api/settings/security",
+        headers=admin_headers,
+        json={
+            "play_integrity_enforce": False,
+            "max_devices_per_account": 2,
+            "admin_session_ttl_minutes": 60,
+            "rate_limit_login_per_5m": 10,
+            "block_disposable_emails": True,
+            "allowed_admin_cidrs": "",
+        },
+    )
+    assert upd_cap2.status_code == 200
+
+    big_plan = (
+        await client.post(
+            "/admin/api/plans",
+            headers=admin_headers,
+            json={
+                "code": "family_5u",
+                "name_fa": "خانواده ۵ کاربره",
+                "name_en": "Family 5 Devices",
+                "duration_days": 30,
+                "max_devices": 5,
+                "price_toman": 990000,
+            },
+        )
+    ).json()
+
+    buyer = await _login_via_email(test_ctx, "familybuyer@gmail.com", "device-fam-0001")
+    b_headers = {"Authorization": f"Bearer {buyer['access_token']}"}
+    order = (
+        await client.post("/v1/orders", headers=b_headers, json={"plan_id": big_plan["id"]})
+    ).json()
+    wh_payload = {
+        "event": "payment.paid",
+        "event_id": "evt-fam-5u",
+        "token": f"tok_{order['order_code']}",
+        "status": "paid",
+        "order_id": order["order_code"],
+        "amount": str(order["amount_rial"]),
+        "payable_amount": str(order["amount_rial"]),
+        "received_amount": str(order["amount_rial"]),
+    }
+    raw = json.dumps(wh_payload).encode("utf-8")
+    sig = sign_tetra98_webhook(raw, int(time.time()), settings.TETRA98_WEBHOOK_SECRET)
+    wh = await client.post(
+        "/v1/payments/webhook",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-TetraPay-Event": "payment.paid",
+            "X-TetraPay-Event-Id": "evt-fam-5u",
+            "X-TetraPay-Signature": sig,
+        },
+    )
+    assert wh.status_code == 200 and wh.json()["fulfilled"] is True
+
+    me_fam = (await client.get("/v1/me", headers=b_headers)).json()
+    assert me_fam["subscription"]["max_devices"] == 2
+    async with session_factory() as db:
+        fam_user_id = me_fam["user_id"]
+        fam_slots = (
+            await db.scalars(select(PanelAccount).where(PanelAccount.user_id == fam_user_id))
+        ).all()
+        assert len(fam_slots) == 2
+
+    # 5. Admin create & extend endpoints also clamp requested max_devices=5 to policy cap (2)
+    adm_created = await client.post(
+        "/admin/api/users",
+        headers=admin_headers,
+        json={"email": "clamped_vip@example.com", "days": 30, "max_devices": 5, "include_gaming": True},
+    )
+    assert adm_created.status_code == 201
+    assert adm_created.json()["subscription"]["max_devices"] == 2
+
+    clamped_uid = adm_created.json()["id"]
+    adm_ext = await client.post(
+        f"/admin/api/users/{clamped_uid}/extend",
+        headers=admin_headers,
+        json={"days": 15, "max_devices": 5, "include_gaming": True},
+    )
+    assert adm_ext.status_code == 200
+    assert adm_ext.json()["max_devices"] == 2
+
 
 
 

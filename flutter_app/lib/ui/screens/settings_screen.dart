@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/i18n/app_strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../state/app_controller.dart';
+import 'about_licenses_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
   final AppController controller;
@@ -97,6 +98,22 @@ class SettingsScreen extends StatelessWidget {
                 title: Text(s.appVersionLabel),
                 trailing: Text('${ver.versionName} (${ver.versionCode})'),
               ),
+              const Divider(height: 1),
+              ListTile(
+                key: const Key('settings_about_licenses_tile'),
+                leading: const Icon(Icons.gavel_rounded),
+                title: Text(s.aboutLicensesTitle),
+                subtitle: Text(s.aboutLicensesSubtitle),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          AboutLicensesScreen(controller: controller),
+                    ),
+                  );
+                },
+              ),
             ],
           ),
         ],
@@ -113,16 +130,17 @@ class _SettingsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: isDark ? Colors.white.withValues(alpha: 0.06) : Colors.white,
+    return Material(
+      color: isDark ? Colors.white.withValues(alpha: 0.06) : Colors.white,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(
+        side: BorderSide(
           color: isDark
               ? Colors.white.withValues(alpha: 0.10)
               : const Color(0xFFE2E8F0),
         ),
       ),
+      clipBehavior: Clip.antiAlias,
       child: Column(children: children),
     );
   }

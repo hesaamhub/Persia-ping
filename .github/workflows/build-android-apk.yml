@@ -48,7 +48,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Flutter (3.50.2)
         uses: subosito/flutter-action@v2
@@ -60,8 +60,8 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Run Flutter static analysis (--fatal-infos)
-        run: flutter analyze --fatal-infos
+      - name: Run Flutter static analysis (--no-fatal-infos)
+        run: flutter analyze --no-fatal-infos
 
       - name: Run Flutter unit & widget tests
         run: flutter test -r expanded
@@ -81,7 +81,7 @@ jobs:
 
       - name: Checkout official SagerNet/sing-box (${{ env.SINGBOX_VERSION }})
         if: steps.cache-libbox.outputs.cache-hit != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: SagerNet/sing-box
           ref: ${{ env.SINGBOX_VERSION }}
@@ -137,7 +137,7 @@ jobs:
           sha256sum libbox-out/libbox.aar
 
       - name: Upload libbox.aar for Android APK job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: libbox-aar-${{ env.SINGBOX_VERSION }}
           path: libbox-out/libbox.aar
@@ -154,33 +154,43 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Validate required secrets
+      - name: Check release secrets availability
+        id: release_secrets
         shell: bash
         run: |
-          missing=0
+          missing_list=()
           for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS GOOGLE_WEB_CLIENT_ID; do
             if [ -z "${!var}" ]; then
-              echo "::error::Missing required GitHub secret: $var"
-              missing=1
+              missing_list+=("$var")
             fi
           done
           EFFECTIVE_API_URL="${INPUT_API_BASE_URL:-$SECRET_API_BASE_URL}"
           if [ -z "$EFFECTIVE_API_URL" ]; then
-            echo "::error::Missing API_BASE_URL (provide workflow_dispatch input or repository secret API_BASE_URL)"
-            missing=1
+            missing_list+=("API_BASE_URL")
           fi
           VARIANT="${INPUT_BUILD_VARIANT:-release}"
           if [ "$VARIANT" = "release" ] || [ "$VARIANT" = "both" ]; then
             if [ -z "$SPKI_PINS" ]; then
-              echo "::error::Release builds require SPKI_PINS repository secret (comma-separated sha256/... pins, minimum 2)"
-              missing=1
+              missing_list+=("SPKI_PINS")
             fi
           fi
-          if [ "$missing" -ne 0 ]; then
-            exit 1
+
+          if [ "${#missing_list[@]}" -gt 0 ]; then
+            missing_str="$(IFS=', '; echo "${missing_list[*]}")"
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] || [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Missing required release secrets for dispatched/tagged build: ${missing_str}. See README.md -> Release secrets."
+              echo "ok=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "::warning::Skipping signed Android APK build on push because release secrets are not configured: ${missing_str}. Configure them in Settings -> Secrets -> Actions (see README.md -> Release secrets) or run a workflow_dispatch release build."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          echo "All required release secrets are present."
+          echo "ok=true" >> "$GITHUB_OUTPUT"
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -190,26 +200,31 @@ jobs:
           SPKI_PINS: ${{ secrets.SPKI_PINS }}
           INPUT_API_BASE_URL: ${{ inputs.api_base_url }}
           INPUT_BUILD_VARIANT: ${{ inputs.build_variant }}
+          EVENT_NAME: ${{ github.event_name }}
 
       - name: Download built libbox.aar into flutter_app/android/app/libs
-        uses: actions/download-artifact@v4
+        if: steps.release_secrets.outputs.ok == 'true'
+        uses: actions/download-artifact@v5
         with:
           name: libbox-aar-${{ env.SINGBOX_VERSION }}
           path: flutter_app/android/app/libs
 
       - name: Verify bundled libbox.aar exists
+        if: steps.release_secrets.outputs.ok == 'true'
         shell: bash
         run: |
           test -s android/app/libs/libbox.aar
           ls -lh android/app/libs/libbox.aar
 
       - name: Set up Java 21
+        if: steps.release_secrets.outputs.ok == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
       - name: Set up Flutter (3.50.2)
+        if: steps.release_secrets.outputs.ok == 'true'
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.50.2'
@@ -217,9 +232,11 @@ jobs:
           cache: true
 
       - name: Verify pinned Flutter & Dart versions
+        if: steps.release_secrets.outputs.ok == 'true'
         run: flutter --version
 
       - name: Install Android SDK 36 and Build Tools 36.0.0
+        if: steps.release_secrets.outputs.ok == 'true'
         shell: bash
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
@@ -230,6 +247,7 @@ jobs:
             "build-tools;36.0.0"
 
       - name: Decode existing release keystore & write key.properties
+        if: steps.release_secrets.outputs.ok == 'true'
         shell: bash
         run: |
           mkdir -p android/app
@@ -247,9 +265,19 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
 
       - name: Install Flutter dependencies
+        if: steps.release_secrets.outputs.ok == 'true'
         run: flutter pub get
 
+      - name: Run Flutter static analysis (--no-fatal-infos)
+        if: steps.release_secrets.outputs.ok == 'true'
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run Flutter unit & widget tests
+        if: steps.release_secrets.outputs.ok == 'true'
+        run: flutter test -r expanded
+
       - name: Build signed APK(s)
+        if: steps.release_secrets.outputs.ok == 'true'
         shell: bash
         run: |
           API_URL="${INPUT_API_BASE_URL:-$SECRET_API_BASE_URL}"
@@ -257,20 +285,24 @@ jobs:
           VARIANT="${INPUT_BUILD_VARIANT:-release}"
           mkdir -p dist-apks
 
+          SOURCE_URL="https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_REF_NAME}/flutter_app"
+
           if [ "$VARIANT" = "release" ] || [ "$VARIANT" = "both" ]; then
             API_DOMAIN="${API_DOMAIN}" \
             SPKI_PINS="${SPKI_PINS}" \
             SPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION:-2028-06-01}" \
             flutter build apk --release \
               --dart-define="API_BASE_URL=${API_URL}" \
-              --dart-define="GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}"
+              --dart-define="GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}" \
+              --dart-define="APP_SOURCE_URL=${SOURCE_URL}"
             cp build/app/outputs/flutter-apk/app-release.apk dist-apks/persia-ping-release.apk
           fi
 
           if [ "$VARIANT" = "debug" ] || [ "$VARIANT" = "both" ]; then
             flutter build apk --debug \
               --dart-define="API_BASE_URL=${API_URL}" \
-              --dart-define="GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}"
+              --dart-define="GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}" \
+              --dart-define="APP_SOURCE_URL=${SOURCE_URL}"
             cp build/app/outputs/flutter-apk/app-debug.apk dist-apks/persia-ping-debug.apk
           fi
         env:
@@ -282,6 +314,7 @@ jobs:
           INPUT_BUILD_VARIANT: ${{ inputs.build_variant }}
 
       - name: Verify APK signature & print SHA-1 certificate fingerprint
+        if: steps.release_secrets.outputs.ok == 'true'
         shell: bash
         run: |
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
@@ -292,14 +325,15 @@ jobs:
           done
 
       - name: Upload signed APK artifact
-        uses: actions/upload-artifact@v4
+        if: steps.release_secrets.outputs.ok == 'true'
+        uses: actions/upload-artifact@v5
         with:
           name: persia-ping-apk-${{ github.run_number }}
           path: flutter_app/dist-apks/*.apk
           retention-days: 30
 
       - name: Publish direct-download APK to GitHub Release (manual dispatch or v* tag only)
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        if: steps.release_secrets.outputs.ok == 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

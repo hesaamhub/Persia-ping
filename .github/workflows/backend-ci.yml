@@ -6,12 +6,18 @@ on:
     paths:
       - 'backend/**'
       - 'flutter_app/lib/data/**'
+      - '.env.example'
+      - 'deploy/.env.example'
+      - 'scripts/check-env-parity.sh'
       - '.github/workflows/backend-ci.yml'
   pull_request:
     branches: [main]
     paths:
       - 'backend/**'
       - 'flutter_app/lib/data/**'
+      - '.env.example'
+      - 'deploy/.env.example'
+      - 'scripts/check-env-parity.sh'
       - '.github/workflows/backend-ci.yml'
   workflow_dispatch:
 
@@ -28,7 +34,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -98,3 +104,12 @@ jobs:
           ).validate_startup_secrets()
           print("OK: valid production secrets and TRUSTED_PROXY_CIDRS accepted")
           PY
+
+      - name: Audit runtime dependencies (pip-audit)
+        # Non-blocking advisory scan so unpatched/major-bump upstream advisories are surfaced without breaking CI
+        continue-on-error: true
+        run: pip-audit -r requirements.txt
+
+      - name: Verify .env.example and deploy/.env.example variable parity
+        working-directory: .
+        run: ./scripts/check-env-parity.sh

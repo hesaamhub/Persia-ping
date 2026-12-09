@@ -132,4 +132,108 @@ class AppStrings {
   String get noServersAvailable => fa
       ? 'هیچ سروری بارگذاری نشده است. برای دریافت سرورهای فعال روی به‌روزرسانی بزنید.'
       : 'No servers loaded yet. Tap refresh to fetch active servers.';
+
+  // Account Deletion (two-step destructive confirmation)
+  String get cancelBtn => fa ? 'انصراف' : 'Cancel';
+  String get closeBtn => fa ? 'بستن' : 'Close';
+  String get deleteAccount => fa ? 'حذف دائمی حساب کاربری' : 'Delete Account';
+  String get deleteAccountStep1Title =>
+      fa ? 'حذف حساب کاربری؟' : 'Delete your account?';
+  String get deleteAccountStep1Body => fa
+      ? 'با حذف حساب، تمامی دستگاه‌ها قطع شده و اشتراک فعال و اطلاعات حساب شما به صورت دائمی پاک می‌شوند. این عملیات قابل بازگشت نیست.'
+      : 'Deleting your account permanently removes your profile, revokes all devices, and terminates any active subscription. This cannot be undone.';
+  String get deleteAccountStep1Confirm => fa ? 'ادامه برای تأیید نهایی' : 'Continue';
+  String get deleteAccountStep2Title =>
+      fa ? 'تأیید نهایی حذف حساب' : 'Final confirmation';
+  String get deleteAccountStep2Body => fa
+      ? 'آیا کاملاً مطمئن هستید که می‌خواهید حساب پرشیا پینگ خود را برای همیشه حذف کنید؟'
+      : 'Are you completely sure you want to permanently delete your Persia Ping account?';
+  String get deleteAccountStep2Confirm =>
+      fa ? 'بله، حساب را دائمی حذف کن' : 'Yes, delete permanently';
+  String get accountDeletedMessage => fa
+      ? 'حساب کاربری شما با موفقیت حذف شد.'
+      : 'Your account has been permanently deleted.';
+
+  // Second-Device Limit, Cooldown & Paywall
+  String get deviceLimitReachedMessage => fa
+      ? 'ظرفیت دستگاه‌های فعال این اشتراک پر شده است. برای اتصال در این دستگاه، پلن خود را ارتقا دهید یا یک دستگاه قدیمی را حذف کنید.'
+      : 'All device slots on your plan are in use. Upgrade your plan or remove an existing device to connect here.';
+  String slotCooldownMessage(int? retryAfterSeconds) {
+    if (retryAfterSeconds != null && retryAfterSeconds > 0) {
+      final hours = (retryAfterSeconds / 3600).ceil();
+      if (hours >= 1) {
+        return fa
+            ? 'این اسلات دستگاه به تازگی آزاد شده و پس از حدود $hours ساعت دوباره قابل اتصال است. برای اتصال فوری می‌توانید پلن با ظرفیت بیشتر تهیه کنید.'
+            : 'This device slot was recently freed and can be re-bound in about $hours hour(s). Upgrade your plan to connect immediately.';
+      }
+      final mins = (retryAfterSeconds / 60).ceil();
+      return fa
+          ? 'این اسلات دستگاه پس از حدود $mins دقیقه دوباره قابل اتصال است.'
+          : 'This device slot can be re-bound in about $mins minute(s).';
+    }
+    return fa
+        ? 'پس از حذف هر دستگاه، اسلات آزادشده به مدت ۲۴ ساعت در دوره انتظار قرار می‌گیرد.'
+        : 'After removing a device, the freed slot has a 24-hour re-bind cooldown.';
+  }
+
+  String get upgradeOrManageTitle =>
+      fa ? 'نیاز به اسلات دستگاه جدید' : 'Device Slot Required';
+  String get upgradeOrManageSubtitle => fa
+      ? 'برای استفاده همزمان روی چند دستگاه، پلن مناسب انتخاب کنید یا دستگاه‌های قبلی را مدیریت کنید.'
+      : 'Choose a multi-device plan or manage your connected devices to free a slot.';
+  String get manageDevicesBtn => fa ? 'مدیریت دستگاه‌ها' : 'Manage Devices';
+  String get viewPlansBtn => fa ? 'مشاهده پلن‌ها' : 'View Plans';
+
+  // Devices Screen
+  String get devicesTitle => fa ? 'دستگاه‌های متصل' : 'Connected Devices';
+  String get devicesSubtitle => fa
+      ? 'دستگاه‌های واردشده به حساب شما'
+      : 'Devices signed in to your account';
+  String get currentDeviceBadge => fa ? 'دستگاه فعلی' : 'Current Device';
+  String get currentDeviceNonRemovable => fa
+      ? 'دستگاه فعلی قابل حذف نیست'
+      : 'Current device cannot be removed';
+  String get removeDeviceBtn => fa ? 'حذف دستگاه' : 'Remove';
+  String get removeDeviceDialogTitle =>
+      fa ? 'حذف این دستگاه؟' : 'Remove this device?';
+  String get removeDeviceDialogBody => fa
+      ? 'نشست این دستگاه فوراً لغو می‌شود و اسلات آن به مدت ۲۴ ساعت پیش از اتصال دستگاه جدید در حالت انتظار قرار می‌گیرد.'
+      : 'This device will be signed out immediately and its slot will enter a 24-hour cooldown before a new device can bind to it.';
+  String get deviceRemovedMessage => fa
+      ? 'دستگاه با موفقیت حذف شد. اسلات آن پس از ۲۴ ساعت مجدداً آزاد می‌شود.'
+      : 'Device removed. Its slot will be available to re-bind after 24 hours.';
+  String get noDevicesFound =>
+      fa ? 'هیچ دستگاه فعالی ثبت نشده است.' : 'No active devices found.';
+  String slotLabel(int slot) => fa ? 'اسلات $slot' : 'Slot $slot';
+  String get unassignedSlot => fa ? 'بدون اسلات متصل' : 'No bound slot';
+  String get cooldownNoticeTitle =>
+      fa ? 'قانون ۲۴ ساعته تغییر دستگاه' : '24-Hour Re-bind Cooldown';
+  String get cooldownNoticeBody => fa
+      ? 'پس از حذف یک دستگاه، اسلات آزادشده برای جلوگیری از سوءاستفاده به مدت ۲۴ ساعت قفل می‌ماند و سپس برای دستگاه جدید در دسترس قرار می‌گیرد.'
+      : 'When you remove a device, its freed slot enters a 24-hour cooldown before another device can claim it.';
+
+  // About & Open-Source Licenses
+  String get aboutLicensesTitle =>
+      fa ? 'درباره برنامه و مجوزها' : 'About & Licenses';
+  String get aboutLicensesSubtitle => fa
+      ? 'اطلاعات نسخه، هسته sing-box، کد منبع و مجوزهای متن‌باز'
+      : 'App version, sing-box credit, source code & open-source notices';
+  String get appLicenseLabel =>
+      fa ? 'مجوز کلاینت اندروید' : 'Android Client License';
+  String get appLicenseValue => 'GNU GPL v3.0';
+  String get trademarkNotice => fa
+      ? 'نام و لوگوی Persia Ping علائم تجاری محفوظ هستند و تحت مجوز GPL-3.0 برای استفاده مجدد واگذار نمی‌شوند.'
+      : 'The Persia Ping name and logo are reserved trademarks and are not licensed for reuse under GPL-3.0.';
+  String get singboxCreditTitle => 'sing-box (SagerNet)';
+  String get singboxCreditSubtitle => fa
+      ? 'هسته تونل VPN تحت مجوز GPL-3.0-or-later — مشاهده مخزن رسمی'
+      : 'VPN tunnel core licensed under GPL-3.0-or-later — View upstream repository';
+  String get sourceCodeTitle => fa ? 'کد منبع کلاینت' : 'Client Source Code';
+  String get sourceCodeSubtitle => fa
+      ? 'مشاهده کد منبع کلاینت اندروید پرشیا پینگ (GPL-3.0)'
+      : 'View the Persia Ping Android client source code (GPL-3.0)';
+  String get openSourceComponentsTitle =>
+      fa ? 'اجزا و کتابخانه‌های متن‌باز' : 'Open-Source Components';
+  String get viewAllPackageLicensesBtn =>
+      fa ? 'مشاهده تمام مجوزهای بسته‌ها' : 'View All Package Licenses';
 }

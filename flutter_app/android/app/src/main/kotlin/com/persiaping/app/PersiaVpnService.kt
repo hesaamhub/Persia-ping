@@ -238,10 +238,37 @@ class PersiaVpnService : VpnService(), PlatformInterface {
      */
     private fun attachCore(configJson: String): BoxService {
         validateOutboundPresence(configJson)
-        ensureLibboxSetup()
+        try {
+            ensureLibboxSetup()
+        } catch (e: UnsatisfiedLinkError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) is missing or failed to load: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } catch (e: NoClassDefFoundError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) classes are unavailable: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } catch (e: Throwable) {
+            throw VpnStartupException(
+                "CORE_INIT_FAILED",
+                "Failed to initialize sing-box environment: ${e.message ?: e.javaClass.simpleName}"
+            )
+        }
 
         try {
             Libbox.checkConfig(configJson)
+        } catch (e: UnsatisfiedLinkError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) failed to load during config check: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } catch (e: NoClassDefFoundError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) classes are unavailable: ${e.message ?: e.javaClass.simpleName}"
+            )
         } catch (e: Throwable) {
             throw VpnStartupException(
                 "INVALID_SINGBOX_CONFIG",
@@ -251,6 +278,16 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
         val service = try {
             Libbox.newService(configJson, this)
+        } catch (e: UnsatisfiedLinkError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) is unavailable: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } catch (e: NoClassDefFoundError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) classes are unavailable: ${e.message ?: e.javaClass.simpleName}"
+            )
         } catch (e: Throwable) {
             throw VpnStartupException(
                 "CORE_INIT_FAILED",
@@ -260,6 +297,12 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
         try {
             service.start()
+        } catch (e: UnsatisfiedLinkError) {
+            runCatching { service.close() }
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) failed while starting: ${e.message ?: e.javaClass.simpleName}"
+            )
         } catch (e: Throwable) {
             runCatching { service.close() }
             throw VpnStartupException(

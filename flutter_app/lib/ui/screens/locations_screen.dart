@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/i18n/app_strings.dart';
 import '../../core/theme/app_theme.dart';
 import '../../state/app_controller.dart';
+import 'devices_screen.dart';
 
 class LocationsScreen extends StatefulWidget {
   final AppController controller;
@@ -19,6 +20,158 @@ class LocationsScreen extends StatefulWidget {
 
 class _LocationsScreenState extends State<LocationsScreen> {
   String _query = '';
+  bool _paywallSheetOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onControllerChanged);
+    _maybeShowPaywallSheet();
+  }
+
+  @override
+  void didUpdateWidget(covariant LocationsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+    }
+    _maybeShowPaywallSheet();
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    _maybeShowPaywallSheet();
+  }
+
+  void _maybeShowPaywallSheet() {
+    if (!widget.controller.paywallPromptPending || _paywallSheetOpen) return;
+    _paywallSheetOpen = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) {
+        _paywallSheetOpen = false;
+        return;
+      }
+      widget.controller.clearPaywallPrompt();
+      await _openPaywallSheet(context);
+      _paywallSheetOpen = false;
+    });
+  }
+
+  Future<void> _openPaywallSheet(BuildContext context) async {
+    final c = widget.controller;
+    final s = AppStrings(c.isPersian);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return Directionality(
+          textDirection: c.isPersian ? TextDirection.rtl : TextDirection.ltr,
+          child: SafeArea(
+            child: Padding(
+              key: const Key('device_limit_paywall_sheet'),
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 24),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      s.upgradeOrManageTitle,
+                      style: Theme.of(sheetContext)
+                          .textTheme
+                          .titleLarge
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      c.bindBlockMessage ?? s.deviceLimitReachedMessage,
+                      key: const Key('paywall_block_message'),
+                      style: Theme.of(sheetContext).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: 16),
+                    if (c.plans.isNotEmpty) ...[
+                      ...c.plans.map(
+                        (plan) => Container(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: PersiaColors.primaryBlue
+                                  .withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      plan.localizedName(c.isPersian),
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${plan.priceAmount} ${plan.currency == 'Toman' ? s.tomanCurrency : plan.currency}',
+                                      style: const TextStyle(
+                                        color: PersiaColors.primaryBlue,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              FilledButton(
+                                onPressed: c.busy
+                                    ? null
+                                    : () {
+                                        Navigator.of(sheetContext).pop();
+                                        c.startCheckout(plan);
+                                      },
+                                child: Text(s.buyPlan),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    OutlinedButton.icon(
+                      key: const Key('paywall_manage_devices_btn'),
+                      onPressed: () {
+                        Navigator.of(sheetContext).pop();
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => DevicesScreen(controller: c),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.devices_rounded),
+                      label: Text(s.manageDevicesBtn),
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton(
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                      child: Text(s.closeBtn),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -79,11 +232,41 @@ class _LocationsScreenState extends State<LocationsScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            s.noServersAvailable,
+                            c.bindBlockMessage ?? s.noServersAvailable,
+                            key: const Key('locations_empty_message'),
                             textAlign: TextAlign.center,
                             style: Theme.of(context).textTheme.bodyMedium,
                           ),
                           const SizedBox(height: 12),
+                          if (c.bindBlockCode != null) ...[
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.center,
+                              children: [
+                                FilledButton.icon(
+                                  key: const Key('locations_open_paywall_btn'),
+                                  onPressed: () => _openPaywallSheet(context),
+                                  icon: const Icon(Icons.workspace_premium_rounded),
+                                  label: Text(s.viewPlansBtn),
+                                ),
+                                OutlinedButton.icon(
+                                  key: const Key('locations_manage_devices_btn'),
+                                  onPressed: () {
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) =>
+                                            DevicesScreen(controller: c),
+                                      ),
+                                    );
+                                  },
+                                  icon: const Icon(Icons.devices_rounded),
+                                  label: Text(s.manageDevicesBtn),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                          ],
                           FilledButton.tonalIcon(
                             onPressed: c.refreshUserData,
                             icon: const Icon(Icons.refresh_rounded),

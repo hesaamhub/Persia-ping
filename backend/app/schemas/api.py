@@ -210,7 +210,8 @@ class AdminTrialSettingsUpdate(BaseModel):
 
     trial_enabled: bool
     trial_days: int = Field(ge=1, le=30)
-    trial_data_gb: int = Field(ge=1, le=100)
+    trial_daily_mb: int = Field(ge=100, le=102400)
+    post_trial_daily_mb: int = Field(ge=10, le=10240)
     show_no_logs_claim: bool = True
 
 

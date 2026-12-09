@@ -33,6 +33,18 @@ async def get_security_policy(db: AsyncSession, settings: Settings) -> dict[str,
     return base
 
 
+def get_policy_max_devices(policy: dict[str, Any], default: int = 2) -> int:
+    raw = policy.get("max_devices_per_account", default)
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return max(1, int(default))
+
+
+def resolve_effective_max_devices(requested: int, policy: dict[str, Any]) -> int:
+    return min(max(1, int(requested)), get_policy_max_devices(policy))
+
+
 def parse_cidrs(cidrs_csv: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     for raw in (cidrs_csv or "").split(","):

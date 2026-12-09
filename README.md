@@ -49,9 +49,11 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   └── scripts/
       ├── migrate.sh                 # Explicit one-shot Alembic upgrade helper
       ├── backup_db.sh               # AES-256 GPG encrypted pg_dump backup script
+      ├── restore_db.sh              # Safe encrypted PostgreSQL restore script (--dry-run / --force)
       └── build_release_apk.sh       # Hardened Android AAB/APK build with build-time SPKI pins
 /scripts
-  └── test-all.sh                    # Single command verifying backend, web, and Flutter test suites
+  ├── check-env-parity.sh            # Verifies root .env.example and deploy/.env.example declare identical keys
+  └── test-all.sh                    # Single command verifying env parity, backend, web, and Flutter suites
 /app, /components, /lib              # Next.js 15 showcase/preview app + TypeScript unit tests (`npm test`)
 ```
 
@@ -59,7 +61,7 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
 
 ## Environment Configuration
 
-All backend and deployment variables are documented in **`deploy/.env.example`** (root `.env.example` points there). Never commit `.env`, keystores, TLS private keys, or domain-specific SPKI hashes.
+All backend and deployment variables are documented in **`deploy/.env.example`** and mirrored in root **`.env.example`**. Key parity between both files is enforced by `./scripts/check-env-parity.sh` (run in `./scripts/test-all.sh` and Backend CI). Never commit `.env`, keystores, TLS private keys, or domain-specific SPKI hashes.
 
 Key production invariants enforced at startup:
 - `JWT_SECRET_KEY` and `ADMIN_JWT_SECRET_KEY` must be strong (>= 32 chars) and distinct.
@@ -113,8 +115,49 @@ PP_KEY_PASSWORD="..." \
 
 In GitHub Actions (`.github/workflows/build-android-apk.yml`):
 - Pull requests run `flutter analyze --fatal-infos` and `flutter test` via the `flutter-check` job.
-- Required secrets for signed APK builds: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `GOOGLE_WEB_CLIENT_ID`, `API_BASE_URL` (or `workflow_dispatch` input), and `SPKI_PINS`.
+- On regular branch pushes when release secrets are not configured, `build-android-apk` emits a warning and skips signed APK packaging cleanly (keeping CI green).
+- On manual `workflow_dispatch` or `v*` version tags, missing or malformed release secrets fail the workflow closed.
 - GitHub Releases are published **only** on manual `workflow_dispatch` or `v*` version tags (never automatically on push to `main`).
+
+### GitHub Repository Release Secrets
+
+Configure these secrets under **Settings → Secrets and variables → Actions**:
+
+| Secret | Required | Format & Notes |
+| --- | --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Yes | Base64-encoded release `.jks` keystore (`base64 -w 0 release.jks`). |
+| `ANDROID_KEYSTORE_PASSWORD` | Yes | Keystore password (also used as the signing key password). |
+| `ANDROID_KEY_ALIAS` | Yes | Signing key alias inside the keystore (default `persiaping`). |
+| `GOOGLE_WEB_CLIENT_ID` | Yes | Google OAuth 2.0 Web Client ID for Android Google Sign-In. |
+| `API_BASE_URL` | Yes* | Production HTTPS base URL without trailing slash (e.g. `https://api.yourdomain.com`). Gradle derives `API_DOMAIN` automatically from `API_BASE_URL`. (*Can also be supplied as a `workflow_dispatch` input.) |
+| `SPKI_PINS` | Yes | **Single secret** containing comma-separated CA SPKI hashes: `sha256/<PRIMARY_CA_PIN>,sha256/<BACKUP_CA_PIN>`. Minimum **2** pins, **no spaces or newlines**, and **never pin leaf certificates** (pin intermediate/root CAs only). |
+| `SPKI_PIN_EXPIRATION` | Optional | ISO date (`YYYY-MM-DD`, defaults to `2027-12-31`) embedded in Android `network_security_config.xml`. |
+
+### Mandatory Physical-Device Post-Build Verification Drill
+
+Before distributing any tagged or dispatched release APK:
+1. Install the signed release APK on a **physical Android device** (not only an emulator).
+2. Launch the app and verify startup `GET /v1/config` succeeds over pinned HTTPS (proving `API_BASE_URL` and `SPKI_PINS` match the live server certificate chain).
+3. Complete sign-in (Google Sign-In or Email OTP) and confirm `/v1/me` loads without TLS or Play Integrity errors.
+4. If pinning rejects a valid server certificate, inspect the live certificate chain and extract the CA SPKI SHA-256 pin with:
+   ```bash
+   openssl s_client -servername api.yourdomain.com -connect api.yourdomain.com:443 -showcerts </dev/null 2>/dev/null \
+     | awk '/BEGIN CERTIFICATE/{i++} i==2{print} /END CERTIFICATE/ && i==2{exit}' \
+     | openssl x509 -pubkey -noout \
+     | openssl pkey -pubin -outform der \
+     | openssl dgst -sha256 -binary | openssl enc -base64
+   ```
+   Prefix the output with `sha256/` and pair it with a backup CA pin in the single `SPKI_PINS` secret.
+
+### Common Release-Build & Pinning Failure Modes
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `build-android-apk` warns & skips on push | Repository release secrets are not configured yet | Expected on branch pushes; configure all required secrets before running `workflow_dispatch` or pushing a `v*` tag. |
+| Workflow fails on `v*` tag / `workflow_dispatch` | One or more required secrets missing | Add the missing secret(s) from the table above and re-run the workflow. |
+| Gradle fails validating `SPKI_PINS` | Fewer than 2 pins, missing `sha256/` prefix, or spaces/newlines in secret | Store a single line `sha256/<pin1>,sha256/<pin2>` with no whitespace. |
+| App fails `GET /v1/config` with SSLPeerUnverifiedException on device | Leaf certificate was pinned and renewed, or `API_BASE_URL` host doesn't match TLS cert SAN | Re-compute CA/intermediate SPKI hash via `openssl` above, update `SPKI_PINS`, rebuild, and re-run the physical-device drill. |
+| Pins stop enforcing after date | `SPKI_PIN_EXPIRATION` passed | Bump `SPKI_PIN_EXPIRATION` and ship a new release. |
 
 ---
 
@@ -148,18 +191,21 @@ Or run individual suites directly:
 ## Operational Runbooks
 
 ### 1. Encrypted PostgreSQL Backup & Restore (`.sql.gz.gpg`)
-- **Backup:** Run `deploy/scripts/backup_db.sh` via cron (uses `BACKUP_GPG_PASSPHRASE` from `deploy/.env` to write `persiaping_<timestamp>.sql.gz.gpg`). Copy encrypted artifacts to off-host storage.
-- **Restore drill (recommended monthly on a staging instance):**
+- **Backup:** Run `deploy/scripts/backup_db.sh` via cron. It sources `deploy/.env` and uses `BACKUP_ENCRYPTION_PASSPHRASE` to write `persiaping_<timestamp>.sql.gz.gpg` (AES-256 symmetric GPG). Copy encrypted artifacts to off-host storage.
+- **Restore (only supported path — `deploy/scripts/restore_db.sh`):**
+  Always restore via `deploy/scripts/restore_db.sh`, which sources `deploy/.env`, requires `BACKUP_ENCRYPTION_PASSPHRASE`, refuses to overwrite a non-empty database without `--force`, and prints `alembic current` after restoring:
   ```bash
-  # Stop backend writes first
+  # 1. Verify archive decryption & gzip integrity without modifying PostgreSQL
+  source deploy/.env
+  ./deploy/scripts/restore_db.sh --dry-run /path/to/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
+
+  # 2. Stop backend writes before restoring
   cd deploy && docker compose stop backend
 
-  # Decrypt, decompress, and restore into PostgreSQL
-  gpg --batch --yes --passphrase "$BACKUP_GPG_PASSPHRASE" -d /path/to/persiaping_YYYYMMDD.sql.gz.gpg \
-    | gunzip -c \
-    | docker compose exec -T postgres psql -U "${POSTGRES_USER:-persiaping}" -d "${POSTGRES_DB:-persiaping}"
+  # 3. Restore (pass --force only when intentionally replacing an existing non-empty database)
+  ./scripts/restore_db.sh --force /path/to/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
 
-  # Verify schema revision and restart backend
+  # 4. Run any pending migrations and restart backend
   ./scripts/migrate.sh
   docker compose start backend
   ```

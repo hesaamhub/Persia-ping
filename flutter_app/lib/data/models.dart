@@ -130,6 +130,7 @@ class UserEntitlement {
   final String kind;
   final bool isPaid;
   final bool isTrial;
+  final bool isFreeActive;
   final bool trialEligible;
   final int trialDay;
   final int trialTotalDays;
@@ -149,6 +150,7 @@ class UserEntitlement {
     this.kind = 'free',
     this.isPaid = false,
     this.isTrial = false,
+    this.isFreeActive = false,
     this.trialEligible = true,
     this.trialDay = 1,
     this.trialTotalDays = 3,
@@ -160,6 +162,8 @@ class UserEntitlement {
     this.hasGaming = false,
     this.expiresAt,
   });
+
+  bool get canConnect => isPaid || isTrial || isFreeActive;
 
   String localizedPlanName(bool isPersian) {
     if (isPersian && planNameFa.isNotEmpty) return planNameFa;
@@ -190,28 +194,34 @@ class UserEntitlement {
         rawStatus == 'trial' ||
         sub['is_trial'] == true ||
         json['claimed'] == true;
+    final isFreeActive = !isTrial && rawKind == 'free' && rawStatus == 'active';
     final isUnlimited = sub['is_unlimited'] == true;
     final isPaid = !isTrial &&
+        !isFreeActive &&
         (rawKind == 'paid' ||
             isUnlimited ||
-            rawStatus == 'active' ||
             rawStatus == 'paid' ||
+            (rawKind.isEmpty && rawStatus == 'active') ||
             sub['is_paid'] == true);
 
+    final explicitDailyMb = (sub['daily_limit_mb'] as num?)?.toInt();
     final dataLimitBytes = (sub['data_limit_bytes'] as num?)?.toInt();
     final usedTrafficBytes = (sub['used_traffic_bytes'] as num?)?.toInt();
     final computedLimitMb = isUnlimited
         ? 0
-        : (dataLimitBytes != null && dataLimitBytes > 0
-            ? (dataLimitBytes / (1024 * 1024)).round()
-            : (sub['daily_limit_mb'] as num?)?.toInt() ??
-                (isTrial ? 3072 : 100));
+        : (explicitDailyMb != null && explicitDailyMb > 0
+            ? explicitDailyMb
+            : (dataLimitBytes != null && dataLimitBytes > 0
+                ? (dataLimitBytes / (1024 * 1024)).round()
+                : (isTrial ? 1024 : 100)));
     final computedUsedMb = usedTrafficBytes != null && usedTrafficBytes >= 0
         ? (usedTrafficBytes / (1024 * 1024)).round()
         : (sub['daily_used_mb'] as num?)?.toInt() ?? 0;
 
     final daysLeft = (sub['days_left'] as num?)?.toInt() ?? 0;
-    final totalTrialDays = (sub['trial_total_days'] as num?)?.toInt() ?? 3;
+    final totalTrialDays = (sub['trial_days'] as num?)?.toInt() ??
+        (sub['trial_total_days'] as num?)?.toInt() ??
+        3;
     final computedTrialDay = (sub['trial_day'] as num?)?.toInt() ??
         (isTrial
             ? (totalTrialDays - daysLeft + 1).clamp(1, totalTrialDays)
@@ -223,19 +233,19 @@ class UserEntitlement {
                 ? 'Pro Unlimited'
                 : isTrial
                     ? 'Free Trial'
-                    : 'Free Tier'))
+                    : 'Free Daily Allowance'))
         .toString();
     final planNameFa = (sub['plan_name_fa'] ??
             (isPaid
                 ? 'اشتراک نامحدود'
                 : isTrial
                     ? 'تست رایگان'
-                    : 'سهمیه رایگان'))
+                    : 'سهمیه رایگان روزانه'))
         .toString();
 
     final trialEligible = json.containsKey('trial_eligible')
         ? json['trial_eligible'] == true
-        : (!isPaid && !isTrial);
+        : (!isPaid && !isTrial && !isFreeActive);
 
     return UserEntitlement(
       planName: planNameEn,
@@ -251,6 +261,7 @@ class UserEntitlement {
                   : 'free'),
       isPaid: isPaid,
       isTrial: isTrial,
+      isFreeActive: isFreeActive,
       trialEligible: trialEligible,
       trialDay: computedTrialDay,
       trialTotalDays: totalTrialDays,
@@ -261,7 +272,7 @@ class UserEntitlement {
           (json['max_devices'] as num?)?.toInt() ??
           1,
       devicesUsed: (json['devices_used'] as num?)?.toInt() ?? 0,
-      hasGaming: sub['has_gaming'] == true,
+      hasGaming: sub['has_gaming'] == true && isPaid,
       expiresAt: sub['expires_at'] != null
           ? DateTime.tryParse(sub['expires_at'].toString())
           : null,
@@ -578,6 +589,37 @@ class SpeedTestResult {
     this.isMeasured = true,
     required this.measuredAt,
   });
+}
+
+class DeviceInfo {
+  final String id;
+  final String deviceLabel;
+  final String platform;
+  final int? slotIndex;
+  final bool isCurrent;
+  final DateTime? lastSeenAt;
+
+  const DeviceInfo({
+    required this.id,
+    required this.deviceLabel,
+    required this.platform,
+    this.slotIndex,
+    required this.isCurrent,
+    this.lastSeenAt,
+  });
+
+  factory DeviceInfo.fromJson(Map<String, dynamic> json) {
+    return DeviceInfo(
+      id: (json['id'] ?? '').toString(),
+      deviceLabel: (json['device_label'] ?? 'Android Device').toString(),
+      platform: (json['platform'] ?? 'android').toString(),
+      slotIndex: (json['slot_index'] as num?)?.toInt(),
+      isCurrent: json['is_current'] == true,
+      lastSeenAt: json['last_seen_at'] != null
+          ? DateTime.tryParse(json['last_seen_at'].toString())
+          : null,
+    );
+  }
 }
 
 enum VpnConnectionPhase {

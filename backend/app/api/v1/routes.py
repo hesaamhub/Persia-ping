@@ -95,8 +95,9 @@ from app.services.provisioning import (
     fulfill_paid_order_idempotently,
     get_trial_settings,
     remove_device_slot,
+    transition_trial_to_free_allowance,
 )
-from app.services.security_policy import get_security_policy
+from app.services.security_policy import get_policy_max_devices, get_security_policy
 from app.services.tetra98_crypto import (
     validate_tetra98_settlement,
     verify_tetra98_webhook_signature,
@@ -135,6 +136,32 @@ async def _upsert_device_and_issue_tokens(
     device = await db.scalar(
         select(Device).where(Device.user_id == user.id, Device.device_id_hash == device_hash)
     )
+    if device is None or device.is_revoked:
+        sec_policy = await get_security_policy(db, settings)
+        limit = get_policy_max_devices(sec_policy)
+        active_devices = (
+            await db.scalars(
+                select(Device).where(
+                    Device.user_id == user.id,
+                    Device.is_revoked.is_(False),
+                )
+            )
+        ).all()
+        active_count = len(active_devices)
+        if active_count >= limit:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "DEVICE_LIMIT_REACHED",
+                    "message": (
+                        f"Maximum active devices ({limit}) reached for this account. "
+                        "Remove an existing device to sign in on a new one."
+                    ),
+                    "limit": limit,
+                    "active_devices": active_count,
+                },
+            )
+
     if device is None:
         device = Device(
             user_id=user.id,
@@ -591,11 +618,26 @@ async def get_me(
     settings: Settings = Depends(get_settings),
 ) -> MeResponse:
     now = datetime.now(timezone.utc)
+    trial_cfg = await get_trial_settings(db, settings)
     sub = await db.scalar(
         select(Subscription)
         .where(Subscription.user_id == auth.user.id, Subscription.status == "active")
         .order_by(Subscription.expires_at.desc())
     )
+
+    # If a Phase-1 trial passed expires_at before the background sweeper ran,
+    # move active non-blocked users seamlessly onto the Phase-2 free allowance.
+    if sub and sub.kind == "trial" and sub.expires_at <= now and auth.user.status == "active":
+        await transition_trial_to_free_allowance(
+            db=db,
+            sub=sub,
+            user=auth.user,
+            panel_client=panel_client,
+            settings=settings,
+            now=now,
+        )
+        await db.commit()
+        await db.refresh(sub)
 
     sub_payload: Optional[dict[str, Any]] = None
     max_devices = 0
@@ -603,8 +645,8 @@ async def get_me(
         max_devices = sub.max_devices
         days_left = max(0, int((sub.expires_at - now).total_seconds() // 86400))
         used_traffic_bytes = 0
-        # Best-effort live traffic usage for trial accounts (without exposing panel username or URL)
-        if sub.kind == "trial":
+        # Best-effort live traffic usage for trial/free accounts (without exposing panel username or URL)
+        if sub.kind in ("trial", "free"):
             acc = await db.scalar(
                 select(PanelAccount).where(
                     PanelAccount.user_id == auth.user.id,
@@ -620,18 +662,40 @@ async def get_me(
                     pass
 
         plan = await db.get(Plan, sub.plan_id) if sub.plan_id else None
+        if sub.kind == "free":
+            plan_name_fa = "سهمیه رایگان روزانه"
+            plan_name_en = "Free Daily Allowance"
+            trial_phase: Optional[str] = "post_trial"
+            daily_limit_mb: Optional[int] = int(trial_cfg["post_trial_daily_mb"])
+        elif sub.kind == "trial":
+            plan_name_fa = "آزمایشی رایگان"
+            plan_name_en = "Free Trial"
+            trial_phase = "trial"
+            daily_limit_mb = int(trial_cfg["trial_daily_mb"])
+        else:
+            plan_name_fa = plan.name_fa if plan else "اشتراک ویژه"
+            plan_name_en = plan.name_en if plan else "Pro Subscription"
+            trial_phase = None
+            daily_limit_mb = None
+
         sub_payload = {
             "kind": sub.kind,
             "status": sub.status,
-            "plan_name_fa": plan.name_fa if plan else "آزمایشی رایگان",
-            "plan_name_en": plan.name_en if plan else "Free Trial",
+            "trial_phase": trial_phase,
+            "plan_name_fa": plan_name_fa,
+            "plan_name_en": plan_name_en,
             "days_left": days_left,
             "expires_at": sub.expires_at.isoformat(),
             "is_unlimited": sub.data_limit_bytes is None,
             "data_limit_bytes": sub.data_limit_bytes,
+            "daily_limit_mb": daily_limit_mb,
+            "trial_days": int(trial_cfg["trial_days"]) if sub.kind in ("trial", "free") else None,
+            "trial_daily_mb": int(trial_cfg["trial_daily_mb"]) if sub.kind in ("trial", "free") else None,
+            "post_trial_daily_mb": int(trial_cfg["post_trial_daily_mb"]) if sub.kind in ("trial", "free") else None,
             "used_traffic_bytes": used_traffic_bytes,
             "max_devices": sub.max_devices,
-            "has_gaming": 7 in (sub.group_ids or []),
+            "group_ids": list(sub.group_ids or []),
+            "has_gaming": 7 in (sub.group_ids or []) and sub.kind == "paid",
         }
 
     email_hash = hash_identifier(auth.user.email, settings.HASH_PEPPER)
@@ -640,7 +704,6 @@ async def get_me(
             (TrialClaim.email_hash == email_hash) | (TrialClaim.device_id_hash == auth.device.device_id_hash)
         )
     )
-    trial_cfg = await get_trial_settings(db, settings)
     trial_eligible = (
         bool(trial_cfg.get("trial_enabled", True))
         and prior_claim is None
@@ -713,7 +776,12 @@ async def bind_device(
     try:
         panel_acc = await bind_device_slot(db=db, user=auth.user, device=auth.device)
     except ProvisioningError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
+        headers: Optional[dict[str, str]] = None
+        if exc.retry_after_seconds is not None:
+            detail["retry_after_seconds"] = exc.retry_after_seconds
+            headers = {"Retry-After": str(exc.retry_after_seconds)}
+        raise HTTPException(status_code=exc.status_code, detail=detail, headers=headers)
     return BindDeviceResponse(
         bound=True,
         device_id=auth.device.id,
@@ -770,8 +838,8 @@ async def get_servers(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Active subscription required")
 
     allowed_groups = {int(g) for g in (sub.group_ids or [])}
-    if sub.kind == "trial":
-        # Defense-in-depth: trial NEVER gets Gaming group 7
+    if sub.kind in ("trial", "free"):
+        # Defense-in-depth: trial and post-trial free allowance NEVER get Gaming group 7
         allowed_groups.discard(7)
 
     # Load DB category rules
@@ -901,11 +969,18 @@ async def claim_trial(
     except ProvisioningError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
+    trial_cfg = await get_trial_settings(db, settings)
     return {
         "claimed": True,
         "kind": sub.kind,
+        "trial_phase": "trial",
         "expires_at": sub.expires_at.isoformat(),
         "data_limit_bytes": sub.data_limit_bytes,
+        "trial_days": int(trial_cfg["trial_days"]),
+        "trial_daily_mb": int(trial_cfg["trial_daily_mb"]),
+        "post_trial_daily_mb": int(trial_cfg["post_trial_daily_mb"]),
+        "daily_limit_mb": int(trial_cfg["trial_daily_mb"]),
+        "group_ids": list(sub.group_ids or []),
         "max_devices": sub.max_devices,
         "has_gaming": 7 in (sub.group_ids or []),
     }

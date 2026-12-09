@@ -42,11 +42,19 @@ async def _probe_refresh_loop(panel_client: PanelClient, interval_seconds: int) 
         await asyncio.sleep(max(60, interval_seconds))
 
 
-async def _lifecycle_sweep_loop(panel_client: PanelClient, interval_seconds: int = 300) -> None:
+async def _lifecycle_sweep_loop(
+    panel_client: PanelClient,
+    settings: Settings,
+    interval_seconds: int = 300,
+) -> None:
     while True:
         try:
             async with AsyncSessionLocal() as session:
-                expired = await expire_stale_subscriptions(db=session, panel_client=panel_client)
+                expired = await expire_stale_subscriptions(
+                    db=session,
+                    panel_client=panel_client,
+                    settings=settings,
+                )
                 retried = await retry_failed_panel_revocations(db=session, panel_client=panel_client)
                 if expired or retried.get("attempted"):
                     logger.info(
@@ -112,7 +120,7 @@ def create_app(
                 probe_task = asyncio.create_task(
                     _probe_refresh_loop(app.state.panel_client, settings.PANEL_PROBE_REFRESH_SECONDS)
                 )
-            lifecycle_task = asyncio.create_task(_lifecycle_sweep_loop(app.state.panel_client))
+            lifecycle_task = asyncio.create_task(_lifecycle_sweep_loop(app.state.panel_client, settings))
 
         try:
             yield

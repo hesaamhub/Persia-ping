@@ -80,6 +80,7 @@ from app.services.security_policy import (
     enforce_admin_ip_allowlist,
     get_security_policy,
     parse_cidrs,
+    resolve_effective_max_devices,
 )
 
 router = APIRouter(prefix="/admin/api", tags=["admin"])
@@ -378,7 +379,7 @@ async def admin_overview(
         if u.status == "active"
         and (sub := latest_sub_by_user.get(u.id)) is not None
         and sub.status == "active"
-        and sub.kind == "trial"
+        and sub.kind in ("trial", "free")
         and sub.expires_at > now
     )
     conversion_pct = round((paid_users / max(1, paid_users + trial_users)) * 100) if (paid_users + trial_users) else 0
@@ -412,7 +413,11 @@ async def admin_overview(
         {
             "id": "trial_gaming_guard",
             "title": "Trial strictly excludes Gaming Group 7",
-            "detail": f"Trial groups: {trial_groups} ({trial_cfg.get('trial_days', 3)}d / {trial_cfg.get('trial_data_gb', 3)} GB)",
+            "detail": (
+                f"Trial groups: {trial_groups} "
+                f"({trial_cfg.get('trial_days', 3)}d @ {trial_cfg.get('trial_daily_mb', 1024)} MiB/day, "
+                f"then {trial_cfg.get('post_trial_daily_mb', 100)} MiB/day)"
+            ),
             "passed": trial_gaming_excluded,
             "target_tab": "plans",
         },
@@ -562,6 +567,7 @@ async def admin_extend_user(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     now = datetime.now(timezone.utc)
+    sec_policy = await get_security_policy(db, settings)
     sub = await db.scalar(
         select(Subscription)
         .where(Subscription.user_id == user.id, Subscription.status == "active")
@@ -569,20 +575,22 @@ async def admin_extend_user(
     )
     groups = [1, 6, 7] if body.include_gaming else [1, 6]
 
-    if sub and sub.expires_at > now:
+    if sub and sub.kind == "paid" and sub.expires_at > now:
         sub.expires_at = sub.expires_at + timedelta(days=body.days)
         sub.kind = "paid"
         sub.data_limit_bytes = None
         sub.group_ids = groups
-        if body.max_devices:
-            sub.max_devices = body.max_devices
+        requested_devices = body.max_devices if body.max_devices else sub.max_devices
+        sub.max_devices = resolve_effective_max_devices(requested_devices, sec_policy)
     else:
+        if sub:
+            sub.status = "expired"
         sub = Subscription(
             user_id=user.id,
             plan_id=None,
             kind="paid",
             status="active",
-            max_devices=body.max_devices or 1,
+            max_devices=resolve_effective_max_devices(body.max_devices or 1, sec_policy),
             data_limit_bytes=None,
             group_ids=groups,
             starts_at=now,
@@ -798,7 +806,8 @@ async def admin_update_trial_settings(
         {
             "trial_enabled": body.trial_enabled,
             "trial_days": body.trial_days,
-            "trial_data_gb": body.trial_data_gb,
+            "trial_daily_mb": body.trial_daily_mb,
+            "post_trial_daily_mb": body.post_trial_daily_mb,
             "trial_group_ids": [1, 6],  # Strictly Global+ (1) and Iran Gateway (6); Gaming (7) paid-only
             "show_no_logs_claim": body.show_no_logs_claim,
         },
@@ -1056,6 +1065,8 @@ async def admin_create_user(
     await db.flush()
 
     sub_payload = None
+    sec_policy = await get_security_policy(db, settings)
+    effective_max_devices = resolve_effective_max_devices(body.max_devices, sec_policy)
     if body.days > 0:
         now = datetime.now(timezone.utc)
         groups = [1, 6, 7] if body.include_gaming else [1, 6]
@@ -1064,7 +1075,7 @@ async def admin_create_user(
             plan_id=None,
             kind="paid",
             status="active",
-            max_devices=body.max_devices,
+            max_devices=effective_max_devices,
             data_limit_bytes=None,
             group_ids=groups,
             starts_at=now,
@@ -1098,7 +1109,7 @@ async def admin_create_user(
             action="admin.user_created",
             target_type="user",
             target_id=user.id,
-            metadata_json={"email": user.email, "days": body.days, "max_devices": body.max_devices},
+            metadata_json={"email": user.email, "days": body.days, "max_devices": effective_max_devices},
         )
     )
     await db.commit()

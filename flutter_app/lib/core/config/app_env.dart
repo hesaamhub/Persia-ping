@@ -8,6 +8,13 @@ class AppEnv {
   static const String googleWebClientId =
       String.fromEnvironment('GOOGLE_WEB_CLIENT_ID');
 
+  static const String sourceRepoUrl = String.fromEnvironment(
+    'APP_SOURCE_URL',
+    defaultValue: 'https://github.com/hesaamhub/Persia-ping/tree/main/flutter_app',
+  );
+
+  static const String singboxRepoUrl = 'https://github.com/SagerNet/sing-box';
+
   static bool get isApiConfigured => apiBaseUrl.trim().isNotEmpty;
 
   static String get normalizedApiBaseUrl {

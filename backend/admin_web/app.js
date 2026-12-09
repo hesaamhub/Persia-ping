@@ -821,21 +821,26 @@ async function renderPlans(box) {
   const lowerGrid = el('div', null, 'grid-2');
 
   const trialCard = el('section', null, 'card stack-md');
-  trialCard.appendChild(el('h2', 'Trial Settings (Groups 1 & 6 Only)', 'card-title'));
-  trialCard.appendChild(el('p', 'Gaming Group 7 is strictly excluded from trial accounts by server policy.', 'card-subtitle'));
+  trialCard.appendChild(el('h2', 'Trial & Free Tier Settings (Groups 1 & 6 Only)', 'card-title'));
+  trialCard.appendChild(el('p', 'Phase 1 runs for Trial Duration at Trial Daily Quota, then moves active users to the Post-Trial Free Allowance. Gaming Group 7 is strictly excluded.', 'card-subtitle'));
   const tEnabled = makeCheckbox('Enable free trial for new verified users', trial.trial_enabled, !canTrial);
   const tNoLogs = makeCheckbox('Show No-Logs claim on onboarding slide', trial.show_no_logs_claim, !canTrial);
-  const tGrid = el('div', null, 'form-grid-2');
+  const tGrid = el('div', null, 'form-grid-3');
   const dInp = makeInput('number', trial.trial_days);
   dInp.min = '1';
   dInp.max = '30';
   dInp.disabled = !canTrial;
-  const gInp = makeInput('number', trial.trial_data_gb);
-  gInp.min = '1';
-  gInp.max = '100';
-  gInp.disabled = !canTrial;
+  const dailyInp = makeInput('number', trial.trial_daily_mb);
+  dailyInp.min = '100';
+  dailyInp.max = '102400';
+  dailyInp.disabled = !canTrial;
+  const postInp = makeInput('number', trial.post_trial_daily_mb);
+  postInp.min = '10';
+  postInp.max = '10240';
+  postInp.disabled = !canTrial;
   tGrid.appendChild(makeField('Trial Duration (Days)', dInp));
-  tGrid.appendChild(makeField('Trial Quota (GB)', gInp));
+  tGrid.appendChild(makeField('Trial Daily Quota (MiB/day)', dailyInp));
+  tGrid.appendChild(makeField('Post-Trial Free Allowance (MiB/day)', postInp));
   trialCard.appendChild(tEnabled.wrapper);
   trialCard.appendChild(tNoLogs.wrapper);
   trialCard.appendChild(tGrid);
@@ -852,7 +857,8 @@ async function renderPlans(box) {
             body: JSON.stringify({
               trial_enabled: tEnabled.input.checked,
               trial_days: Number(dInp.value),
-              trial_data_gb: Number(gInp.value),
+              trial_daily_mb: Number(dailyInp.value),
+              post_trial_daily_mb: Number(postInp.value),
               show_no_logs_claim: tNoLogs.input.checked,
             }),
           });

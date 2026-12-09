@@ -215,7 +215,7 @@ jobs:
 
       - name: Download built libbox.aar into flutter_app/android/app/libs
         if: steps.release_secrets.outputs.ok == 'true'
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: libbox-aar-${{ env.SINGBOX_VERSION }}
           path: flutter_app/android/app/libs

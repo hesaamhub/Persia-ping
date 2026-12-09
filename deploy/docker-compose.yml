@@ -61,6 +61,7 @@ services:
       - /tmp
     networks:
       - internal
+      - egress
 
   migrate:
     build:
@@ -81,6 +82,7 @@ services:
       - /tmp
     networks:
       - internal
+      - egress
 
   nginx:
     image: nginx:1.27-alpine
@@ -125,3 +127,9 @@ networks:
       config:
         - subnet: 172.30.0.0/24
   public:
+    driver: bridge
+  # Outbound-only network: containers here reach the internet (Google token
+  # verification, SMTP, panel + payment APIs) but nothing reaches them from
+  # outside — no ports are published here and nginx is not attached to it.
+  egress:
+    driver: bridge

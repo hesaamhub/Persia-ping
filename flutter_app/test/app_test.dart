@@ -221,11 +221,15 @@ VpnServerNode _wireguardEndpointNode() => const VpnServerNode(
 /// Scrolls the nearest vertical scrollable until [finder] is on screen.
 /// `ensureVisible` only works for widgets that are already built; long lists
 /// build lazily, so the finder can still come back empty.
-Future<void> _ensureVisibleInList(WidgetTester tester, Finder finder) async {
+Future<void> _ensureVisibleInList(
+  WidgetTester tester,
+  Finder finder, {
+  double delta = 300,
+}) async {
   if (finder.evaluate().isEmpty) {
     await tester.scrollUntilVisible(
       finder,
-      300,
+      delta,
       scrollable: find.byType(Scrollable).first,
     );
   }
@@ -947,6 +951,13 @@ void main() {
 
     // Session MUST stay intact and server error must appear verbatim
     expect(controller.session, isNotNull);
+    // The banner sits at the top of the list, which is scrolled to the bottom
+    // after tapping the delete row.
+    await _ensureVisibleInList(
+      tester,
+      find.byKey(const Key('account_error_banner')),
+      delta: -300,
+    );
     expect(find.byKey(const Key('account_error_banner')), findsOneWidget);
     expect(find.text('Upstream purge temporarily locked'), findsOneWidget);
   });

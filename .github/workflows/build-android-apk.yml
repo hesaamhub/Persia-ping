@@ -75,7 +75,7 @@ jobs:
           name: flutter-visual-qa-screenshots
           path: flutter_app/build/visual-qa/*.png
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: ignore
 
   build-libbox:
     name: Build official sing-box libbox.aar (v1.11.15)

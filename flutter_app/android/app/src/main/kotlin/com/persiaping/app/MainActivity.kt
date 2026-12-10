@@ -103,6 +103,7 @@ class MainActivity : FlutterActivity() {
                         requestIntegrityToken(nonce, result)
                     }
                     "getRiskSignals" -> result.success(collectRiskSignals())
+                    "getHardwareDeviceId" -> result.success(hardwareDeviceId())
                     "getAppVersion" -> result.success(
                         mapOf(
                             "versionName" to BuildConfig.VERSION_NAME,
@@ -129,6 +130,21 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /**
+     * Stable per-device identifier that survives an app reinstall.
+     *
+     * The app used to keep its device id in secure storage, which Android wipes on
+     * uninstall — so reinstalling the same phone looked like a brand new device and
+     * hit the device cap. ANDROID_ID (Settings.Secure) is per app-signing-key +
+     * user + device, not a hardware serial, and is unchanged across reinstalls.
+     */
+    private fun hardwareDeviceId(): String? {
+        return runCatching {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     private fun handleHttpRequest(args: Map<*, *>?, result: MethodChannel.Result) {

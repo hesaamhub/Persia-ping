@@ -318,6 +318,12 @@ class AppController extends ChangeNotifier {
     if (activeSession == null) return;
     try {
       entitlement = await api.fetchEntitlement(activeSession.accessToken);
+      sessionInvalid = false;
+    } on ApiException catch (e) {
+      if (_isDeadSessionError(e)) {
+        await _dropDeadSession();
+        return;
+      }
     } catch (_) {}
 
     final currentAccessToken = session?.accessToken;
@@ -339,9 +345,17 @@ class AppController extends ChangeNotifier {
           );
         }
       } catch (e) {
+        if (_isDeadSessionError(e)) {
+          await _dropDeadSession();
+          return;
+        }
+        // Never leave the user with a silent empty list.
         errorMessage = isPersian
             ? 'دریافت لیست سرورها ناموفق بود: $e'
             : 'Failed to load servers: $e';
+        if (servers.isEmpty) {
+          bindBlockMessage = errorMessage;
+        }
       }
     } else {
       servers = const [];
@@ -402,6 +416,11 @@ class AppController extends ChangeNotifier {
   /// "ApiException(409): Maximum active devices (1) ..." to real users.
   bool deviceSlotsFull = false;
 
+  /// A bearer token exists but the API rejects it / its device row is gone.
+  /// Without this the app looks signed in while every call fails, which is how the
+  /// server list ended up permanently empty ("refresh does nothing").
+  bool sessionInvalid = false;
+
   void _recordSignInError(Object error) {
     final isDeviceLimit = error is ApiException &&
         error.code == 'DEVICE_LIMIT_REACHED';
@@ -409,6 +428,64 @@ class AppController extends ChangeNotifier {
     errorMessage = isDeviceLimit
         ? AppStrings(isPersian).deviceLimitReachedMessage
         : error.toString();
+  }
+
+  /// Signed in, but the session can no longer be used: clear it so the UI offers
+  /// sign-in / device management instead of an empty account.
+  Future<void> _dropDeadSession({String? message}) async {
+    sessionInvalid = true;
+    await storage.clearSession();
+    session = null;
+    servers = const [];
+    selectedServer = null;
+    devices = const [];
+    vpnPhase = VpnConnectionPhase.disconnected;
+    connectedSince = null;
+    errorMessage = message ??
+        (isPersian
+            ? 'نشست شما منقضی شده است. لطفاً دوباره وارد شوید.'
+            : 'Your session has expired. Please sign in again.');
+    notifyListeners();
+  }
+
+  bool _isDeadSessionError(Object error) =>
+      error is ApiException && (error.statusCode == 401 || error.statusCode == 403);
+
+  /// Pull the server list even when the subscription/entitlement looks inactive:
+  /// an empty list is otherwise indistinguishable from a broken account.
+  Future<void> refreshServersOnly() async {
+    final activeSession = session;
+    if (activeSession == null) {
+      errorMessage = isPersian
+          ? 'برای دیدن سرورها ابتدا وارد شوید.'
+          : 'Sign in to load servers.';
+      notifyListeners();
+      return;
+    }
+    try {
+      final result = await api.fetchServers(activeSession.accessToken);
+      servers = result;
+      if (servers.isNotEmpty &&
+          (selectedServer == null ||
+              !servers.any((s) => s.id == selectedServer!.id))) {
+        selectedServer = servers.firstWhere(
+          (s) => s.hasRealOutbound,
+          orElse: () => servers.first,
+        );
+      }
+      bindBlockCode = null;
+      bindBlockMessage = null;
+      sessionInvalid = false;
+    } on ApiException catch (e) {
+      if (_isDeadSessionError(e)) {
+        await _dropDeadSession();
+      } else {
+        errorMessage = e.message;
+      }
+    } catch (e) {
+      errorMessage = e.toString();
+    }
+    notifyListeners();
   }
 
   Future<void> signInWithGoogle() async {

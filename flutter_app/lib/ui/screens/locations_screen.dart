@@ -640,6 +640,9 @@ class _LocationsScreenState extends State<LocationsScreen> {
                                       () => _filter = _LocationFilter.all,
                                     );
                                   } else {
+                                    // Pull servers even when the entitlement looks
+                                    // inactive: an empty list must never be a dead end.
+                                    c.refreshServersOnly();
                                     c.refreshUserData();
                                   }
                                 },

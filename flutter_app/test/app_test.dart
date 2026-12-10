@@ -650,9 +650,11 @@ void main() {
     expect(controller.vpnPhase, VpnConnectionPhase.degraded);
     final callsAfterFailure = fakeNative.connectCalls;
 
-    // CTA reads "Retry" here, so this tap must start a new attempt.
+    // CTA reads "Retry" here, so this tap must start a new attempt (and fail again
+    // for the same reason, which is fine — what matters is that it did try).
     await controller.toggleVpnConnection();
     expect(fakeNative.connectCalls, callsAfterFailure + 1);
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
   });
 
   testWidgets('HomeScreen displays real VPN error banner when connection fails closed',

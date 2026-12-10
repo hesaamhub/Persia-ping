@@ -12,6 +12,7 @@ class SingboxConfigBuilder {
   static Map<String, dynamic> buildConfigMap(
     VpnServerNode node, {
     bool killSwitch = true,
+    String directDomain = '',
   }) {
     if (!node.hasRealOutbound) {
       throw StateError(
@@ -21,6 +22,7 @@ class SingboxConfigBuilder {
 
     final proxyNode = _deepCopyMap(node.singboxConfig);
     proxyNode['tag'] = proxyTag;
+    _sanitizeTls(proxyNode);
 
     final isEndpoint = node.singboxSection == 'endpoints';
     final List<Map<String, dynamic>> outbounds = isEndpoint
@@ -77,6 +79,11 @@ class SingboxConfigBuilder {
           {'action': 'sniff'},
           {'protocol': 'dns', 'action': 'hijack-dns'},
           {'ip_is_private': true, 'outbound': directTag},
+          // Control-plane traffic for our own API must not ride the proxy: with
+          // strict_route on, an unreachable proxy would otherwise take the app's
+          // own API (and therefore the tunnel verification) down with it.
+          if (directDomain.isNotEmpty)
+            {'domain': [directDomain], 'outbound': directTag},
         ],
       },
     };
@@ -87,8 +94,38 @@ class SingboxConfigBuilder {
   static String buildConfigJson(
     VpnServerNode node, {
     bool killSwitch = true,
+    String directDomain = '',
   }) {
-    return jsonEncode(buildConfigMap(node, killSwitch: killSwitch));
+    return jsonEncode(
+      buildConfigMap(
+        node,
+        killSwitch: killSwitch,
+        directDomain: directDomain,
+      ),
+    );
+  }
+
+  /// TLS keys the pinned libbox (v1.11.15) rejects with
+  /// `decode config: unknown field ...`, which surfaced to users as
+  /// INVALID_SINGBOX_CONFIG on Reality nodes. The backend strips these too; this is
+  /// the client-side belt-and-braces so an older/newer panel can never brick a
+  /// connection. Keep in sync with backend `normalizer.UNSUPPORTED_TLS_FIELDS`.
+  static const Set<String> unsupportedTlsFields = {
+    'certificate_public_key_sha256',
+    'certificate_sha256',
+  };
+
+  static List<String> _sanitizeTls(Map<String, dynamic> proxyNode) {
+    final tls = proxyNode['tls'];
+    if (tls is! Map) return const [];
+    final dropped = <String>[];
+    for (final field in unsupportedTlsFields) {
+      if (tls.containsKey(field)) {
+        dropped.add(field);
+        tls.remove(field);
+      }
+    }
+    return dropped;
   }
 
   static Map<String, dynamic> _deepCopyMap(Map<String, dynamic> source) {

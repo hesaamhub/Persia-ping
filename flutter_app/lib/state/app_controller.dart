@@ -571,6 +571,7 @@ class AppController extends ChangeNotifier {
       configJson = SingboxConfigBuilder.buildConfigJson(
         target,
         killSwitch: killSwitch,
+        directDomain: AppEnv.apiHost,
       );
     } catch (e) {
       vpnPhase = VpnConnectionPhase.disconnected;

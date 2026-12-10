@@ -156,6 +156,51 @@ class TestNormalizerAndCategories(unittest.TestCase):
         self.assertEqual([s for s, _ in entries], ["outbounds", "outbounds", "endpoints"])
 
 
+class TestPanelTlsFieldCompatibility(unittest.TestCase):
+    """PasarGuard emits sing-box 1.13+/1.15+ TLS keys; the pinned libbox (1.11.15)
+    rejects the whole config with `unknown field ...`. Those keys must be stripped
+    while everything 1.11 understands survives."""
+
+    def test_unsupported_tls_fields_are_dropped_and_rest_kept(self) -> None:
+        from app.services.normalizer import sanitize_outbound_config
+
+        raw = {
+            "type": "vless",
+            "tag": "🇫🇮 Helsinki",
+            "server": "fi.example.com",
+            "server_port": 443,
+            "tls": {
+                "enabled": True,
+                "server_name": "example.com",
+                "utls": {"enabled": True, "fingerprint": "chrome"},
+                "reality": {"enabled": True, "public_key": "pk", "short_id": "ab"},
+                "certificate_public_key_sha256": ["AAAA"],
+                "certificate_sha256": ["BBBB"],
+            },
+        }
+        sanitized = sanitize_outbound_config(raw, "srv-id", "outbounds")["config"]
+        tls = sanitized["tls"]
+        self.assertNotIn("certificate_public_key_sha256", tls)
+        self.assertNotIn("certificate_sha256", tls)
+        self.assertTrue(tls["enabled"])
+        self.assertEqual(tls["server_name"], "example.com")
+        self.assertEqual(tls["utls"]["fingerprint"], "chrome")
+        self.assertEqual(tls["reality"]["public_key"], "pk")
+        self.assertEqual(sanitized["tag"], "srv-id")
+        # the source entry is never mutated
+        self.assertIn("certificate_public_key_sha256", raw["tls"])
+
+    def test_node_without_tls_or_without_unsupported_keys_is_untouched(self) -> None:
+        from app.services.normalizer import sanitize_outbound_config
+
+        plain = {"type": "shadowsocks", "method": "aes-128-gcm", "password": "x"}
+        self.assertNotIn("tls", sanitize_outbound_config(plain, "s1", "outbounds")["config"])
+
+        reality_only = {"type": "vless", "tls": {"enabled": True, "server_name": "a.b"}}
+        out = sanitize_outbound_config(reality_only, "s2", "outbounds")["config"]["tls"]
+        self.assertEqual(out, {"enabled": True, "server_name": "a.b"})
+
+
 class TestTetra98PaymentCrypto(unittest.TestCase):
     def test_webhook_signature_valid_and_replay_rejected(self) -> None:
         secret = "whsec_test_secret_123456"

@@ -309,7 +309,9 @@ void main() {
       killSwitch: true,
     );
     final decoded = jsonDecode(raw) as Map<String, dynamic>;
-    expect(decoded['log']['disabled'], isTrue);
+    // Logging must stay on: it is the only way to explain a silent tunnel.
+    expect(decoded['log']['disabled'], isFalse);
+    expect(decoded['log']['level'], 'warn');
 
     final inbounds = decoded['inbounds'] as List;
     expect(inbounds.first['type'], 'tun');

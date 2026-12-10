@@ -564,10 +564,15 @@ class PersiaVpnService : VpnService(), PlatformInterface {
     }
 
     override fun writeLog(message: String) {
-        if (message.contains("ERROR", ignoreCase = true) ||
-            message.contains("FATAL", ignoreCase = true)
+        // Keep the newest line that looks like a problem. WARN is included because
+        // sing-box reports failed dials/handshakes there, not only as ERROR.
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        if (trimmed.contains("ERROR", ignoreCase = true) ||
+            trimmed.contains("FATAL", ignoreCase = true) ||
+            trimmed.contains("WARN", ignoreCase = true)
         ) {
-            lastCoreLogLine = message.take(220)
+            lastCoreLogLine = trimmed.take(240)
         }
     }
 

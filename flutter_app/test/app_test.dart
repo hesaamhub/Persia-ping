@@ -711,12 +711,14 @@ void main() {
       storage: fakeStorage,
       nativeBridge: _FakeNativeBridge(),
     );
-    fakeStorage.session = const AuthSession(
+    const sess = AuthSession(
       accessToken: 'token',
       refreshToken: 'r',
       userId: 'u1',
       email: 'user@example.com',
     );
+    fakeStorage.session = sess;
+    controller.session = sess;
     // entitlement says "cannot connect", but servers must still be listed.
     await controller.refreshServersOnly();
     expect(controller.servers, isNotEmpty);

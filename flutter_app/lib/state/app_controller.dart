@@ -544,15 +544,31 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Bumped on every connect/disconnect request. An in-flight verification
+  /// compares it and aborts, so a cancel during "verifying" cannot be overwritten
+  /// by the probe that was already running.
+  int _vpnAttempt = 0;
+  bool _cancelRequested = false;
+
   Future<void> toggleVpnConnection() async {
-    if (vpnPhase == VpnConnectionPhase.connected ||
-        vpnPhase == VpnConnectionPhase.connecting) {
+    // Any state except a fully disconnected one must be cancellable. Before this,
+    // tapping the button while `verifying` was a no-op and the tunnel stayed up,
+    // so the only way out was another VPN app or Android settings.
+    if (vpnPhase != VpnConnectionPhase.disconnected) {
+      _cancelRequested = true;
+      _vpnAttempt++;
       await nativeBridge.disconnectVpn();
       vpnPhase = VpnConnectionPhase.disconnected;
       connectedSince = null;
+      errorMessage = null;
       notifyListeners();
       return;
     }
+    _cancelRequested = false;
+    final attempt = ++_vpnAttempt;
+    // Baseline for "did traffic actually leave through the proxy": captured while
+    // the tunnel is still down.
+    unawaited(api.rememberDirectExitAddress());
 
     final target = selectedServer ?? fastestAvailableServer;
     if (target == null) {
@@ -594,6 +610,11 @@ class AppController extends ChangeNotifier {
       configJson: configJson,
     );
 
+    if (_isAttemptCancelled(attempt)) {
+      await nativeBridge.disconnectVpn();
+      return;
+    }
+
     if (result.connected && result.state == 'connected') {
       if (result.coreVersion != null && result.coreVersion!.isNotEmpty) {
         lastConnectedCoreVersion = result.coreVersion;
@@ -605,8 +626,18 @@ class AppController extends ChangeNotifier {
       vpnPhase = VpnConnectionPhase.verifying;
       notifyListeners();
 
-      final verified = await _verifyTunnelWithRetry();
-      if (verified) {
+      final verified = await _verifyTunnelWithRetry(attempt);
+      final exitChanged = verified && await api.verifyTunnelChangedExit();
+      if (_isAttemptCancelled(attempt)) {
+        // The user cancelled while we were probing: tear the tunnel down instead
+        // of resurrecting a "connected" state they already dismissed.
+        await nativeBridge.disconnectVpn();
+        vpnPhase = VpnConnectionPhase.disconnected;
+        connectedSince = null;
+        notifyListeners();
+        return;
+      }
+      if (exitChanged) {
         vpnPhase = VpnConnectionPhase.connected;
         connectedSince = result.connectedSinceMs != null &&
                 result.connectedSinceMs! > 0
@@ -615,13 +646,21 @@ class AppController extends ChangeNotifier {
         errorMessage = null;
         await _recordRecentServer(target.id);
       } else {
-        // Fail honest: keep the tunnel object alive (the user can retry or pick
-        // another server) but never show it as a working connection.
+        // Fail honest AND fail closed: a tunnel that carries nothing must not keep
+        // hijacking the device's traffic (it previously stayed up and had to be
+        // killed from Android settings).
+        // Either the probe never answered (dead tunnel) or it answered from the same
+        // address as before connecting (traffic never left through the proxy).
+        final hint = verified ? 'EXIT_ADDRESS_UNCHANGED' : result.coreLogHint;
+        await nativeBridge.disconnectVpn();
         vpnPhase = VpnConnectionPhase.degraded;
         connectedSince = null;
-        errorMessage = isPersian
-            ? 'اتصال برقرار شد ولی ترافیکی عبور نمی‌کند. سرور دیگری انتخاب کنید.'
-            : 'Tunnel started but no traffic flows through it. Try another server.';
+        final base = isPersian
+            ? 'اتصال برقرار شد ولی ترافیکی عبور نمی‌کند؛ تونل بسته شد.'
+            : 'Tunnel started but no traffic flows through it; it was closed.';
+        // Surface the core's own complaint (bad UUID, dead exit, TLS failure) rather
+        // than a generic message, otherwise nobody can tell why it failed.
+        errorMessage = (hint == null || hint.isEmpty) ? base : '$base [$hint]';
       }
     } else {
       vpnPhase = VpnConnectionPhase.disconnected;
@@ -631,10 +670,16 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool _isAttemptCancelled(int attempt) =>
+      _cancelRequested || attempt != _vpnAttempt;
+
   /// Probe the API through the live tunnel, a few times, to absorb route setup.
-  Future<bool> _verifyTunnelWithRetry() async {
-    for (var attempt = 0; attempt < 4; attempt++) {
+  /// Stops early when the attempt is cancelled.
+  Future<bool> _verifyTunnelWithRetry([int? attempt]) async {
+    for (var i = 0; i < 4; i++) {
+      if (attempt != null && _isAttemptCancelled(attempt)) return false;
       if (await api.verifyTunnelConnectivity()) return true;
+      if (attempt != null && _isAttemptCancelled(attempt)) return false;
       await Future<void>.delayed(const Duration(milliseconds: 700));
     }
     return false;
@@ -644,6 +689,7 @@ class AppController extends ChangeNotifier {
   Future<void> revalidateVpnConnection() async {
     if (vpnPhase != VpnConnectionPhase.connected) return;
     if (await _verifyTunnelWithRetry()) return;
+    await nativeBridge.disconnectVpn();
     vpnPhase = VpnConnectionPhase.degraded;
     connectedSince = null;
     errorMessage = isPersian

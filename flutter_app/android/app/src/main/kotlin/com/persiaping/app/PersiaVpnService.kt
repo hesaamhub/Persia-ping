@@ -85,6 +85,15 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         var lastErrorMessage: String? = null
             private set
 
+        /**
+         * Most recent sing-box log line that looks like an error. Start failures used to
+         * only surface the last line, and runtime failures (e.g. the handshake never
+         * completing) surfaced nothing at all, which left "tunnel up but no traffic"
+         * with no diagnosis at all.
+         */
+        @Volatile
+        internal var lastCoreLogLine: String? = null
+
         @Volatile
         private var libboxInitialized: Boolean = false
 
@@ -109,7 +118,8 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             "connectedSinceMs" to connectedSinceMs,
             "coreVersion" to getCoreVersion(),
             "errorCode" to lastErrorCode,
-            "errorMessage" to lastErrorMessage
+            "errorMessage" to lastErrorMessage,
+            "coreLogHint" to lastCoreLogLine
         )
     }
 
@@ -127,9 +137,6 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
     @Volatile
     private var defaultInterfaceListener: InterfaceUpdateListener? = null
-
-    @Volatile
-    private var lastCoreLogLine: String? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -156,7 +163,9 @@ class PersiaVpnService : VpnService(), PlatformInterface {
                 serviceScope.launch {
                     startTunnel(serverName = serverName, configJson = configJson)
                 }
-                return START_STICKY
+                // Not sticky: Android restarting a dead tunnel on its own is how the
+                // app ended up "connecting" forever after the user cancelled.
+                return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY
@@ -402,6 +411,12 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             lastErrorMessage = null
             emitState(state = "disconnected", errorCode = null, errorMessage = null)
         }
+    }
+
+    /** Called by MainActivity when the tunnel is up but carries no traffic. */
+    fun attachRuntimeErrorDetail(base: String): String {
+        val hint = lastCoreLogLine
+        return if (hint.isNullOrBlank() || base.contains(hint)) base else "$base | core: $hint"
     }
 
     private fun emitState(state: String, errorCode: String?, errorMessage: String?) {

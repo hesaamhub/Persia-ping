@@ -274,24 +274,71 @@ class ApiClient {
   /// "authentication required" answers that would otherwise look healthy.
   Future<bool> verifyTunnelConnectivity() async {
     try {
-      final data = await _nativeBridge.httpRequest(
-        method: 'GET',
-        url: '$_baseUrl/v1/connectivity/probe',
-        headers: const {'Accept': 'text/plain'},
-        body: null,
-      );
-      if (data != null) {
-        return data.statusCode == 200 && data.body.trim() == 'pong';
-      }
-      final resp = await _fallbackHttp
-          .get(Uri.parse('$_baseUrl/v1/connectivity/probe'), headers: const {
-        'Accept': 'text/plain',
-      });
-      return resp.statusCode == 200 && resp.body.trim() == 'pong';
+      final body = await _probeBody();
+      return _probeSucceeded(body);
     } catch (_) {
       return false;
     }
   }
+
+  /// Exit address as seen by the API. `null` when the endpoint is older and only
+  /// answers `pong`.
+  static String? exitAddressFromProbe(String body) {
+    final parts = body.trim().split(RegExp(r'\s+'));
+    if (parts.length < 2) return null;
+    return parts[1];
+  }
+
+  static bool _probeSucceeded(String? body) {
+    if (body == null) return false;
+    final trimmed = body.trim();
+    return trimmed == 'pong' || trimmed.startsWith('pong ');
+  }
+
+  Future<String?> _probeBody() async {
+    final data = await _nativeBridge.httpRequest(
+      method: 'GET',
+      url: '$_baseUrl/v1/connectivity/probe',
+      headers: const {'Accept': 'text/plain'},
+      body: null,
+    );
+    if (data != null) {
+      return data.statusCode == 200 ? data.body : null;
+    }
+    final resp = await _fallbackHttp
+        .get(Uri.parse('$_baseUrl/v1/connectivity/probe'), headers: const {
+      'Accept': 'text/plain',
+    });
+    return resp.statusCode == 200 ? resp.body : null;
+  }
+
+  /// True when the tunnel provably changed our exit address.
+  ///
+  /// A reachable API proves nothing on its own: a `direct` route rule (or a broken
+  /// tunnel that leaks) also reaches it. Only a different exit address proves the
+  /// traffic actually rode the proxy.
+  Future<bool> verifyTunnelChangedExit() async {
+    final before = _directExitAddress;
+    if (before == null || before.isEmpty) return false;
+    try {
+      final after = exitAddressFromProbe(await _probeBody() ?? '');
+      if (after == null || after.isEmpty) return false;
+      return after != before;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Records the exit address while the tunnel is down, so it can be compared later.
+  Future<void> rememberDirectExitAddress() async {
+    try {
+      _directExitAddress = exitAddressFromProbe(await _probeBody() ?? '');
+    } catch (_) {
+      _directExitAddress = null;
+    }
+  }
+
+  String? _directExitAddress;
 
   Future<String?> requestAttestNonce() async {
     try {

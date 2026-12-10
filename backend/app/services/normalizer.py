@@ -365,6 +365,30 @@ def _derive_location(raw_tag: str, group_id: int) -> tuple[str, str, str, str, s
     return ("ZZ", "Global", "جهانی", fallback_city, "جهانی" if fallback_city == "Global" else fallback_city)
 
 
+# TLS fields the PasarGuard panel emits but our pinned sing-box core (libbox
+# v1.11.15, see build-android-apk.yml) does not know. `certificate_public_key_sha256`
+# only landed in sing-box 1.13 and `certificate_sha256` in 1.15, and sing-box rejects
+# the whole config with `unknown field ...` -> the app showed INVALID_SINGBOX_CONFIG
+# for every Reality node (Helsinki/Aurora, Austria). Re-check this list whenever the
+# pinned libbox version is bumped.
+UNSUPPORTED_TLS_FIELDS: frozenset[str] = frozenset(
+    {"certificate_public_key_sha256", "certificate_sha256"}
+)
+
+
+def _strip_unsupported_tls(node: dict[str, Any]) -> list[str]:
+    """Remove TLS keys the shipped core cannot parse; returns what was dropped."""
+    tls = node.get("tls")
+    if not isinstance(tls, dict):
+        return []
+    dropped = [key for key in UNSUPPORTED_TLS_FIELDS if key in tls]
+    for key in dropped:
+        tls.pop(key, None)
+    # An empty tls block is still "enabled": false is fine, but reality/utls live here,
+    # so nothing else is touched.
+    return dropped
+
+
 def sanitize_outbound_config(
     raw_entry: dict[str, Any],
     server_id: str,
@@ -373,12 +397,14 @@ def sanitize_outbound_config(
     """
     Deep-copy sing-box outbound/endpoint config, replace raw tag with opaque server_id,
     and strip any fields that could reveal panel remarks or subscription metadata.
+    Also drops TLS keys the shipped sing-box core cannot parse (see UNSUPPORTED_TLS_FIELDS).
     """
     sanitized = copy.deepcopy(raw_entry)
     sanitized["tag"] = server_id
     # Strip any non-standard remark/comment fields if present
     for key in ("remark", "remarks", "ps", "panel", "subscription", "group", "node_name"):
         sanitized.pop(key, None)
+    _strip_unsupported_tls(sanitized)
     return {
         "section": section,  # "outbounds" or "endpoints" (sing-box 1.11+ WireGuard)
         "config": sanitized,

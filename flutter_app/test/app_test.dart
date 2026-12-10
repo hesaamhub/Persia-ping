@@ -293,6 +293,65 @@ void main() {
     expect(decoded.containsKey('endpoints'), isFalse);
   });
 
+  test('SingboxConfigBuilder drops TLS fields the pinned core cannot parse', () {
+    const realityNode = VpnServerNode(
+      id: 'fi-hel-01',
+      countryCode: 'FI',
+      countryName: 'Finland',
+      countryNameFa: 'فنلاند',
+      city: 'Helsinki',
+      cityFa: 'هلسینکی',
+      host: 'fi.example.com',
+      port: 443,
+      latencyMs: 60,
+      loadPercent: 20,
+      singboxConfig: {
+        'type': 'vless',
+        'server': 'fi.example.com',
+        'server_port': 443,
+        'uuid': '11111111-1111-1111-1111-111111111111',
+        'tls': {
+          'enabled': true,
+          'reality': {'enabled': true, 'public_key': 'pk', 'short_id': 'ab'},
+          'server_name': 'example.com',
+          'utls': {'enabled': true, 'fingerprint': 'chrome'},
+          // sing-box 1.13+/1.15+ fields: unknown to the pinned libbox v1.11.15
+          'certificate_public_key_sha256': ['AAAA'],
+          'certificate_sha256': ['BBBB'],
+        },
+      },
+    );
+
+    final decoded =
+        jsonDecode(SingboxConfigBuilder.buildConfigJson(realityNode)) as Map;
+    final tls = (decoded['outbounds'] as List).first['tls'] as Map;
+
+    expect(tls.containsKey('certificate_public_key_sha256'), isFalse);
+    expect(tls.containsKey('certificate_sha256'), isFalse);
+    // Everything sing-box 1.11 does understand must survive.
+    expect(tls['enabled'], isTrue);
+    expect(tls['server_name'], 'example.com');
+    expect((tls['reality'] as Map)['public_key'], 'pk');
+    expect((tls['utls'] as Map)['fingerprint'], 'chrome');
+  });
+
+  test('SingboxConfigBuilder routes the API host directly when provided', () {
+    final decoded = jsonDecode(
+      SingboxConfigBuilder.buildConfigJson(
+        _vlessNode(),
+        directDomain: 'api.example.com',
+      ),
+    ) as Map<String, dynamic>;
+    final rules = (decoded['route'] as Map)['rules'] as List;
+    expect(
+      rules.any((r) =>
+          r is Map &&
+          r['outbound'] == 'direct' &&
+          (r['domain'] as List?)?.contains('api.example.com') == true),
+      isTrue,
+    );
+  });
+
   test('SingboxConfigBuilder supports WireGuard endpoints section', () {
     final raw = SingboxConfigBuilder.buildConfigJson(
       _wireguardEndpointNode(),

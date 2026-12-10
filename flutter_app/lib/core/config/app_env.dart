@@ -25,6 +25,17 @@ class AppEnv {
   /// runs with pinning enabled; debug/profile builds never pin.
   static bool get hasSpkiPins => kReleaseMode && isApiConfigured;
 
+  /// Host of the control-plane API, derived at runtime from `API_BASE_URL`.
+  ///
+  /// Used as a `direct` route rule so API calls survive strict_route without
+  /// excluding the whole app from the tunnel (see PersiaVpnService / singbox builder).
+  /// Never hardcoded: it always comes from the `--dart-define` build input.
+  static String get apiHost {
+    final raw = normalizedApiBaseUrl;
+    if (raw.isEmpty) return '';
+    return Uri.tryParse(raw)?.host ?? '';
+  }
+
   static String get normalizedApiBaseUrl {
     final trimmed = apiBaseUrl.trim();
     if (trimmed.endsWith('/')) {

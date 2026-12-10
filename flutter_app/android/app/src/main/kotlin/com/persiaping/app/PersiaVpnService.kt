@@ -527,16 +527,17 @@ class PersiaVpnService : VpnService(), PlatformInterface {
                     }
                 }
             } else {
-                // Always exclude Persia Ping itself so control-plane API calls never loop
-                runCatching { builder.addDisallowedApplication(packageName) }
+                // Do NOT exclude Persia Ping from the tunnel. Excluding ourselves made
+                // every in-app request bypass the TUN, so the connectivity probe
+                // "succeeded" while all user traffic was still dropped -> the UI showed
+                // a green connected state that lied. Control-plane traffic is kept off
+                // the proxy by a `direct` route rule for the API domain instead.
                 val excludePackages = options.excludePackage
                 while (excludePackages.hasNext()) {
                     val pkg = excludePackages.next()
                     runCatching { builder.addDisallowedApplication(pkg) }
                 }
             }
-        } else {
-            runCatching { builder.addDisallowedApplication(packageName) }
         }
 
         val pfd = builder.establish()

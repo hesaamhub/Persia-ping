@@ -181,9 +181,6 @@ class _FakeNativeBridge extends NativeBridge {
   Stream<VpnConnectResult> vpnEvents() => const Stream.empty();
 
   @override
-  Future<void> disconnectVpn() async {}
-
-  @override
   Future<NativeHttpResponse?> httpRequest({
     required String method,
     required String url,

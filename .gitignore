@@ -39,3 +39,5 @@ public/assets/aistudio/
 
 # local handoff artifacts (never commit bundles)
 out/
+
+.pytest_cache/

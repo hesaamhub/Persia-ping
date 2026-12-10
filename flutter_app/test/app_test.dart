@@ -38,6 +38,8 @@ class _FakeStorage extends AuthStorage {
   bool _pauseNotifications = false;
   final String _deviceId = 'test-device-001';
 
+  set session(AuthSession? value) => _session = value;
+
   @override
   Future<AuthSession?> readSession() async => _session;
   @override
@@ -108,6 +110,16 @@ class _FakeApiClient extends ApiClient {
 
   @override
   Future<List<SubscriptionPlan>> fetchPlans() async => const [];
+
+  List<VpnServerNode> serversToReturn = const [];
+  Object? serversError;
+
+  @override
+  Future<List<VpnServerNode>> fetchServers(String accessToken) async {
+    final err = serversError;
+    if (err != null) throw err;
+    return serversToReturn;
+  }
 
   @override
   Future<bool> checkHealth() async => healthOk;
@@ -655,6 +667,49 @@ void main() {
     expect(first.startsWith('and-'), isTrue);
     expect(first, isNot('and-null'));
     expect(await storage.getOrCreateDeviceId(), first);
+  });
+
+  test('A dead session empties the UI and offers sign-in instead of a blank list',
+      () async {
+    final fakeApi = _FakeApiClient(configToReturn: const RemoteAppConfig());
+    fakeApi.serversError = const ApiException(401, 'Device session revoked');
+    final fakeStorage = _FakeStorage();
+    final controller = AppController(
+      api: fakeApi,
+      storage: fakeStorage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    fakeStorage.session = const AuthSession(
+      accessToken: 'stale-token',
+      refreshToken: 'r',
+      userId: 'u1',
+      email: 'user@example.com',
+    );
+    await controller.bootstrap();
+
+    expect(controller.session, isNull);
+    expect(controller.sessionInvalid, isTrue);
+    expect(controller.errorMessage, isNotNull);
+  });
+
+  test('refreshServersOnly loads servers regardless of entitlement', () async {
+    final fakeApi = _FakeApiClient(configToReturn: const RemoteAppConfig());
+    fakeApi.serversToReturn = [_vlessNode()];
+    final fakeStorage = _FakeStorage();
+    final controller = AppController(
+      api: fakeApi,
+      storage: fakeStorage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    fakeStorage.session = const AuthSession(
+      accessToken: 'token',
+      refreshToken: 'r',
+      userId: 'u1',
+      email: 'user@example.com',
+    );
+    // entitlement says "cannot connect", but servers must still be listed.
+    await controller.refreshServersOnly();
+    expect(controller.servers, isNotEmpty);
   });
 
   test('Tunnel with no exit-ip answer is not claimed as connected', () async {

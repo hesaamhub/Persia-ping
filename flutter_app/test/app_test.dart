@@ -113,6 +113,15 @@ class _FakeApiClient extends ApiClient {
 
   List<VpnServerNode> serversToReturn = const [];
   Object? serversError;
+  Object? entitlementError;
+  UserEntitlement entitlement = const UserEntitlement();
+
+  @override
+  Future<UserEntitlement> fetchEntitlement(String accessToken) async {
+    final err = entitlementError;
+    if (err != null) throw err;
+    return entitlement;
+  }
 
   @override
   Future<List<VpnServerNode>> fetchServers(String accessToken) async {
@@ -673,6 +682,7 @@ void main() {
       () async {
     final fakeApi = _FakeApiClient(configToReturn: const RemoteAppConfig());
     fakeApi.serversError = const ApiException(401, 'Device session revoked');
+    fakeApi.entitlementError = const ApiException(401, 'Device session revoked');
     final fakeStorage = _FakeStorage();
     final controller = AppController(
       api: fakeApi,

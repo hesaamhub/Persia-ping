@@ -780,6 +780,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                 key: const Key('home_primary_cta'),
                                 label: ctaLabel,
                                 danger: isExhausted,
+                                // "Cancel" must look and behave like a live action
+                                // while connecting/verifying, not like a dead button.
                                 secondary: isConnected || isConnecting,
                                 loading: c.busy && !isConnecting,
                                 height: 48,

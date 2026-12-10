@@ -626,6 +626,35 @@ void main() {
     expect(fakeNative.disconnectCalls, greaterThan(0));
   });
 
+  test('A failed attempt is retried, not "cancelled" into a no-op', () async {
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final fakeApi = _FakeApiClient(
+      configToReturn: const RemoteAppConfig(),
+      tunnelVerified: true,
+      exitChanged: false,
+    );
+    final controller = AppController(
+      api: fakeApi,
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    await controller.toggleVpnConnection(); // fails, marked failed-closed
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
+    final callsAfterFailure = fakeNative.connectCalls;
+
+    // CTA reads "Retry" here, so this tap must start a new attempt.
+    await controller.toggleVpnConnection();
+    expect(fakeNative.connectCalls, callsAfterFailure + 1);
+  });
+
   testWidgets('HomeScreen displays real VPN error banner when connection fails closed',
       (tester) async {
     final fakeNative = _FakeNativeBridge(

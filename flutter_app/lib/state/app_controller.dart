@@ -550,12 +550,32 @@ class AppController extends ChangeNotifier {
   int _vpnAttempt = 0;
   bool _cancelRequested = false;
 
+  /// True while the last attempt was torn down because it could not be proven.
+  bool vpnFailedClosed = false;
+
+  /// True while a tunnel is attached but not yet accepted as working.
+  bool get canCancelVpn => _cancelRequested ||
+      (vpnPhase != VpnConnectionPhase.disconnected && !vpnFailedClosed);
+
+
   Future<void> toggleVpnConnection() async {
-    // Any state except a fully disconnected one must be cancellable. Before this,
-    // tapping the button while `verifying` was a no-op and the tunnel stayed up,
-    // so the only way out was another VPN app or Android settings.
-    if (vpnPhase != VpnConnectionPhase.disconnected) {
+    // A failed attempt is over: the CTA says "Retry" there, so tapping it must
+    // start a new attempt, not "cancel" something that no longer exists.
+    final isRetry = vpnPhase == VpnConnectionPhase.degraded || vpnFailedClosed;
+    if (isRetry) {
+      await nativeBridge.disconnectVpn();
+      vpnPhase = VpnConnectionPhase.disconnected;
+      connectedSince = null;
+      errorMessage = null;
+      notifyListeners();
+    }
+
+    // Every other non-disconnected state must be cancellable. Before this, tapping
+    // the button while `verifying` was a no-op and the tunnel stayed up, so the only
+    // way out was another VPN app or Android settings.
+    if (!isRetry && vpnPhase != VpnConnectionPhase.disconnected) {
       _cancelRequested = true;
+      vpnFailedClosed = false;
       _vpnAttempt++;
       await nativeBridge.disconnectVpn();
       vpnPhase = VpnConnectionPhase.disconnected;
@@ -565,6 +585,7 @@ class AppController extends ChangeNotifier {
       return;
     }
     _cancelRequested = false;
+    vpnFailedClosed = false;
     final attempt = ++_vpnAttempt;
     // Baseline for "did traffic actually leave through the proxy": captured while
     // the tunnel is still down. Awaited on purpose — fired in the background it can
@@ -656,6 +677,7 @@ class AppController extends ChangeNotifier {
         // address as before connecting (traffic never left through the proxy).
         final hint = verified ? 'EXIT_ADDRESS_UNCHANGED' : result.coreLogHint;
         await nativeBridge.disconnectVpn();
+        vpnFailedClosed = true;
         vpnPhase = VpnConnectionPhase.degraded;
         connectedSince = null;
         final base = isPersian

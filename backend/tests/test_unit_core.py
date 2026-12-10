@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import unittest
@@ -531,6 +532,93 @@ class TestLogFilterPlayIntegrityAndRedisRateLimit(unittest.IsolatedAsyncioTestCa
         self.assertTrue(await limiter.consume_nonce("nonce-xyz-1"))
         self.assertFalse(await limiter.consume_nonce("nonce-xyz-1"))
         await fake_redis.aclose()
+
+
+
+class TestGoogleCertsCacheFallback(unittest.TestCase):
+    """Google's certs endpoint 403s some datacentre ranges; the cached key set
+    must keep signature verification working and must fail closed when absent."""
+
+    def setUp(self) -> None:
+        import tempfile
+
+        from app.services import auth_service
+
+        self.auth_service = auth_service
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache_path = Path(self.tmp.name) / "certs.json"
+        self._orig_path = auth_service._CERTS_CACHE_PATH
+        auth_service._CERTS_CACHE_PATH = str(self.cache_path)
+        self.keys = {"kid1": "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----"}
+
+    def tearDown(self) -> None:
+        self.auth_service._CERTS_CACHE_PATH = self._orig_path
+        self.tmp.cleanup()
+
+    class _Response:
+        def __init__(self, status: int, data: bytes) -> None:
+            self.status = status
+            self.data = data
+
+    def _inner(self, status: int, data: bytes = b"forbidden"):
+        def _call(url, method="GET", **kwargs):
+            return self._Response(status, data)
+
+        return _call
+
+    def _transport(self, inner):
+        return self.auth_service._CachedCertsRequest("https://certs.example/certs", inner=inner)
+
+    def test_success_is_cached_then_served_when_endpoint_fails(self) -> None:
+        ok = self._transport(self._inner(200, json.dumps(self.keys).encode()))
+        self.assertEqual(ok("https://certs.example/certs").status, 200)
+        self.assertTrue(self.cache_path.exists())
+
+        for failing in (self._inner(403), self._raise_oserror()):
+            served = self._transport(failing)("https://certs.example/certs")
+            self.assertEqual(served.status, 200)
+            self.assertEqual(json.loads(served.data), self.keys)
+
+    def _raise_oserror(self):
+        def _call(url, method="GET", **kwargs):
+            raise OSError("network down")
+
+        return _call
+
+    def test_fails_closed_without_cache(self) -> None:
+        with self.assertRaises(OSError):
+            self._transport(self._raise_oserror())("https://certs.example/certs")
+        self.assertEqual(
+            self._transport(self._inner(403))("https://certs.example/certs").status,
+            403,
+        )
+
+    def test_seed_json_covers_a_cold_start(self) -> None:
+        seed = json.dumps({"kid9": "SEEDED"})
+        transport = self.auth_service._CachedCertsRequest(
+            "https://certs.example/certs", inner=self._inner(403), seed_json=seed
+        )
+        served = transport("https://certs.example/certs")
+        self.assertEqual(served.status, 200)
+        self.assertEqual(json.loads(served.data), {"kid9": "SEEDED"})
+        # the seed also primes the disk cache for later calls
+        self.assertEqual(json.loads(self.cache_path.read_text(encoding="utf-8")), {"kid9": "SEEDED"})
+
+    def test_invalid_seed_json_is_ignored(self) -> None:
+        for bad in ("not json", "[]", "{}"):
+            transport = self.auth_service._CachedCertsRequest(
+                "https://certs.example/certs", inner=self._inner(403), seed_json=bad
+            )
+            self.assertEqual(transport("https://certs.example/certs").status, 403)
+
+    def test_stale_cache_is_not_trusted(self) -> None:
+        self.cache_path.write_text(json.dumps(self.keys), encoding="utf-8")
+        stale = time.time() - 24 * 3600
+        os.utime(self.cache_path, (stale, stale))
+        self.assertEqual(
+            self._transport(self._inner(403))("https://certs.example/certs").status,
+            403,
+        )
 
 
 if __name__ == "__main__":

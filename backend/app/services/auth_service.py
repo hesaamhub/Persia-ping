@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import time
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Optional
@@ -158,6 +160,106 @@ def decode_access_token(token: str, settings: Settings, expected_role: str = "us
     return payload
 
 
+_CERTS_CACHE_PATH = "/tmp/.google_oauth2_certs.json"
+_CERTS_CACHE_TTL_SECONDS = 12 * 60 * 60
+
+
+class _CachedCertsRequest:
+    """
+    ``google.auth`` transport that survives a blocked certificate endpoint.
+
+    Some datacentre IP ranges receive ``403 Forbidden`` from
+    ``www.googleapis.com/oauth2/v1/certs`` even though the rest of the internet
+    works. Google's signing keys rotate slowly, so the last good response is
+    cached on disk and reused while the endpoint is unreachable. Everything is
+    still signature-verified locally: a stale key set can only fail closed.
+    """
+
+    def __init__(self, certs_url: str, inner: Any = None, seed_json: str = "") -> None:
+        self._certs_url = certs_url
+        self._inner = inner or google_requests.Request()
+        # Operator-supplied copy of the key set (GOOGLE_CERTS_JSON). Google's keys
+        # rotate slowly, and this is the only way to verify tokens on a cold start
+        # when the endpoint is unreachable from inside the container.
+        self._seed_json = (seed_json or "").strip()
+        self._last_error: Optional[Exception] = None
+
+    def __call__(self, url: str, method: str = "GET", **kwargs: Any) -> Any:
+        self._last_error = None
+        try:
+            response = self._inner(url, method=method, **kwargs)
+        except Exception as exc:  # network/proxy/TLS failure
+            response = None
+            self._last_error = exc
+
+        if response is not None and getattr(response, "status", 0) == 200:
+            try:
+                with open(_CERTS_CACHE_PATH, "w", encoding="utf-8") as fh:
+                    fh.write(response.data.decode("utf-8"))
+            except OSError:
+                pass
+            return response
+
+        cached = self._read_cache()
+        if cached is not None:
+            logger.warning(
+                "Google certificate endpoint unavailable (%s) — using cached signing keys",
+                getattr(response, "status", None) or type(self._last_error).__name__,
+            )
+            return _SimpleResponse(cached)
+
+        seeded = self._seed_response()
+        if seeded is not None:
+            logger.warning(
+                "Google certificate endpoint unavailable (%s) — using GOOGLE_CERTS_JSON seed",
+                getattr(response, "status", None) or type(self._last_error).__name__,
+            )
+            return seeded
+
+        if response is None:
+            raise self._last_error or RuntimeError("certificate request failed")
+        return response
+
+    def _seed_response(self) -> Optional[Any]:
+        """Serve the operator-provided key set and prime the on-disk cache with it."""
+        if not self._seed_json:
+            return None
+        try:
+            parsed = json.loads(self._seed_json)
+        except ValueError:
+            logger.error("GOOGLE_CERTS_JSON is not valid JSON; ignoring it")
+            return None
+        if not isinstance(parsed, dict) or not parsed:
+            logger.error("GOOGLE_CERTS_JSON must be a non-empty object of kid -> certificate")
+            return None
+        payload = json.dumps(parsed).encode("utf-8")
+        try:
+            with open(_CERTS_CACHE_PATH, "wb") as fh:
+                fh.write(payload)
+        except OSError:
+            pass
+        return _SimpleResponse(payload)
+
+    @staticmethod
+    def _read_cache() -> Optional[bytes]:
+        try:
+            age = time.time() - os.path.getmtime(_CERTS_CACHE_PATH)
+            if age > _CERTS_CACHE_TTL_SECONDS:
+                return None
+            with open(_CERTS_CACHE_PATH, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+
+class _SimpleResponse:
+    """Minimal stand-in for ``google.auth``'s transport response."""
+
+    def __init__(self, data: bytes, status: int = 200) -> None:
+        self.data = data
+        self.status = status
+
+
 def verify_google_id_token(raw_id_token: str, settings: Settings) -> dict[str, Any]:
     """
     Server-side Google ID token verification checking iss, aud, exp, and email_verified.
@@ -165,11 +267,14 @@ def verify_google_id_token(raw_id_token: str, settings: Settings) -> dict[str, A
     if not settings.GOOGLE_CLIENT_ID:
         raise AuthError("Google Sign-In is not configured on the server")
 
+    certs_url = (settings.GOOGLE_CERTS_URL or "").strip() or "https://www.googleapis.com/oauth2/v1/certs"
+
     try:
-        info = google_id_token.verify_oauth2_token(
+        info = google_id_token.verify_token(
             raw_id_token,
-            google_requests.Request(),
+            _CachedCertsRequest(certs_url, seed_json=getattr(settings, "GOOGLE_CERTS_JSON", "")),
             audience=settings.GOOGLE_CLIENT_ID,
+            certs_url=certs_url,
         )
     except Exception as exc:
         # Keep the client-facing message generic (never echo Google's raw error),

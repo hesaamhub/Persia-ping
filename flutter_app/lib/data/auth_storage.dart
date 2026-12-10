@@ -1,7 +1,9 @@
 import 'dart:math';
+import 'package:flutter/foundation.dart' show protected;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'models.dart';
+import 'native_bridge.dart';
 
 class AuthStorage {
   static const _kAccessToken = 'pp_access_token';
@@ -22,6 +24,19 @@ class AuthStorage {
   final FlutterSecureStorage _secure = const FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
   );
+
+  final NativeBridge _nativeBridge;
+
+  AuthStorage({NativeBridge? nativeBridge})
+      : _nativeBridge = nativeBridge ?? NativeBridge();
+
+  /// Thin seams so device-identity logic can be tested without the plugin layer.
+  @protected
+  Future<String?> readSecure(String key) => _secure.read(key: key);
+
+  @protected
+  Future<void> writeSecure(String key, String value) =>
+      _secure.write(key: key, value: value);
 
   Future<void> saveSession(AuthSession session) async {
     await _secure.write(key: _kAccessToken, value: session.accessToken);
@@ -57,14 +72,32 @@ class AuthStorage {
     await _secure.delete(key: _kDisplayName);
   }
 
+  /// Device identity used for the per-account device cap.
+  ///
+  /// Must be stable across reinstalls: secure storage is wiped on uninstall, so a
+  /// random id made every reinstall look like a new device and burned a slot. On
+  /// Android we therefore prefer the platform's ANDROID_ID (scoped to this app's
+  /// signing key + user, not a hardware serial). The legacy random id is still
+  /// returned when the platform has nothing to offer, and any previously stored id
+  /// is kept as the fallback so existing sessions do not collide with a new one.
   Future<String> getOrCreateDeviceId() async {
-    final existing = await _secure.read(key: _kDeviceId);
+    final hardware = await _nativeBridge.getHardwareDeviceId();
+    if (hardware != null && hardware.isNotEmpty) {
+      final id = 'and-$hardware';
+      final stored = await readSecure(_kDeviceId);
+      if (stored != id) {
+        await writeSecure(_kDeviceId, id);
+      }
+      return id;
+    }
+
+    final existing = await readSecure(_kDeviceId);
     if (existing != null && existing.isNotEmpty) return existing;
     final rand = Random.secure();
     final bytes = List<int>.generate(16, (_) => rand.nextInt(256));
     final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     final id = 'and-$hex';
-    await _secure.write(key: _kDeviceId, value: id);
+    await writeSecure(_kDeviceId, id);
     return id;
   }
 

@@ -157,6 +157,19 @@ class NativeBridge {
     }
   }
 
+  /// Stable per-device identifier from Android (survives reinstall).
+  /// Returns null on non-Android or when the platform refuses to provide it.
+  Future<String?> getHardwareDeviceId() async {
+    if (!_isAndroidNative) return null;
+    try {
+      final raw = await _channel.invokeMethod<String>('getHardwareDeviceId');
+      final trimmed = (raw ?? '').trim();
+      return trimmed.isEmpty ? null : trimmed;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<NativeAppVersion> getAppVersion() async {
     if (!_isAndroidNative) return const NativeAppVersion();
     try {

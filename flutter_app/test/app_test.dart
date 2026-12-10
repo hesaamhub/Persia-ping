@@ -180,6 +180,11 @@ class _FakeNativeBridge extends NativeBridge {
   @override
   Stream<VpnConnectResult> vpnEvents() => const Stream.empty();
 
+  String? hardwareId = 'stable-android-id';
+
+  @override
+  Future<String?> getHardwareDeviceId() async => hardwareId;
+
   @override
   Future<NativeHttpResponse?> httpRequest({
     required String method,
@@ -621,6 +626,27 @@ void main() {
 
     expect(controller.vpnPhase, VpnConnectionPhase.degraded);
     expect(fakeNative.disconnectCalls, greaterThan(0));
+  });
+
+  test('Device identity survives a reinstall (hardware id is preferred)', () async {
+    final storage = _RealAuthStorageForTest(_FakeNativeBridge());
+    final first = await storage.getOrCreateDeviceId();
+    expect(first, 'and-stable-android-id');
+
+    // Simulate uninstall: secure storage is emptied, the platform id is not.
+    storage.wipeForTest();
+    final afterReinstall = await storage.getOrCreateDeviceId();
+    expect(afterReinstall, first);
+  });
+
+  test('Device identity falls back to a stored random id without a platform id',
+      () async {
+    final bridge = _FakeNativeBridge()..hardwareId = null;
+    final storage = _RealAuthStorageForTest(bridge);
+    final first = await storage.getOrCreateDeviceId();
+    expect(first.startsWith('and-'), isTrue);
+    expect(first, isNot('and-null'));
+    expect(await storage.getOrCreateDeviceId(), first);
   });
 
   test('A failed attempt is retried, not "cancelled" into a no-op', () async {
@@ -1893,4 +1919,18 @@ void main() {
   });
 }
 
+/// In-memory AuthStorage: exercises the real getOrCreateDeviceId logic without
+/// the secure-storage plugin.
+class _RealAuthStorageForTest extends AuthStorage {
+  _RealAuthStorageForTest(NativeBridge bridge) : super(nativeBridge: bridge);
 
+  final Map<String, String> _memory = {};
+
+  void wipeForTest() => _memory.clear();
+
+  @override
+  Future<String?> readSecure(String key) async => _memory[key];
+
+  @override
+  Future<void> writeSecure(String key, String value) async => _memory[key] = value;
+}

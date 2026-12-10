@@ -542,11 +542,16 @@ class PersiaVpnService : VpnService(), PlatformInterface {
                     }
                 }
             } else {
-                // Do NOT exclude Persia Ping from the tunnel. Excluding ourselves made
-                // every in-app request bypass the TUN, so the connectivity probe
-                // "succeeded" while all user traffic was still dropped -> the UI showed
-                // a green connected state that lied. Control-plane traffic is kept off
-                // the proxy by a `direct` route rule for the API domain instead.
+                // Do NOT exclude Persia Ping from the tunnel: self-exclusion made every
+                // in-app request bypass the TUN, so the connectivity probe "succeeded"
+                // while all user traffic was dropped -> a green state that lied.
+                //
+                // BUT the owning app must still reach the control plane, otherwise the
+                // app cannot prove anything inside its own tunnel. Keep it out of the TUN
+                // and pin its traffic onto the physical network with bindProcessToNetwork
+                // (WIFI_ONLY, Android 6+) below, so the probe is an honest *outside*
+                // reference rather than a hole in the tunnel.
+                runCatching { builder.addDisallowedApplication(packageName) }
                 val excludePackages = options.excludePackage
                 while (excludePackages.hasNext()) {
                     val pkg = excludePackages.next()
@@ -557,6 +562,13 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
         val pfd = builder.establish()
             ?: throw IllegalStateException("TUN_ESTABLISH_FAILED: VpnService.Builder.establish() returned null")
+
+        // Our own sockets are outside the TUN now, so keep them on the real network:
+        // when a kill-switch/blocking state is active Android would otherwise leave the
+        // app without any path, and the exit-address comparison would always fail.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { setUnderlyingNetworks(null) }
+        }
         tunInterface = pfd
         return pfd.fd
     }

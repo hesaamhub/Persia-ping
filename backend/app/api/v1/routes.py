@@ -1089,6 +1089,52 @@ async def servers_diagnostics(
     return report
 
 
+# Independent, well-known "what is my IP" endpoints used to prove that traffic really
+# left through the proxy. They are reached *through the tunnel*, so a request that
+# reaches them at all came out of the exit node.
+EXIT_IP_ECHO_ENDPOINTS = (
+    "https://api.ipify.org?format=json",
+    "https://ifconfig.me/ip",
+    "https://icanhazip.com",
+)
+
+
+@router.get("/connectivity/exit-ip", include_in_schema=False)
+async def connectivity_exit_ip() -> dict[str, str]:
+    """
+    Reports the address an external service sees for this connection.
+
+    The app calls this *through* the tunnel: if the proxy works, the answer is the
+    exit node's address; if the tunnel silently drops everything, there is no answer
+    at all. Comparing it with what the API saw while the tunnel was down is the only
+    proof that traffic really went through the proxy.
+    """
+    import httpx
+
+    async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+        for endpoint in EXIT_IP_ECHO_ENDPOINTS:
+            try:
+                resp = await client.get(
+                    endpoint,
+                    headers={"User-Agent": "curl/8", "Accept": "application/json, text/plain, */*"},
+                )
+                if resp.status_code != 200:
+                    continue
+                text = resp.text.strip()
+                if text.startswith("{"):
+                    ip = str(resp.json().get("ip", "")).strip()
+                else:
+                    ip = text.split()[0] if text else ""
+                if ip:
+                    return {"ip": ip, "source": endpoint}
+            except Exception:  # noqa: BLE001 - try the next echo endpoint
+                continue
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail={"code": "EXIT_IP_UNAVAILABLE", "message": "Could not determine the outbound address"},
+    )
+
+
 @router.get("/connectivity/probe", include_in_schema=False)
 async def connectivity_probe(request: Request) -> Response:
     """

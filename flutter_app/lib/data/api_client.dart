@@ -312,30 +312,60 @@ class ApiClient {
     return resp.statusCode == 200 ? resp.body : null;
   }
 
-  /// True when the tunnel provably changed our exit address.
+  /// True when the tunnel provably carries traffic through the proxy.
   ///
-  /// A reachable API proves nothing on its own: a `direct` route rule (or a broken
-  /// tunnel that leaks) also reaches it. Only a different exit address proves the
-  /// traffic actually rode the proxy.
+  /// The probe (a reached API) only says the app is online; it never says the
+  /// traffic rode the proxy. This asks the API which address an *independent*
+  /// service sees for the connection our tunnel made, and requires it to differ from
+  /// the address the same service sees without the tunnel.
   Future<bool> verifyTunnelChangedExit() async {
-    final before = _directExitAddress;
-    if (before == null || before.isEmpty) return false;
+    final direct = _directExitAddress;
+    if (direct == null || direct.isEmpty) return false;
+    final proxied = await fetchProxiedExitAddress();
+    if (proxied == null || proxied.isEmpty) return false;
+    return proxied != direct;
+  }
+
+  /// Address an external service sees for the request the API makes through us.
+  Future<String?> fetchProxiedExitAddress() async {
     try {
-      final after = exitAddressFromProbe(await _probeBody() ?? '');
-      if (after == null || after.isEmpty) return false;
-      return after != before;
+      final data = await _nativeBridge.httpRequest(
+        method: 'GET',
+        url: '$_baseUrl/v1/connectivity/exit-ip',
+        headers: const {'Accept': 'application/json'},
+        body: null,
+      );
+      final raw = data?.statusCode == 200 ? data!.body : null;
+      return raw == null ? null : _jsonField(raw, 'ip');
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
-  /// Records the exit address while the tunnel is down, so it can be compared later.
+  /// Address an external service sees for our own connection while the tunnel is down.
   Future<void> rememberDirectExitAddress() async {
     try {
-      _directExitAddress = exitAddressFromProbe(await _probeBody() ?? '');
+      final data = await _nativeBridge.httpRequest(
+        method: 'GET',
+        url: '$_baseUrl/v1/connectivity/exit-ip',
+        headers: const {'Accept': 'application/json'},
+        body: null,
+      );
+      _directExitAddress = data?.statusCode == 200 ? _jsonField(data!.body, 'ip') : null;
     } catch (_) {
       _directExitAddress = null;
     }
+  }
+
+  static String? _jsonField(String body, String field) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map && decoded[field] != null) {
+        final value = decoded[field].toString().trim();
+        return value.isEmpty ? null : value;
+      }
+    } catch (_) {}
+    return null;
   }
 
   String? _directExitAddress;

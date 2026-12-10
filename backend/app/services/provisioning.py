@@ -37,6 +37,11 @@ POST_TRIAL_DAILY_MB_DEFAULT = 100
 POST_TRIAL_ACTIVE_WINDOW_DAYS = 3650
 TRIAL_ALLOWED_GROUPS = [1, 6]  # Global+ (1) and Iran Gateway (6) ONLY; Gaming (7) is paid-only!
 SLOT_REBIND_COOLDOWN_HOURS = 24
+# A device that has not been seen for this long may be displaced by a new sign-in when the
+# account is at its device cap: "reinstall the app and your slot is gone" is the single
+# most common support ticket, and the old device is genuinely not the one being used.
+STALE_DEVICE_TAKEOVER_AFTER_HOURS = 24
+DEVICE_SLOT_LIMIT_CODE = "DEVICE_LIMIT_REACHED"
 REVOKE_RETRY_BASE_SECONDS = 300
 REVOKE_RETRY_MAX_SECONDS = 3600
 MIB = 1024 * 1024
@@ -415,6 +420,24 @@ async def bind_device_slot(
         await db.refresh(candidate)
         return candidate
 
+    # A concurrent bind for the same device may have won the race while we scanned.
+    # Binding is documented as idempotent, so re-read instead of reporting a 409.
+    concurrent_win = await db.scalar(
+        select(PanelAccount)
+        .where(
+            PanelAccount.user_id == user.id,
+            PanelAccount.device_id == device.id,
+            PanelAccount.status == "active",
+        )
+        .order_by(PanelAccount.slot_index.asc())
+    )
+    if concurrent_win is not None:
+        device.slot_index = concurrent_win.slot_index
+        device.slot_bound_at = now
+        await db.commit()
+        await db.refresh(concurrent_win)
+        return concurrent_win
+
     if cooldown_blocked:
         raise ProvisioningError(
             "Device slot can only be re-bound once every 24 hours",
@@ -426,7 +449,137 @@ async def bind_device_slot(
     raise ProvisioningError(
         "No active device slot available. Remove an existing device or upgrade your plan to free a slot.",
         status_code=409,
-        code="DEVICE_LIMIT_REACHED",
+        code=DEVICE_LIMIT_REACHED,
+    )
+
+
+async def release_device_capacity(
+    *,
+    db: AsyncSession,
+    user: User,
+    now: Optional[datetime] = None,
+) -> tuple[int, list[str]]:
+    """Make room for a fresh sign-in when the account is at its device cap.
+
+    Frees the slot(s) of devices not seen for ``STALE_DEVICE_TAKEOVER_AFTER_HOURS``.
+    Panel *accounts* are deliberately kept: the freed slot is what
+    ``bind_device_slot`` needs, and it cooldown-checks ``last_rebound_at`` itself.
+    Caller must commit. Returns (freed_count, freed_device_ids).
+    """
+    ts = now or datetime.now(timezone.utc)
+    limit, _ = await resolve_account_device_limit(db, user.id, now=ts)
+    active = await count_active_user_devices(db, user.id)
+    if active < limit:
+        return 0, []
+
+    stale_before = ts - timedelta(hours=STALE_DEVICE_TAKEOVER_AFTER_HOURS)
+    stale = (
+        await db.scalars(
+            select(Device)
+            .where(
+                Device.user_id == user.id,
+                Device.is_revoked.is_(False),
+                Device.last_seen_at < stale_before,
+            )
+            .order_by(Device.last_seen_at.asc())
+        )
+    ).all()
+
+    freed: list[str] = []
+    for device in stale:
+        if active < limit:
+            break
+        await _detach_device(db=db, user=user, device=device, now=ts, keep_cooldown=False)
+        freed.append(device.id)
+        active -= 1
+
+    if freed:
+        db.add(
+            AuditLog(
+                actor_type="system",
+                actor_id="device_takeover",
+                action="user.devices_freed_stale",
+                target_type="user",
+                target_id=user.id,
+                metadata_json={
+                    "freed_devices": len(freed),
+                    "idle_hours": STALE_DEVICE_TAKEOVER_AFTER_HOURS,
+                },
+            )
+        )
+    return len(freed), freed
+
+
+async def _detach_device(
+    *,
+    db: AsyncSession,
+    user: User,
+    device: Device,
+    now: datetime,
+    keep_cooldown: bool = True,
+) -> None:
+    """Revoke one device, its refresh tokens, and its panel-slot claim (no upstream call).
+
+    ``keep_cooldown=False`` skips the 24 h re-bind cooldown: used when the system
+    reclaims a slot from an idle device, where the user is not churning devices
+    to dodge the cap and would otherwise stay locked out after a reinstall.
+    """
+    device.is_revoked = True
+    device.slot_index = None
+    device.last_slot_unbound_at = now
+
+    tokens = (
+        await db.scalars(
+            select(RefreshToken).where(
+                RefreshToken.device_id == device.id,
+                RefreshToken.revoked_at.is_(None),
+            )
+        )
+    ).all()
+    for tok in tokens:
+        tok.revoked_at = now
+
+    bound_account = await db.scalar(
+        select(PanelAccount).where(
+            PanelAccount.user_id == user.id,
+            PanelAccount.device_id == device.id,
+            PanelAccount.status == "active",
+        )
+    )
+    if bound_account:
+        bound_account.device_id = None
+        bound_account.last_rebound_at = now if keep_cooldown else None
+        bound_account.encrypted_sub_url = None
+
+
+async def ensure_device_capacity_for_login(
+    *,
+    db: AsyncSession,
+    user: User,
+    now: Optional[datetime] = None,
+) -> int:
+    """Raise ``ProvisioningError(DEVICE_SLOT_LIMIT_REACHED)`` if a new device cannot sign in.
+
+    Three cases, in order:
+    * below the cap — nothing to do;
+    * at the cap with a stale device — the stale slot is freed automatically;
+    * at the cap with every device active — the caller must reject the sign-in
+      (the canonical code stays ``DEVICE_LIMIT_REACHED``).
+    """
+    ts = now or datetime.now(timezone.utc)
+    freed, _ = await release_device_capacity(db=db, user=user, now=ts)
+    if freed:
+        return freed
+
+    limit, _ = await resolve_account_device_limit(db, user.id, now=ts)
+    active = await count_active_user_devices(db, user.id)
+    if active < limit:
+        return 0
+    raise ProvisioningError(
+        f"Maximum active devices ({limit}) reached for this account. "
+        "Remove an existing device to sign in on a new one.",
+        status_code=409,
+        code=DEVICE_SLOT_LIMIT_CODE,
     )
 
 

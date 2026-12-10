@@ -267,7 +267,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                     ],
                                   ),
                                 ),
-                                if (!device.isCurrent)
+                                if (device.canRemove)
                                   TextButton.icon(
                                     key: Key('remove_device_${device.id}'),
                                     style: TextButton.styleFrom(

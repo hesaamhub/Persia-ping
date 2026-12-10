@@ -6,6 +6,7 @@ import '../../state/app_controller.dart';
 import '../widgets/app_sheets.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/persia_logo.dart';
+import 'devices_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   final AppController controller;
@@ -188,13 +189,47 @@ class _LoginScreenState extends State<LoginScreen> {
                       danger: true,
                       borderRadius: 20,
                       padding: const EdgeInsets.all(14),
-                      child: Text(
-                        c.errorMessage!,
-                        style: const TextStyle(
-                          color: PersiaColors.dangerRed,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            c.errorMessage!,
+                            style: const TextStyle(
+                              color: PersiaColors.dangerRed,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (c.deviceSlotsFull) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              s.deviceSlotsFullHint,
+                              style: const TextStyle(
+                                color: PersiaColors.dangerRed,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            TextButton.icon(
+                              key: const Key('login_manage_devices_btn'),
+                              onPressed: c.isAuthenticated
+                                  ? () => Navigator.of(context).push(
+                                        MaterialPageRoute(
+                                          builder: (_) => DevicesScreen(
+                                            controller: c,
+                                          ),
+                                        ),
+                                      )
+                                  : null,
+                              icon: const Icon(
+                                Icons.phonelink_erase_rounded,
+                                size: 16,
+                              ),
+                              label: Text(s.openManageDevices),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
                     const SizedBox(height: 14),

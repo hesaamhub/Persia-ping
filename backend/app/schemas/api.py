@@ -131,6 +131,9 @@ class DeviceResponse(BaseModel):
     platform: str
     slot_index: Optional[int]
     is_current: bool
+    # False for the device making the request: the API refuses to remove the
+    # current device, and a 409 on the UI side hides a device slot behind a red dot.
+    can_remove: bool = True
     last_seen_at: datetime
 
 

@@ -396,6 +396,21 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// A sign-in that is refused only because every device slot is in active use.
+  /// The login screen turns this into the Persian explanation plus a shortcut to
+  /// the device list; showing the raw API text is what produced
+  /// "ApiException(409): Maximum active devices (1) ..." to real users.
+  bool deviceSlotsFull = false;
+
+  void _recordSignInError(Object error) {
+    final isDeviceLimit = error is ApiException &&
+        error.code == 'DEVICE_LIMIT_REACHED';
+    deviceSlotsFull = isDeviceLimit;
+    errorMessage = isDeviceLimit
+        ? AppStrings(isPersian).deviceLimitReachedMessage
+        : error.toString();
+  }
+
   Future<void> signInWithGoogle() async {
     if (!api.isConfigured) {
       errorMessage = isPersian
@@ -436,9 +451,10 @@ class AppController extends ChangeNotifier {
       );
       session = newSession;
       await storage.saveSession(newSession);
+      deviceSlotsFull = false;
       await refreshUserData();
     } catch (e) {
-      errorMessage = e.toString();
+      _recordSignInError(e);
     } finally {
       busy = false;
       notifyListeners();
@@ -479,10 +495,11 @@ class AppController extends ChangeNotifier {
       );
       session = newSession;
       otpRequested = false;
+      deviceSlotsFull = false;
       await storage.saveSession(newSession);
       await refreshUserData();
     } catch (e) {
-      errorMessage = e.toString();
+      _recordSignInError(e);
     } finally {
       busy = false;
       notifyListeners();

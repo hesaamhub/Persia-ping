@@ -11,8 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.db.session import AsyncSessionLocal
-from app.models import AdminUser, AuditLog, PanelAccount
+from app.models import AdminUser, AuditLog, PanelAccount, Subscription, User
 from app.services.auth_service import FieldEncryptor
+from app.services.normalizer import extract_proxy_entries
 
 
 async def reset_admin_2fa_in_db(
@@ -158,6 +159,119 @@ async def _run_reset_2fa(username: str, secret: Optional[str]) -> int:
     return 0
 
 
+
+async def diagnose_user_servers(*, db: AsyncSession, email: str, settings: Settings) -> int:
+    """
+    Operator-only account diagnosis for "no servers listed" reports (read-only).
+
+    Reproduces exactly what GET /v1/servers does for the newest device of a user and
+    prints every condition that makes it fail, so the cause is named instead of guessed.
+    No credentials are printed: addresses stay in the panel config.
+    """
+    from sqlalchemy.orm import selectinload
+
+    from app.models import Device
+    from app.services.panel_client import PanelClient
+
+    user = await db.scalar(
+        select(User).where(User.email == email.strip()).options(selectinload(User.devices))
+    )
+    if user is None:
+        print(f"user '{email}' not found", file=sys.stderr)
+        return 1
+
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    sub = await db.scalar(
+        select(Subscription)
+        .where(
+            Subscription.user_id == user.id,
+            Subscription.status == "active",
+            Subscription.expires_at > now,
+        )
+        .order_by(Subscription.expires_at.desc())
+    )
+    devices = sorted(
+        [d for d in user.devices if not d.is_revoked],
+        key=lambda d: d.last_seen_at,
+        reverse=True,
+    )
+    device = devices[0] if devices else None
+    panel_acc = None
+    if device is not None:
+        panel_acc = await db.scalar(
+            select(PanelAccount).where(
+                PanelAccount.user_id == user.id,
+                PanelAccount.device_id == device.id,
+                PanelAccount.status == "active",
+            )
+        )
+
+    print(f"user            : {user.email} ({user.status})")
+    print(f"active devices  : {len(devices)}")
+    print(f"subscription    : {sub.kind if sub else 'NONE'} "
+          f"expires={sub.expires_at.isoformat() if sub else '-'} "
+          f"groups={list(sub.group_ids or []) if sub else '-'}")
+    print(f"device used     : {device.device_label if device else 'NONE'} "
+          f"(slot={getattr(device, 'slot_index', None)})")
+    print(f"panel account   : {panel_acc.slot_index if panel_acc else 'NONE'} "
+          f"status={panel_acc.status if panel_acc else '-'} "
+          f"has_sub_url={bool(panel_acc and panel_acc.encrypted_sub_url)} "
+          f"expires={panel_acc.expires_at.isoformat() if panel_acc else '-'}")
+
+    problems: list[str] = []
+    if sub is None:
+        problems.append("no active unexpired subscription -> GET /v1/servers returns 403")
+    if device is None:
+        problems.append("no active device row -> cannot bind a slot")
+    if panel_acc is None:
+        problems.append("newest device is not bound to a panel slot -> GET /v1/servers returns 409")
+    elif not panel_acc.encrypted_sub_url:
+        problems.append("panel slot has no subscription URL -> GET /v1/servers returns 503")
+
+    if panel_acc is not None and panel_acc.encrypted_sub_url:
+        client = PanelClient(settings)
+        try:
+            encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
+            sub_url = encryptor.decrypt(panel_acc.encrypted_sub_url)
+            payload = await client.fetch_singbox_subscription(
+                sub_url, cache_key=f"diag_{panel_acc.id}"
+            )
+            entries = extract_proxy_entries(payload)
+            types: dict[str, int] = {}
+            for _section, entry in entries:
+                key = str(entry.get("type", "<missing>")).lower()
+                types[key] = types.get(key, 0) + 1
+            print(f"upstream entries: {len(entries)} types={types}")
+            if not entries:
+                problems.append(
+                    "panel subscription had no supported proxy entry -> catalog is empty "
+                    "(reason NO_SERVERS_AVAILABLE)"
+                )
+        except Exception as exc:  # network / decrypt / upstream
+            problems.append(f"panel subscription fetch failed: {type(exc).__name__}: {exc}")
+        finally:
+            await client.close()
+    elif panel_acc is not None:
+        client = PanelClient(settings)
+        try:
+            probe, stale, _at = await client.get_cached_probe_catalog()
+            print(f"probe tags      : {len(probe)} stale={stale}")
+        except Exception as exc:
+            print(f"probe catalog   : FAILED {type(exc).__name__}: {exc}")
+        finally:
+            await client.close()
+
+    if not problems:
+        print("problems        : none found — /v1/servers should return servers")
+    else:
+        print("problems        :")
+        for item in problems:
+            print(f"  - {item}")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="Persia Ping ops CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -183,10 +297,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Write the changes (default is a dry run that only reports what would change)",
     )
 
+    diag_cmd = subparsers.add_parser(
+        "diagnose-user-servers",
+        help="Explain why a user's app shows no servers (read-only, no credentials printed)",
+    )
+    diag_cmd.add_argument("--email", required=True, help="Account email to diagnose")
+
     args = parser.parse_args(argv)
     if args.command == "reencrypt-fields":
         try:
             return asyncio.run(_run_reencrypt(args.apply))
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "diagnose-user-servers":
+        async def _run() -> int:
+            settings = get_settings()
+            async with AsyncSessionLocal() as session:
+                return await diagnose_user_servers(
+                    db=session, email=args.email, settings=settings
+                )
+        try:
+            return asyncio.run(_run())
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2

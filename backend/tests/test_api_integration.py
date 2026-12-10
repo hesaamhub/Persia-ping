@@ -1983,7 +1983,63 @@ async def test_admin_console_phase1_endpoints_and_rbac(test_ctx: dict[str, Any])
         assert deleted_u is not None and deleted_u.status == "deleted"
         assert deleted_u.email.endswith("@deleted.invalid")
 
+@pytest.mark.asyncio
+async def test_stale_device_is_displaced_at_login_but_live_devices_are_not(test_ctx: dict[str, Any]) -> None:
+    """Reinstalling the app must not dead-end on DEVICE_LIMIT_REACHED, while a
+    device that is genuinely in use must keep its slot."""
+    from datetime import datetime, timedelta, timezone
 
+    from sqlalchemy import select
 
+    from app.models import Device, PanelAccount
 
+    client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
 
+    first = await _login_via_email(test_ctx, "staleuser@gmail.com", "device-stale-0001")
+    headers = {"Authorization": f"Bearer {first['access_token']}"}
+    assert (await client.post("/v1/trial/claim", headers=headers, json={})).status_code == 201
+
+    limiter = client._transport.app.state.rate_limiter  # type: ignore[attr-defined]
+
+    # The device was last seen 3 days ago: a new phone may take over the slot.
+    async with session_factory() as db:
+        old_dev = await db.scalar(select(Device).where(Device.user_id == first["user"]["id"]))
+        assert old_dev is not None
+        old_dev.last_seen_at = datetime.now(timezone.utc) - timedelta(days=3)
+        await db.commit()
+
+    limiter.reset_memory()
+    second = await _login_via_email(test_ctx, "staleuser@gmail.com", "device-stale-0002")
+    assert "access_token" in second
+    headers2 = {"Authorization": f"Bearer {second['access_token']}"}
+    assert (await client.post("/v1/devices/bind", headers=headers2)).status_code == 200
+
+    devices = (await client.get("/v1/devices", headers=headers2)).json()
+    assert len(devices) == 1 and devices[0]["is_current"] is True
+    assert devices[0]["can_remove"] is False
+
+    # Now that device is live (just signed in): a third phone must be rejected.
+    async with session_factory() as db:
+        live = await db.scalar(
+            select(Device).where(Device.user_id == first["user"]["id"], Device.is_revoked.is_(False))
+        )
+        assert live is not None and live.last_seen_at > datetime.now(timezone.utc) - timedelta(minutes=5)
+
+    limiter.reset_memory()
+    r_req = await client.post(
+        "/v1/auth/email/request",
+        json={"email": "staleuser@gmail.com", "device_id": "device-stale-0003"},
+    )
+    assert r_req.status_code == 202
+    r_ver = await client.post(
+        "/v1/auth/email/verify",
+        json={
+            "email": "staleuser@gmail.com",
+            "code": test_ctx["sent_otps"]["staleuser@gmail.com"],
+            "device_id": "device-stale-0003",
+            "device_label": "Third Phone",
+        },
+    )
+    assert r_ver.status_code == 409
+    assert r_ver.json()["detail"]["code"] == "DEVICE_LIMIT_REACHED"

@@ -375,6 +375,10 @@ class AppStrings {
       ? 'برای استفاده همزمان روی چند دستگاه، پلن مناسب انتخاب کنید یا دستگاه‌های قبلی را مدیریت کنید.'
       : 'Choose a multi-device plan or manage your connected devices to free a slot.';
   String get manageDevicesBtn => fa ? 'مدیریت دستگاه‌ها' : 'Manage Devices';
+  String get deviceSlotsFullHint => fa
+      ? 'برای ورود در این دستگاه، ابتدا در «مدیریت دستگاه‌ها» یک دستگاه قدیمی را حذف کنید.'
+      : 'Remove an older device in Manage Devices, then sign in here.';
+  String get openManageDevices => fa ? 'باز کردن مدیریت دستگاه‌ها' : 'Open device manager';
   String get viewPlansBtn => fa ? 'مشاهده پلن‌ها' : 'View Plans';
 
   // Devices Screen

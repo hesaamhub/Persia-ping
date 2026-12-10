@@ -684,6 +684,7 @@ class DeviceInfo {
   final String platform;
   final int? slotIndex;
   final bool isCurrent;
+  final bool canRemove;
   final DateTime? lastSeenAt;
 
   const DeviceInfo({
@@ -692,6 +693,7 @@ class DeviceInfo {
     required this.platform,
     this.slotIndex,
     required this.isCurrent,
+    this.canRemove = true,
     this.lastSeenAt,
   });
 
@@ -702,6 +704,10 @@ class DeviceInfo {
       platform: (json['platform'] ?? 'android').toString(),
       slotIndex: (json['slot_index'] as num?)?.toInt(),
       isCurrent: json['is_current'] == true,
+      // Older builds do not send the flag; the current device is never removable.
+      canRemove: json['can_remove'] == null
+          ? json['is_current'] != true
+          : json['can_remove'] == true,
       lastSeenAt: json['last_seen_at'] != null
           ? DateTime.tryParse(json['last_seen_at'].toString())
           : null,

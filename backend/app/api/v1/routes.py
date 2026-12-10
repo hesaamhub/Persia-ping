@@ -94,6 +94,7 @@ from app.services.provisioning import (
     bind_device_slot,
     claim_free_trial,
     count_active_user_devices,
+    ensure_device_capacity_for_login,
     delete_user_account,
     fulfill_paid_order_idempotently,
     get_trial_settings,
@@ -166,21 +167,21 @@ async def _upsert_device_and_issue_tokens(
         select(Device).where(Device.user_id == user.id, Device.device_id_hash == device_hash)
     )
     if device is None or device.is_revoked:
-        limit, _ = await resolve_account_device_limit(db, user.id, now=now)
-        active_count = await count_active_user_devices(db, user.id)
-        if active_count >= limit:
+        # Frees slots held by devices that have been idle for a day (reinstall/phone
+        # change) and only rejects when every slot is genuinely in active use.
+        try:
+            await ensure_device_capacity_for_login(db=db, user=user, now=now)
+        except ProvisioningError as exc:
+            limit, _ = await resolve_account_device_limit(db, user.id, now=now)
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
+                status_code=exc.status_code,
                 detail={
-                    "code": "DEVICE_LIMIT_REACHED",
-                    "message": (
-                        f"Maximum active devices ({limit}) reached for this account. "
-                        "Remove an existing device to sign in on a new one."
-                    ),
+                    "code": exc.code,
+                    "message": str(exc),
                     "limit": limit,
-                    "active_devices": active_count,
+                    "active_devices": await count_active_user_devices(db, user.id),
                 },
-            )
+            ) from exc
 
     if device is None:
         device = Device(
@@ -792,6 +793,7 @@ async def list_devices(
             platform=d.platform,
             slot_index=d.slot_index,
             is_current=(d.id == auth.device.id),
+            can_remove=(d.id != auth.device.id),
             last_seen_at=d.last_seen_at,
         )
         for d in rows

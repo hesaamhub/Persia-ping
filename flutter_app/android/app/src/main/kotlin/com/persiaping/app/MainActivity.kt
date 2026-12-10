@@ -15,13 +15,16 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import okhttp3.CertificatePinner
+import okhttp3.Dns
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.net.InetAddress
 import java.net.URI
+import java.net.UnknownHostException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,11 +45,87 @@ class MainActivity : FlutterActivity() {
     private var vpnEventSink: EventChannel.EventSink? = null
     private var streamListener: ((Map<String, Any?>) -> Unit)? = null
 
+    /**
+     * DNS-over-HTTPS endpoints tried only when the system resolver cannot answer.
+     *
+     * The API host is a DDNS name that Iranian carriers frequently refuse to resolve
+     * (NXDOMAIN / filtered), even though the host itself answers over HTTPS and the proxy
+     * servers (IP literals) are reachable. That is exactly the report: with another VPN on
+     * resolution succeeds; without one, "Unable to resolve host".
+     *
+     * The endpoints are IP literals on purpose — resolving dns.google would need the very
+     * resolver that just failed. Cloudflare and Google both serve certificates with their
+     * resolver IPs in the SAN list, so SNI/hostname verification still passes, and the
+     * certificate is validated normally (these hosts are not pinned).
+     */
+    private val dohEndpoints = listOf(
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/resolve",
+        "https://9.9.9.9:5053/dns-query",
+    )
+
+    private val bootstrapDns: Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return try {
+                InetAddress.getAllByName(hostname).toList()
+            } catch (systemError: UnknownHostException) {
+                val viaDoh = lookupViaDoh(hostname)
+                if (viaDoh.isNotEmpty()) viaDoh else throw systemError
+            }
+        }
+    }
+
+    private fun lookupViaDoh(hostname: String): List<InetAddress> {
+        val dohClient = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        val encoded = java.net.URLEncoder.encode(hostname, "UTF-8")
+        for (endpoint in dohEndpoints) {
+            try {
+                val request = Request.Builder()
+                    .url("$endpoint?name=$encoded&type=A")
+                    .header("Accept", "application/dns-json")
+                    .get()
+                    .build()
+                dohClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val addresses = parseDohAddresses(response.body?.string().orEmpty())
+                    if (addresses.isNotEmpty()) return addresses
+                }
+            } catch (_: Exception) {
+                // try the next resolver
+            }
+        }
+        return emptyList()
+    }
+
+    private fun parseDohAddresses(payload: String): List<InetAddress> {
+        // Google, Cloudflare and Quad9 JSON replies share one shape:
+        // {"Status":0,"Answer":[{"name":"...","type":1,"TTL":60,"data":"1.2.3.4"}]}
+        if (!payload.contains("\"type\"")) return emptyList()
+        val addresses = mutableListOf<InetAddress>()
+        for (match in Regex("\"data\"\\s*:\\s*\"([0-9a-fA-F.:]+)\"").findAll(payload)) {
+            val literal = match.groupValues[1]
+            if (!literal.contains('.') && !literal.contains(':')) continue
+            try {
+                addresses.add(InetAddress.getByName(literal))
+            } catch (_: UnknownHostException) {
+                // ignore malformed answer
+            }
+        }
+        return addresses
+    }
+
     private val httpClient: OkHttpClient by lazy {
         val builder = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
+            .dns(bootstrapDns)
 
         // Pinning is scoped to the API host only. The exit-IP echoes (ipify, icanhazip,
         // ifconfig.me) go through this same client and are fronted by different CAs,

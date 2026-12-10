@@ -48,10 +48,10 @@ class MainActivity : FlutterActivity() {
     /**
      * DNS-over-HTTPS endpoints tried only when the system resolver cannot answer.
      *
-     * api.echshop.dpdns.org is a DDNS name that Iranian carriers frequently refuse to
-     * resolve (NXDOMAIN / filtered), even though the host itself answers over HTTPS and
-     * the proxy servers (IP literals) are reachable. That is exactly the report: with
-     * another VPN on, resolution succeeds; without one, "Unable to resolve host".
+     * The API host is a DDNS name that Iranian carriers frequently refuse to resolve
+     * (NXDOMAIN / filtered), even though the host itself answers over HTTPS and the proxy
+     * servers (IP literals) are reachable. That is exactly the report: with another VPN on
+     * resolution succeeds; without one, "Unable to resolve host".
      *
      * The endpoints are IP literals on purpose — resolving dns.google would need the very
      * resolver that just failed. Cloudflare and Google both serve certificates with their

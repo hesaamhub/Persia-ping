@@ -312,30 +312,79 @@ class ApiClient {
     return resp.statusCode == 200 ? resp.body : null;
   }
 
-  /// True when the tunnel provably changed our exit address.
+  /// True when the tunnel provably carries traffic through the proxy.
   ///
-  /// A reachable API proves nothing on its own: a `direct` route rule (or a broken
-  /// tunnel that leaks) also reaches it. Only a different exit address proves the
-  /// traffic actually rode the proxy.
+  /// A reachable API proves nothing: our own domain is pinned `direct`, so it answers
+  /// even with a dead tunnel. This instead asks an independent "what is my IP?" service
+  /// directly from the app — that request goes through the TUN — and requires the answer
+  /// to differ from the address seen before connecting.
   Future<bool> verifyTunnelChangedExit() async {
-    final before = _directExitAddress;
-    if (before == null || before.isEmpty) return false;
-    try {
-      final after = exitAddressFromProbe(await _probeBody() ?? '');
-      if (after == null || after.isEmpty) return false;
-      return after != before;
-    } catch (_) {
-      return false;
-    }
+    final direct = _directExitAddress;
+    if (direct == null || direct.isEmpty) return false;
+    final proxied = await _fetchExitIp(throughTunnel: true);
+    if (proxied == null || proxied.isEmpty) return false;
+    return proxied != direct;
   }
 
-  /// Records the exit address while the tunnel is down, so it can be compared later.
-  Future<void> rememberDirectExitAddress() async {
-    try {
-      _directExitAddress = exitAddressFromProbe(await _probeBody() ?? '');
-    } catch (_) {
-      _directExitAddress = null;
+  /// Address an independent echo service sees for our connection.
+  ///
+  /// [throughTunnel] must be true when the tunnel is up. With the tunnel down the same
+  /// call measures our physical address, which is the baseline to compare against.
+  Future<String?> _fetchExitIp({required bool throughTunnel}) async {
+    // `throughTunnel` documents intent at the call site; both cases make the same plain
+    // request and are only distinguished by whether a TUN is attached at that moment.
+    for (final url in exitIpEchoUrls) {
+      try {
+        final data = await _nativeBridge.httpRequest(
+          method: 'GET',
+          url: url,
+          headers: const {'Accept': 'application/json, text/plain, */*'},
+          body: null,
+        );
+        if (data != null) {
+          if (data.statusCode != 200) continue;
+          final ip = _extractIp(data.body);
+          if (ip != null) return ip;
+          continue;
+        }
+        final resp = await _fallbackHttp
+            .get(Uri.parse(url), headers: const {'Accept': 'text/plain'})
+            .timeout(const Duration(seconds: 6));
+        if (resp.statusCode != 200) continue;
+        final ip = _extractIp(resp.body);
+        if (ip != null) return ip;
+      } catch (_) {
+        continue;
+      }
     }
+    return null;
+  }
+
+  /// Independent endpoints; never our own API (that one is routed `direct`).
+  static const List<String> exitIpEchoUrls = [
+    'https://api.ipify.org?format=json',
+    'https://icanhazip.com',
+    'https://ifconfig.me/ip',
+  ];
+
+  static String? _extractIp(String body) {
+    final text = body.trim();
+    if (text.isEmpty) return null;
+    if (text.startsWith('{')) {
+      final decoded = jsonDecode(text);
+      if (decoded is Map && decoded['ip'] != null) {
+        final value = decoded['ip'].toString().trim();
+        return value.isEmpty ? null : value;
+      }
+      return null;
+    }
+    final first = text.split(RegExp(r'\s+')).first.trim();
+    return first.isEmpty ? null : first;
+  }
+
+  /// Baseline: our address without the tunnel.
+  Future<void> rememberDirectExitAddress() async {
+    _directExitAddress = await _fetchExitIp(throughTunnel: false);
   }
 
   String? _directExitAddress;

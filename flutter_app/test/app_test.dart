@@ -121,13 +121,19 @@ class _FakeApiClient extends ApiClient {
   bool directAddressRemembered = false;
   bool rememberBaselineFails = false;
 
+  String? proxiedExit = '203.0.113.9';
+
   @override
   Future<bool> verifyTunnelChangedExit() async {
     tunnelProbes += 1;
-    // Without a recorded baseline the real client must never claim success.
+    // Without a baseline, or without an answer from the exit echo, the real client
+    // must never claim success.
     if (!directAddressRemembered) return false;
+    if (proxiedExit == null) return false;
     return tunnelVerified && exitChanged;
   }
+
+
 
   @override
   Future<void> rememberDirectExitAddress() async {
@@ -647,6 +653,31 @@ void main() {
     expect(first.startsWith('and-'), isTrue);
     expect(first, isNot('and-null'));
     expect(await storage.getOrCreateDeviceId(), first);
+  });
+
+  test('Tunnel with no exit-ip answer is not claimed as connected', () async {
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final fakeApi = _FakeApiClient(
+      configToReturn: const RemoteAppConfig(),
+      tunnelVerified: true,
+    )..proxiedExit = null; // nothing proves the traffic left the device
+    final controller = AppController(
+      api: fakeApi,
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    await controller.toggleVpnConnection();
+
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
+    expect(fakeNative.disconnectCalls, greaterThan(0));
   });
 
   test('A failed attempt is retried, not "cancelled" into a no-op', () async {

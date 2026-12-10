@@ -542,11 +542,12 @@ class PersiaVpnService : VpnService(), PlatformInterface {
                     }
                 }
             } else {
-                // Do NOT exclude Persia Ping from the tunnel. Excluding ourselves made
-                // every in-app request bypass the TUN, so the connectivity probe
-                // "succeeded" while all user traffic was still dropped -> the UI showed
-                // a green connected state that lied. Control-plane traffic is kept off
-                // the proxy by a `direct` route rule for the API domain instead.
+                // The app stays INSIDE the tunnel. Excluding it would make every in-app
+                // request bypass the TUN, so nothing the app does could ever prove the
+                // tunnel works, and a dead tunnel would still look green. Control-plane
+                // traffic is instead pinned to the `direct` outbound by a sing-box domain
+                // rule for the API host (see SingboxConfigBuilder), so the app keeps
+                // working while user traffic is genuinely proxied.
                 val excludePackages = options.excludePackage
                 while (excludePackages.hasNext()) {
                     val pkg = excludePackages.next()
@@ -557,6 +558,7 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
         val pfd = builder.establish()
             ?: throw IllegalStateException("TUN_ESTABLISH_FAILED: VpnService.Builder.establish() returned null")
+
         tunInterface = pfd
         return pfd.fd
     }

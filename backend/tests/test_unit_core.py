@@ -194,61 +194,6 @@ class TestConnectivityProbe(unittest.TestCase):
         self.assertTrue("pong".startswith("pong"))
 
 
-class TestProxiedExitAddressEndpoint(unittest.TestCase):
-    """The app must be able to see which address an independent service sees for the
-    connection the tunnel makes; that is the only real proof traffic rode the proxy."""
-
-    def test_endpoint_returns_first_usable_echo(self) -> None:
-        import asyncio
-        from unittest import mock
-        from app.api.v1.routes import connectivity_exit_ip
-
-        class _Resp:
-            status_code = 200
-            text = '{"ip": "9.9.9.9"}'
-
-            @staticmethod
-            def json():
-                return {"ip": "9.9.9.9"}
-
-        class _Client:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-            async def get(self, url, **kwargs):
-                if "ipify" in url:
-                    raise RuntimeError("blocked")
-                return _Resp()
-
-        with mock.patch("httpx.AsyncClient", return_value=_Client()):
-            out = asyncio.run(connectivity_exit_ip())
-        self.assertEqual(out["ip"], "9.9.9.9")
-
-    def test_endpoint_fails_closed_when_no_echo_answers(self) -> None:
-        import asyncio
-        from unittest import mock
-        from fastapi import HTTPException
-        from app.api.v1.routes import connectivity_exit_ip
-
-        class _Client:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-            async def get(self, url, **kwargs):
-                raise RuntimeError("no route")
-
-        with mock.patch("httpx.AsyncClient", return_value=_Client()):
-            with self.assertRaises(HTTPException) as ctx:
-                asyncio.run(connectivity_exit_ip())
-        self.assertEqual(ctx.exception.status_code, 502)
-
-
 class TestPanelTlsFieldCompatibility(unittest.TestCase):
     """PasarGuard emits sing-box 1.13+/1.15+ TLS keys; the pinned libbox (1.11.15)
     rejects the whole config with `unknown field ...`. Those keys must be stripped

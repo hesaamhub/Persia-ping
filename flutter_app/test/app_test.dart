@@ -126,14 +126,14 @@ class _FakeApiClient extends ApiClient {
   @override
   Future<bool> verifyTunnelChangedExit() async {
     tunnelProbes += 1;
-    // Without a baseline the real client must never claim success.
+    // Without a baseline, or without an answer from the exit echo, the real client
+    // must never claim success.
     if (!directAddressRemembered) return false;
+    if (proxiedExit == null) return false;
     return tunnelVerified && exitChanged;
   }
 
-  @override
-  Future<String?> fetchProxiedExitAddress() async =>
-      tunnelVerified ? proxiedExit : null;
+
 
   @override
   Future<void> rememberDirectExitAddress() async {

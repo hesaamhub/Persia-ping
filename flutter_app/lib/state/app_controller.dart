@@ -567,8 +567,11 @@ class AppController extends ChangeNotifier {
     _cancelRequested = false;
     final attempt = ++_vpnAttempt;
     // Baseline for "did traffic actually leave through the proxy": captured while
-    // the tunnel is still down.
-    unawaited(api.rememberDirectExitAddress());
+    // the tunnel is still down. Awaited on purpose — fired in the background it can
+    // land after TUN is up and record the *proxied* address, which would make every
+    // attempt look unchanged.
+    await api.rememberDirectExitAddress();
+    if (_isAttemptCancelled(attempt)) return;
 
     final target = selectedServer ?? fastestAvailableServer;
     if (target == null) {

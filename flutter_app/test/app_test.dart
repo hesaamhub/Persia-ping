@@ -118,14 +118,21 @@ class _FakeApiClient extends ApiClient {
     return tunnelVerified;
   }
 
+  bool directAddressRemembered = false;
+  bool rememberBaselineFails = false;
+
   @override
   Future<bool> verifyTunnelChangedExit() async {
     tunnelProbes += 1;
+    // Without a recorded baseline the real client must never claim success.
+    if (!directAddressRemembered) return false;
     return tunnelVerified && exitChanged;
   }
 
   @override
-  Future<void> rememberDirectExitAddress() async {}
+  Future<void> rememberDirectExitAddress() async {
+    directAddressRemembered = !rememberBaselineFails;
+  }
 
   @override
   Future<SpeedFileDownload> downloadSpeedFile({
@@ -592,6 +599,30 @@ void main() {
     await connecting;
 
     expect(controller.vpnPhase, VpnConnectionPhase.disconnected);
+    expect(fakeNative.disconnectCalls, greaterThan(0));
+  });
+
+  test('No baseline exit address means no "connected" claim', () async {
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final fakeApi = _FakeApiClient(configToReturn: const RemoteAppConfig());
+    // Simulates the probe endpoint being unreachable while the tunnel was down.
+    fakeApi.rememberBaselineFails = true;
+    final controller = AppController(
+      api: fakeApi,
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    await controller.toggleVpnConnection();
+
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
     expect(fakeNative.disconnectCalls, greaterThan(0));
   });
 

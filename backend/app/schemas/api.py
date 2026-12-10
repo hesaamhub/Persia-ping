@@ -63,11 +63,18 @@ class LogoutRequest(BaseModel):
     refresh_token: Optional[str] = Field(default=None, max_length=256)
 
 
+class AuthUserSummary(BaseModel):
+    id: str
+    email: str
+    display_name: Optional[str] = None
+
+
 class AuthTokenResponse(BaseModel):
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
     expires_in_seconds: int
+    user: AuthUserSummary
 
 
 class TrialClaimRequest(BaseModel):
@@ -82,6 +89,8 @@ class CreateOrderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     plan_id: str = Field(min_length=1, max_length=64)
+    discount_code: Optional[str] = Field(default=None, min_length=3, max_length=32)
+    client_order_id: Optional[str] = Field(default=None, min_length=4, max_length=128)
 
 
 class OrderResponse(BaseModel):
@@ -90,11 +99,19 @@ class OrderResponse(BaseModel):
     plan_id: str
     amount_toman: int
     amount_rial: int
+    discount_toman: int = 0
+    bonus_days: int = 0
     currency: str
     status: str
     payment_url: Optional[str]
     expires_at: datetime
     paid_at: Optional[datetime]
+
+
+class BindDeviceResponse(BaseModel):
+    bound: bool = True
+    device_id: str
+    slot_index: int
 
 
 class PlanResponse(BaseModel):
@@ -114,6 +131,9 @@ class DeviceResponse(BaseModel):
     platform: str
     slot_index: Optional[int]
     is_current: bool
+    # False for the device making the request: the API refuses to remove the
+    # current device, and a 409 on the UI side hides a device slot behind a red dot.
+    can_remove: bool = True
     last_seen_at: datetime
 
 
@@ -153,6 +173,7 @@ class AdminLoginRequest(BaseModel):
     username: str = Field(min_length=2, max_length=64)
     password: str = Field(min_length=6, max_length=128)
     totp_code: Optional[str] = Field(default=None, pattern=r"^\d{6}$")
+    backup_code: Optional[str] = Field(default=None, min_length=8, max_length=24)
 
 
 class AdminConfirmTotpRequest(BaseModel):
@@ -185,6 +206,7 @@ class AdminPlanUpdateRequest(BaseModel):
     name_en: Optional[str] = Field(default=None, min_length=2, max_length=120)
     price_toman: Optional[int] = Field(default=None, ge=1000, le=50_000_000)
     duration_days: Optional[int] = Field(default=None, ge=1, le=365)
+    max_devices: Optional[int] = Field(default=None, ge=1, le=5)
     is_active: Optional[bool] = None
 
 
@@ -193,7 +215,8 @@ class AdminTrialSettingsUpdate(BaseModel):
 
     trial_enabled: bool
     trial_days: int = Field(ge=1, le=30)
-    trial_data_gb: int = Field(ge=1, le=100)
+    trial_daily_mb: int = Field(ge=100, le=102400)
+    post_trial_daily_mb: int = Field(ge=10, le=10240)
     show_no_logs_claim: bool = True
 
 
@@ -303,9 +326,7 @@ class AdminRemoteConfigUpdate(BaseModel):
 class AdminSecurityPolicyUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    enforce_admin_2fa: bool = True
-    play_integrity_enforce: bool = True
-    max_devices_per_account: int = Field(default=2, ge=1, le=5)
+    play_integrity_enforce: bool = False
     admin_session_ttl_minutes: int = Field(default=30, ge=5, le=240)
     rate_limit_login_per_5m: int = Field(default=10, ge=3, le=100)
     block_disposable_emails: bool = True
@@ -327,3 +348,27 @@ class AdminOperatorUpdateRequest(BaseModel):
     role: Optional[str] = Field(default=None, pattern=r"^(super_admin|operations|finance|support)$")
     is_active: Optional[bool] = None
     email: Optional[EmailStr] = None
+
+
+class AdminUpdateUserSubscriptionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_devices: Optional[int] = Field(default=None, ge=1, le=5)
+    include_gaming: Optional[bool] = None
+
+
+class AdminManualOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str = Field(min_length=1, max_length=64)
+    plan_id: str = Field(min_length=1, max_length=64)
+    method: str = Field(default="card_to_card", pattern=r"^(card_to_card|bank_transfer|manual|cash)$")
+    note: str = Field(default="", max_length=200)
+
+
+class AdminMarkOrderPaidRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    method: str = Field(default="manual_verify", min_length=2, max_length=40)
+    note: str = Field(default="", max_length=200)
+

@@ -84,7 +84,6 @@ DEFAULT_TRIAL_SETTINGS = {
     "trial_days": 3,
     "trial_daily_mb": 1024,
     "post_trial_daily_mb": 100,
-    "trial_data_gb": 3,
     "trial_group_ids": [1, 6],  # Strictly Global+ (1) and Iran Gateway (6); NEVER Gaming (7)
     "show_no_logs_claim": True,
 }

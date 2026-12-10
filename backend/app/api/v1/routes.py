@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -8,13 +9,15 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse, StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     AuthContext,
     get_client_ip,
     get_current_auth,
+    get_integrity_verifier,
     get_panel_client,
     get_payment_provider,
     get_rate_limiter,
@@ -43,6 +46,7 @@ from app.models import (
     Order,
     PanelAccount,
     Plan,
+    PromoCode,
     RefreshToken,
     Subscription,
     TrialClaim,
@@ -53,6 +57,8 @@ from app.schemas.api import (
     AppConfigResponse,
     AttestNonceResponse,
     AuthTokenResponse,
+    AuthUserSummary,
+    BindDeviceResponse,
     CreateOrderRequest,
     DeviceResponse,
     EmailOtpRequest,
@@ -68,6 +74,7 @@ from app.schemas.api import (
 from app.services.auth_service import (
     AuthError,
     FieldEncryptor,
+    PlayIntegrityVerifier,
     create_access_token,
     send_otp_email,
     verify_google_id_token,
@@ -84,16 +91,24 @@ from app.services.panel_client import PanelClient
 from app.services.payment_provider import PaymentProvider, PaymentProviderError
 from app.services.provisioning import (
     ProvisioningError,
+    bind_device_slot,
     claim_free_trial,
+    count_active_user_devices,
+    ensure_device_capacity_for_login,
     delete_user_account,
     fulfill_paid_order_idempotently,
     get_trial_settings,
     remove_device_slot,
+    resolve_account_device_limit,
+    transition_trial_to_free_allowance,
 )
+from app.services.security_policy import get_security_policy
 from app.services.tetra98_crypto import (
     validate_tetra98_settlement,
     verify_tetra98_webhook_signature,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["v1"])
 
@@ -103,6 +118,29 @@ def _handle_rate_limit(exc: RateLimitExceeded) -> HTTPException:
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         detail="Too many requests. Please try again later.",
         headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+async def _is_email_otp_enabled(db: AsyncSession, settings: Settings) -> bool:
+    remote_row = await db.get(AppSetting, "remote_config")
+    remote = remote_row.value_json if remote_row and isinstance(remote_row.value_json, dict) else {}
+    return bool(remote.get("email_otp_enabled", settings.EMAIL_OTP_ENABLED))
+
+
+def _serialize_order(order: Order) -> OrderResponse:
+    return OrderResponse(
+        id=order.id,
+        order_code=order.order_code,
+        plan_id=order.plan_id,
+        amount_toman=order.amount_toman,
+        amount_rial=order.amount_rial,
+        discount_toman=order.discount_toman,
+        bonus_days=order.bonus_days,
+        currency=order.currency,
+        status=order.status,
+        payment_url=order.payment_url,
+        expires_at=order.expires_at,
+        paid_at=order.paid_at,
     )
 
 
@@ -128,6 +166,23 @@ async def _upsert_device_and_issue_tokens(
     device = await db.scalar(
         select(Device).where(Device.user_id == user.id, Device.device_id_hash == device_hash)
     )
+    if device is None or device.is_revoked:
+        # Frees slots held by devices that have been idle for a day (reinstall/phone
+        # change) and only rejects when every slot is genuinely in active use.
+        try:
+            await ensure_device_capacity_for_login(db=db, user=user, now=now)
+        except ProvisioningError as exc:
+            limit, _ = await resolve_account_device_limit(db, user.id, now=now)
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={
+                    "code": exc.code,
+                    "message": str(exc),
+                    "limit": limit,
+                    "active_devices": await count_active_user_devices(db, user.id),
+                },
+            ) from exc
+
     if device is None:
         device = Device(
             user_id=user.id,
@@ -166,6 +221,7 @@ async def _upsert_device_and_issue_tokens(
         access_token=access_token,
         refresh_token=raw_refresh,
         expires_in_seconds=settings.JWT_ACCESS_TTL_MINUTES * 60,
+        user=AuthUserSummary(id=user.id, email=user.email, display_name=None),
     )
 
 
@@ -175,8 +231,11 @@ async def _check_attestation(
     integrity_token: Optional[str],
     integrity_nonce: Optional[str],
     settings: Settings,
+    enforce: Optional[bool] = None,
+    verifier: Optional[PlayIntegrityVerifier] = None,
 ) -> dict[str, Any]:
-    if settings.PLAY_INTEGRITY_ENFORCE:
+    is_enforced = settings.PLAY_INTEGRITY_ENFORCE if enforce is None else bool(enforce)
+    if is_enforced:
         if not integrity_nonce or not await limiter.consume_nonce(integrity_nonce):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or expired attestation nonce")
     try:
@@ -184,6 +243,8 @@ async def _check_attestation(
             integrity_token=integrity_token,
             expected_nonce=integrity_nonce,
             settings=settings,
+            enforce=is_enforced,
+            verifier=verifier,
         )
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
@@ -270,11 +331,19 @@ async def auth_google(
     request: Request,
     db: AsyncSession = Depends(get_db),
     limiter: RateLimiter = Depends(get_rate_limiter),
+    verifier: Optional[PlayIntegrityVerifier] = Depends(get_integrity_verifier),
     settings: Settings = Depends(get_settings),
 ) -> AuthTokenResponse:
+    sec_policy = await get_security_policy(db, settings)
+    login_limit = max(3, int(sec_policy.get("rate_limit_login_per_5m", 10)))
+
     ip = get_client_ip(request)
+    ip_hash = hash_identifier(ip, settings.HASH_PEPPER)
+    device_hash = hash_identifier(body.device_id, settings.HASH_PEPPER)
     try:
-        await limiter.hit(f"auth_google:{ip}", limit=15, window_seconds=300)
+        # Composite IP+device key avoids penalizing innocent mobile users behind carrier CGNAT
+        await limiter.hit(f"auth_google:{ip_hash}:{device_hash}", limit=login_limit, window_seconds=300)
+        await limiter.hit(f"auth_google_ip:{ip_hash}", limit=max(60, login_limit * 6), window_seconds=300)
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
 
@@ -283,6 +352,8 @@ async def auth_google(
         integrity_token=body.integrity_token,
         integrity_nonce=body.integrity_nonce,
         settings=settings,
+        enforce=bool(sec_policy.get("play_integrity_enforce", settings.PLAY_INTEGRITY_ENFORCE)),
+        verifier=verifier,
     )
 
     try:
@@ -291,7 +362,7 @@ async def auth_google(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
 
     email = g_info["email"]
-    if is_disposable_email(email):
+    if bool(sec_policy.get("block_disposable_emails", True)) and is_disposable_email(email):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email domain is not allowed")
 
     user = await db.scalar(select(User).where(User.email == email))
@@ -325,8 +396,18 @@ async def auth_email_request(
     limiter: RateLimiter = Depends(get_rate_limiter),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    if not await _is_email_otp_enabled(db, settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "EMAIL_OTP_DISABLED",
+                "message": "Email OTP sign-in is currently disabled. Please sign in with Google.",
+            },
+        )
+
+    sec_policy = await get_security_policy(db, settings)
     email = normalize_email(str(body.email))
-    if is_disposable_email(email):
+    if bool(sec_policy.get("block_disposable_emails", True)) and is_disposable_email(email):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Disposable email addresses are not allowed")
 
     ip = get_client_ip(request)
@@ -335,10 +416,10 @@ async def auth_email_request(
     device_hash = hash_identifier(body.device_id, settings.HASH_PEPPER)
 
     try:
-        # Enforce resend cooldown (1 / 60s per email) + per-IP / per-email / per-device limits
+        # Enforce resend cooldown (1 / 60s per email) + composite IP+email / per-device limits (CGNAT-safe)
         await limiter.hit(f"otp_cd:{email_hash}", limit=1, window_seconds=60)
         await limiter.hit(f"otp_email:{email_hash}", limit=5, window_seconds=3600)
-        await limiter.hit(f"otp_ip:{ip_hash}", limit=10, window_seconds=3600)
+        await limiter.hit(f"otp_ip_dev:{ip_hash}:{device_hash}", limit=10, window_seconds=3600)
         await limiter.hit(f"otp_dev:{device_hash}", limit=8, window_seconds=3600)
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
@@ -367,12 +448,27 @@ async def auth_email_verify(
     request: Request,
     db: AsyncSession = Depends(get_db),
     limiter: RateLimiter = Depends(get_rate_limiter),
+    verifier: Optional[PlayIntegrityVerifier] = Depends(get_integrity_verifier),
     settings: Settings = Depends(get_settings),
 ) -> AuthTokenResponse:
+    if not await _is_email_otp_enabled(db, settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "EMAIL_OTP_DISABLED",
+                "message": "Email OTP sign-in is currently disabled. Please sign in with Google.",
+            },
+        )
+
+    sec_policy = await get_security_policy(db, settings)
+    login_limit = max(3, int(sec_policy.get("rate_limit_login_per_5m", 10)))
+
     email = normalize_email(str(body.email))
     ip = get_client_ip(request)
+    ip_hash = hash_identifier(ip, settings.HASH_PEPPER)
+    email_hash = hash_identifier(email, settings.HASH_PEPPER)
     try:
-        await limiter.hit(f"otp_verify:{ip}", limit=20, window_seconds=600)
+        await limiter.hit(f"otp_verify:{ip_hash}:{email_hash}", limit=login_limit, window_seconds=300)
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
 
@@ -381,6 +477,8 @@ async def auth_email_verify(
         integrity_token=body.integrity_token,
         integrity_nonce=body.integrity_nonce,
         settings=settings,
+        enforce=bool(sec_policy.get("play_integrity_enforce", settings.PLAY_INTEGRITY_ENFORCE)),
+        verifier=verifier,
     )
 
     now = datetime.now(timezone.utc)
@@ -509,6 +607,7 @@ async def auth_refresh(
         access_token=access_token,
         refresh_token=new_raw_refresh,
         expires_in_seconds=settings.JWT_ACCESS_TTL_MINUTES * 60,
+        user=AuthUserSummary(id=user.id, email=user.email, display_name=None),
     )
 
 
@@ -558,20 +657,33 @@ async def get_me(
     settings: Settings = Depends(get_settings),
 ) -> MeResponse:
     now = datetime.now(timezone.utc)
+    trial_cfg = await get_trial_settings(db, settings)
     sub = await db.scalar(
         select(Subscription)
         .where(Subscription.user_id == auth.user.id, Subscription.status == "active")
         .order_by(Subscription.expires_at.desc())
     )
 
+    # If a Phase-1 trial passed expires_at before the background sweeper ran,
+    # move active non-blocked users seamlessly onto the Phase-2 free allowance.
+    if sub and sub.kind == "trial" and sub.expires_at <= now and auth.user.status == "active":
+        await transition_trial_to_free_allowance(
+            db=db,
+            sub=sub,
+            user=auth.user,
+            panel_client=panel_client,
+            settings=settings,
+            now=now,
+        )
+        await db.commit()
+        await db.refresh(sub)
+
     sub_payload: Optional[dict[str, Any]] = None
-    max_devices = 0
     if sub and sub.expires_at > now:
-        max_devices = sub.max_devices
         days_left = max(0, int((sub.expires_at - now).total_seconds() // 86400))
         used_traffic_bytes = 0
-        # Best-effort live traffic usage for trial accounts (without exposing panel username or URL)
-        if sub.kind == "trial":
+        # Best-effort live traffic usage for trial/free accounts (without exposing panel username or URL)
+        if sub.kind in ("trial", "free"):
             acc = await db.scalar(
                 select(PanelAccount).where(
                     PanelAccount.user_id == auth.user.id,
@@ -587,18 +699,41 @@ async def get_me(
                     pass
 
         plan = await db.get(Plan, sub.plan_id) if sub.plan_id else None
+        if sub.kind == "free":
+            plan_name_fa = "سهمیه رایگان روزانه"
+            plan_name_en = "Free Daily Allowance"
+            trial_phase: Optional[str] = "post_trial"
+            daily_limit_mb: Optional[int] = int(trial_cfg["post_trial_daily_mb"])
+        elif sub.kind == "trial":
+            plan_name_fa = "آزمایشی رایگان"
+            plan_name_en = "Free Trial"
+            trial_phase = "trial"
+            daily_limit_mb = int(trial_cfg["trial_daily_mb"])
+        else:
+            plan_name_fa = plan.name_fa if plan else "اشتراک ویژه"
+            plan_name_en = plan.name_en if plan else "Pro Subscription"
+            trial_phase = None
+            daily_limit_mb = None
+
         sub_payload = {
             "kind": sub.kind,
             "status": sub.status,
-            "plan_name_fa": plan.name_fa if plan else "آزمایشی رایگان",
-            "plan_name_en": plan.name_en if plan else "Free Trial",
+            "trial_phase": trial_phase,
+            "plan_name_fa": plan_name_fa,
+            "plan_name_en": plan_name_en,
             "days_left": days_left,
             "expires_at": sub.expires_at.isoformat(),
             "is_unlimited": sub.data_limit_bytes is None,
             "data_limit_bytes": sub.data_limit_bytes,
+            "traffic_resets_daily": sub.kind in ("trial", "free"),
+            "daily_limit_mb": daily_limit_mb,
+            "trial_days": int(trial_cfg["trial_days"]) if sub.kind in ("trial", "free") else None,
+            "trial_daily_mb": int(trial_cfg["trial_daily_mb"]) if sub.kind in ("trial", "free") else None,
+            "post_trial_daily_mb": int(trial_cfg["post_trial_daily_mb"]) if sub.kind in ("trial", "free") else None,
             "used_traffic_bytes": used_traffic_bytes,
             "max_devices": sub.max_devices,
-            "has_gaming": 7 in (sub.group_ids or []),
+            "group_ids": list(sub.group_ids or []),
+            "has_gaming": 7 in (sub.group_ids or []) and sub.kind == "paid",
         }
 
     email_hash = hash_identifier(auth.user.email, settings.HASH_PEPPER)
@@ -607,22 +742,15 @@ async def get_me(
             (TrialClaim.email_hash == email_hash) | (TrialClaim.device_id_hash == auth.device.device_id_hash)
         )
     )
-    trial_cfg = await get_trial_settings(db, settings)
     trial_eligible = (
         bool(trial_cfg.get("trial_enabled", True))
         and prior_claim is None
         and sub_payload is None
     )
 
-    active_devices = (
-        await db.scalars(
-            select(Device).where(
-                Device.user_id == auth.user.id,
-                Device.is_revoked.is_(False),
-                Device.slot_index.is_not(None),
-            )
-        )
-    ).all()
+    # Use the same single source of truth as login & slot binding
+    max_devices, _ = await resolve_account_device_limit(db, auth.user.id, now=now)
+    devices_used = await count_active_user_devices(db, auth.user.id)
 
     support_row = await db.get(AppSetting, "support")
     support_url = (
@@ -638,7 +766,7 @@ async def get_me(
         email=auth.user.email,
         subscription=sub_payload,
         trial_eligible=trial_eligible,
-        devices_used=len(active_devices),
+        devices_used=devices_used,
         max_devices=max_devices,
         show_no_logs_claim=bool(trial_cfg.get("show_no_logs_claim", settings.SHOW_NO_LOGS_CLAIM)),
         support_handle=settings.SUPPORT_HANDLE,
@@ -665,10 +793,41 @@ async def list_devices(
             platform=d.platform,
             slot_index=d.slot_index,
             is_current=(d.id == auth.device.id),
+            can_remove=(d.id != auth.device.id),
             last_seen_at=d.last_seen_at,
         )
         for d in rows
     ]
+
+
+@router.post("/devices/bind", response_model=BindDeviceResponse)
+async def bind_device(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> BindDeviceResponse:
+    """Explicitly and idempotently bind the current device to an available subscription slot."""
+    try:
+        panel_acc = await bind_device_slot(
+            db=db,
+            user=auth.user,
+            device=auth.device,
+            panel_client=panel_client,
+            settings=settings,
+        )
+    except ProvisioningError as exc:
+        detail: dict[str, Any] = {"code": exc.code, "message": str(exc)}
+        headers: Optional[dict[str, str]] = None
+        if exc.retry_after_seconds is not None:
+            detail["retry_after_seconds"] = exc.retry_after_seconds
+            headers = {"Retry-After": str(exc.retry_after_seconds)}
+        raise HTTPException(status_code=exc.status_code, detail=detail, headers=headers)
+    return BindDeviceResponse(
+        bound=True,
+        device_id=auth.device.id,
+        slot_index=panel_acc.slot_index,
+    )
 
 
 @router.delete("/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
@@ -678,10 +837,21 @@ async def delete_device(
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
 ) -> Response:
+    if device_id == auth.device.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "CURRENT_DEVICE_NOT_REMOVABLE",
+                "message": "You cannot remove the device you are currently signed in on. Sign out or delete your account instead.",
+            },
+        )
     try:
         await remove_device_slot(db=db, user=auth.user, target_device_id=device_id, panel_client=panel_client)
     except ProvisioningError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message if hasattr(exc, "message") else str(exc))
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": str(exc)},
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -720,8 +890,8 @@ async def get_servers(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Active subscription required")
 
     allowed_groups = {int(g) for g in (sub.group_ids or [])}
-    if sub.kind == "trial":
-        # Defense-in-depth: trial NEVER gets Gaming group 7
+    if sub.kind in ("trial", "free"):
+        # Defense-in-depth: trial and post-trial free allowance NEVER get Gaming group 7
         allowed_groups.discard(7)
 
     # Load DB category rules
@@ -744,19 +914,19 @@ async def get_servers(
         for r in db_rules
     ]
 
-    # Fetch probe mapping (tag -> group_id metadata ONLY; never handed to users as credentials!)
+    # Fetch probe mapping from cache (tag -> group_id metadata ONLY; never handed to users as credentials!)
     probe_servers: list[RawProbeServer] = []
     stale = False
     updated_at: Optional[str] = None
     try:
-        probe_servers, stale, updated_at = await panel_client.refresh_probe_catalog()
+        probe_servers, stale, updated_at = await panel_client.get_cached_probe_catalog()
     except Exception:
         stale = True
     tag_to_group: dict[str, int] = {
         str(p.raw_entry.get("tag", "")): p.group_id for p in probe_servers
     }
 
-    # Fetch user's bound device slot subscription to embed real user credentials
+    # Strictly read-only: require the device to have an explicitly bound slot (via POST /v1/devices/bind)
     panel_acc = await db.scalar(
         select(PanelAccount).where(
             PanelAccount.user_id == auth.user.id,
@@ -765,32 +935,9 @@ async def get_servers(
         )
     )
     if panel_acc is None:
-        # Auto-bind an unbound slot if available and not in 24h cooldown
-        unbound = await db.scalar(
-            select(PanelAccount)
-            .where(
-                PanelAccount.user_id == auth.user.id,
-                PanelAccount.device_id.is_(None),
-                PanelAccount.status == "active",
-            )
-            .order_by(PanelAccount.slot_index.asc())
-        )
-        if unbound:
-            if unbound.last_rebound_at and (now - unbound.last_rebound_at) < timedelta(hours=24):
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Device slot can only be re-bound once every 24 hours",
-                )
-            unbound.device_id = auth.device.id
-            auth.device.slot_index = unbound.slot_index
-            auth.device.slot_bound_at = now
-            await db.commit()
-            panel_acc = unbound
-
-    if panel_acc is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="No active device slot available. Remove an existing device to free a slot.",
+            detail="Device is not bound to an active slot. Call POST /v1/devices/bind first.",
         )
 
     if not panel_acc.encrypted_sub_url:
@@ -818,12 +965,6 @@ async def get_servers(
             detail="Server configuration is temporarily unavailable. Please retry shortly.",
         )
 
-    if not raw_user_servers:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="No active servers are currently available for your account.",
-        )
-
     catalog = normalize_server_catalog(
         raw_servers=raw_user_servers,
         rules=rule_specs or None,
@@ -831,6 +972,10 @@ async def get_servers(
         stale=stale,
         updated_at=updated_at or now.isoformat(),
     )
+    if not raw_user_servers:
+        catalog["reason"] = "NO_SERVERS_AVAILABLE"
+    elif not catalog.get("servers"):
+        catalog["reason"] = "NO_SERVERS_FOR_PLAN"
 
     etag = compute_catalog_etag(catalog)
     response.headers["ETag"] = etag
@@ -841,6 +986,127 @@ async def get_servers(
     return catalog
 
 
+@router.get("/servers/diagnostics")
+async def servers_diagnostics(
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """
+    Operator-facing view of what /v1/servers actually produces for the signed-in
+    device: how many entries upstream returned, which sing-box types they use and
+    why they were dropped. Never returns credentials (addresses are redacted).
+    """
+    now = datetime.now(timezone.utc)
+    sub = await db.scalar(
+        select(Subscription)
+        .where(
+            Subscription.user_id == auth.user.id,
+            Subscription.status == "active",
+            Subscription.expires_at > now,
+        )
+        .order_by(Subscription.expires_at.desc())
+    )
+    panel_acc = await db.scalar(
+        select(PanelAccount).where(
+            PanelAccount.user_id == auth.user.id,
+            PanelAccount.device_id == auth.device.id,
+            PanelAccount.status == "active",
+        )
+    )
+
+    report: dict[str, Any] = {
+        "subscription": {
+            "present": sub is not None,
+            "kind": getattr(sub, "kind", None),
+            "group_ids": list(getattr(sub, "group_ids", []) or []),
+        },
+        "panel_account": {
+            "present": panel_acc is not None,
+            "has_sub_url": bool(panel_acc and panel_acc.encrypted_sub_url),
+        },
+        "upstream": {},
+        "catalog": {},
+        "problems": [],
+    }
+
+    probe_servers, stale, _updated = [], True, None
+    try:
+        probe_servers, stale, _updated = await panel_client.get_cached_probe_catalog()
+    except Exception as exc:  # pragma: no cover - network dependent
+        report["problems"].append(f"probe catalog failed: {type(exc).__name__}")
+
+    tag_to_group = {str(p.raw_entry.get("tag", "")): p.group_id for p in probe_servers}
+    report["upstream"]["probe_tags"] = len(tag_to_group)
+    report["upstream"]["stale"] = stale
+
+    raw_entries: list[tuple[str, str, dict[str, Any]]] = []
+    if panel_acc and panel_acc.encrypted_sub_url:
+        encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
+        try:
+            sub_url = encryptor.decrypt(panel_acc.encrypted_sub_url)
+            user_singbox = await panel_client.fetch_singbox_subscription(
+                sub_url, cache_key=f"user_{panel_acc.id}"
+            )
+            raw_entries = [
+                (section, str(entry.get("tag", "")), entry)
+                for section, entry in extract_proxy_entries(user_singbox)
+            ]
+        except Exception as exc:
+            report["problems"].append(f"subscription fetch failed: {type(exc).__name__}")
+
+    type_counts: dict[str, int] = {}
+    unmatched_tags: list[str] = []
+    supported = 0
+    for section, tag, entry in raw_entries:
+        ptype = str(entry.get("type", "")).lower().strip()
+        type_counts[ptype or "<missing>"] = type_counts.get(ptype or "<missing>", 0) + 1
+        if ptype in {"vless", "shadowsocks", "wireguard"}:
+            supported += 1
+        if tag not in tag_to_group:
+            unmatched_tags.append(tag)
+
+    report["upstream"]["entries"] = len(raw_entries)
+    report["upstream"]["types"] = type_counts
+    report["upstream"]["supported_entries"] = supported
+    report["upstream"]["tags_missing_from_probe_group"] = unmatched_tags[:10]
+
+    if not sub:
+        report["problems"].append("no active subscription for this user")
+    if not panel_acc:
+        report["problems"].append("this device has no bound panel account (call POST /v1/devices/bind)")
+    if raw_entries and supported == 0:
+        report["problems"].append(
+            f"none of the {len(raw_entries)} subscription entries use a supported proxy type "
+            f"(got {sorted(type_counts)})"
+        )
+    if unmatched_tags:
+        report["problems"].append(
+            f"{len(unmatched_tags)} tag(s) are absent from the probe catalog, so they map to group 1"
+        )
+
+    return report
+
+
+@router.get("/connectivity/probe", include_in_schema=False)
+async def connectivity_probe(request: Request) -> Response:
+    """
+    Response the Android app uses to prove the tunnel actually carries traffic.
+
+    The body carries the exit address the request arrived from. The app compares it
+    with the address it saw before connecting: same address means the traffic never
+    left through the proxy, which is exactly the "green but nothing works" case.
+    Only the peer IP is touched; nothing about the caller is stored.
+    """
+    exit_ip = get_client_ip(request)
+    return Response(
+        content=b"pong " + exit_ip.encode("utf-8", "ignore"),
+        media_type="text/plain",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
 # -------------------- Trial & Plans --------------------
 
 @router.post("/trial/claim", status_code=status.HTTP_201_CREATED)
@@ -849,14 +1115,18 @@ async def claim_trial(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
     limiter: RateLimiter = Depends(get_rate_limiter),
+    verifier: Optional[PlayIntegrityVerifier] = Depends(get_integrity_verifier),
     panel_client: PanelClient = Depends(get_panel_client),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    sec_policy = await get_security_policy(db, settings)
     await _check_attestation(
         limiter=limiter,
         integrity_token=body.integrity_token,
         integrity_nonce=body.integrity_nonce,
         settings=settings,
+        enforce=bool(sec_policy.get("play_integrity_enforce", settings.PLAY_INTEGRITY_ENFORCE)),
+        verifier=verifier,
     )
 
     try:
@@ -868,13 +1138,24 @@ async def claim_trial(
             settings=settings,
         )
     except ProvisioningError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": str(exc)},
+        )
 
+    trial_cfg = await get_trial_settings(db, settings)
     return {
         "claimed": True,
         "kind": sub.kind,
+        "trial_phase": "trial",
         "expires_at": sub.expires_at.isoformat(),
         "data_limit_bytes": sub.data_limit_bytes,
+        "traffic_resets_daily": True,
+        "trial_days": int(trial_cfg["trial_days"]),
+        "trial_daily_mb": int(trial_cfg["trial_daily_mb"]),
+        "post_trial_daily_mb": int(trial_cfg["post_trial_daily_mb"]),
+        "daily_limit_mb": int(trial_cfg["trial_daily_mb"]),
+        "group_ids": list(sub.group_ids or []),
         "max_devices": sub.max_devices,
         "has_gaming": 7 in (sub.group_ids or []),
     }
@@ -909,6 +1190,7 @@ async def list_plans(
 @router.post("/orders", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
 async def create_order(
     body: CreateOrderRequest,
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
     limiter: RateLimiter = Depends(get_rate_limiter),
@@ -920,6 +1202,13 @@ async def create_order(
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
 
+    raw_idem_key = (idempotency_key_header or body.client_order_id or "").strip() or None
+    if raw_idem_key is not None and len(raw_idem_key) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_IDEMPOTENCY_KEY", "message": "Idempotency key must be <= 128 characters"},
+        )
+
     plan = await db.scalar(
         select(Plan).where((Plan.id == body.plan_id) | (Plan.code == body.plan_id), Plan.is_active.is_(True))
     )
@@ -927,12 +1216,87 @@ async def create_order(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
 
     now = datetime.now(timezone.utc)
+
+    # Idempotent replay for the same (user, idempotency_key) within 30 minutes (or already paid)
+    if raw_idem_key is not None:
+        existing_idem = await db.scalar(
+            select(Order).where(
+                Order.user_id == auth.user.id,
+                Order.idempotency_key == raw_idem_key,
+            )
+        )
+        if existing_idem is not None:
+            if (
+                existing_idem.status == "paid"
+                or existing_idem.expires_at > now
+                or existing_idem.created_at >= (now - timedelta(minutes=30))
+            ):
+                return _serialize_order(existing_idem)
+
+    # Refuse duplicate concurrent unexpired pending order for the same (user, plan)
+    existing_pending = await db.scalar(
+        select(Order)
+        .where(
+            Order.user_id == auth.user.id,
+            Order.plan_id == plan.id,
+            Order.status == "pending",
+            Order.expires_at > now,
+        )
+        .order_by(Order.created_at.desc())
+    )
+    if existing_pending is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "PENDING_ORDER_EXISTS",
+                "message": "An active pending order already exists for this plan. Complete or wait for it to expire.",
+                "order_id": existing_pending.id,
+                "order_code": existing_pending.order_code,
+            },
+        )
+
     order_code = generate_order_code()
-    amount_toman = int(plan.price_toman)
+    base_amount_toman = int(plan.price_toman)
+    discount_toman = 0
+    bonus_days = 0
+    promo_code_id: Optional[str] = None
+
+    if body.discount_code:
+        normalized_code = body.discount_code.strip().upper()
+        promo = await db.scalar(select(PromoCode).where(PromoCode.code == normalized_code))
+        if not promo or not promo.is_active:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive promo code")
+        if promo.expires_at is not None and promo.expires_at <= now:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Promo code has expired")
+
+        # Atomic usage increment prevents oversubscription under concurrent checkouts
+        claim_promo = await db.execute(
+            update(PromoCode)
+            .where(
+                PromoCode.id == promo.id,
+                PromoCode.is_active.is_(True),
+                PromoCode.used_count < PromoCode.max_uses,
+            )
+            .values(used_count=PromoCode.used_count + 1)
+        )
+        if (claim_promo.rowcount or 0) != 1:
+            await db.rollback()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Promo code usage limit reached")
+
+        promo_code_id = promo.id
+        if promo.kind == "percent":
+            pct = max(1, min(90, int(promo.value)))
+            discount_toman = (base_amount_toman * pct) // 100
+        elif promo.kind == "bonus_days":
+            bonus_days = max(1, min(90, int(promo.value)))
+
+    amount_toman = max(1000, base_amount_toman - discount_toman)
     amount_rial = amount_toman * 10  # Tetra98 v1 requires IRR (Rials)
 
-    callback_url = f"https://{settings.API_DOMAIN}/v1/payments/callback"
-    webhook_url = f"https://{settings.API_DOMAIN}/v1/payments/webhook"
+    # PAYMENT_BASE_URL exists because Tetra98 only accepts a callback/webhook host
+    # that matches the gateway's registered website (422 INVALID_CALLBACK).
+    callback_url = f"{settings.payment_public_base_url}/v1/payments/callback"
+    webhook_url = f"{settings.payment_public_base_url}/v1/payments/webhook"
 
     try:
         gw = await payment_provider.create_payment(
@@ -944,6 +1308,16 @@ async def create_order(
             customer_email=auth.user.email,
         )
     except PaymentProviderError as exc:
+        await db.rollback()
+        # The client only needs a stable code; the operator needs the gateway's
+        # own message (bad key, sandbox/production mix-up, rejected amount ...).
+        # The log filter redacts anything shaped like `key=value`, so build the
+        # message as plain prose instead of using %-style logging arguments.
+        safe_detail = str(exc).replace("=", " ")[:200]
+        logger.warning(
+            f"Payment gateway rejected order {order_code}"
+            f" (gateway code {exc.code}, status {exc.status_code}): {safe_detail}"
+        )
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Gateway error: {exc.code}")
 
     expires_at = now + timedelta(minutes=30)
@@ -957,8 +1331,12 @@ async def create_order(
         order_code=order_code,
         user_id=auth.user.id,
         plan_id=plan.id,
+        idempotency_key=raw_idem_key,
         amount_toman=amount_toman,
         amount_rial=amount_rial,
+        promo_code_id=promo_code_id,
+        discount_toman=discount_toman,
+        bonus_days=bonus_days,
         currency="IRR",
         status="pending",
         gateway_provider="tetra98",
@@ -967,21 +1345,26 @@ async def create_order(
         expires_at=expires_at,
     )
     db.add(order)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        if raw_idem_key is not None:
+            raced = await db.scalar(
+                select(Order).where(
+                    Order.user_id == auth.user.id,
+                    Order.idempotency_key == raw_idem_key,
+                )
+            )
+            if raced is not None:
+                return _serialize_order(raced)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "ORDER_CONFLICT", "message": "Duplicate order request detected. Please retry."},
+        )
     await db.refresh(order)
 
-    return OrderResponse(
-        id=order.id,
-        order_code=order.order_code,
-        plan_id=order.plan_id,
-        amount_toman=order.amount_toman,
-        amount_rial=order.amount_rial,
-        currency=order.currency,
-        status=order.status,
-        payment_url=order.payment_url,
-        expires_at=order.expires_at,
-        paid_at=order.paid_at,
-    )
+    return _serialize_order(order)
 
 
 @router.get("/orders/{order_id}", response_model=OrderResponse)
@@ -1041,6 +1424,8 @@ async def get_order_status(
         plan_id=order.plan_id,
         amount_toman=order.amount_toman,
         amount_rial=order.amount_rial,
+        discount_toman=order.discount_toman,
+        bonus_days=order.bonus_days,
         currency=order.currency,
         status=order.status,
         payment_url=order.payment_url,
@@ -1222,7 +1607,6 @@ async def speed_test_file(
 @router.get("/health")
 async def health_check(
     db: AsyncSession = Depends(get_db),
-    panel_client: PanelClient = Depends(get_panel_client),
 ) -> dict[str, Any]:
     db_ok = False
     try:
@@ -1234,5 +1618,4 @@ async def health_check(
     return {
         "status": "ok" if db_ok else "degraded",
         "database": "ok" if db_ok else "error",
-        "upstream_circuit": panel_client.circuit_state,
     }

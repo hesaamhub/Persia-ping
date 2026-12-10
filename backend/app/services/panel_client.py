@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -26,7 +27,7 @@ class PanelClient:
     - Never calls GET /api/hosts (403 for reseller key).
     - Inspects GET /openapi.json to verify optional endpoints and unlimited data_limit behavior.
     - Uses GET {subscription_url}/sing_box (underscore, never hyphen).
-    - Wraps calls with timeouts, exponential backoff retries, circuit breaker, and 60s cache.
+    - Wraps calls with timeouts, exponential backoff retries, circuit breaker, and TTL caches.
     """
 
     PROBE_GROUP_MAP = (1, 6, 7)
@@ -41,9 +42,14 @@ class PanelClient:
         )
         self._spec_cache: Optional[dict[str, Any]] = None
         self._unlimited_uses_zero: bool = True  # Verified dynamically via openapi.json
+        self._reset_strategy_field: Optional[str] = None
+        self._reset_strategy_daily_value: Optional[str] = None
+        self._reset_strategy_none_value: Optional[str] = None
         self._last_good_probe_servers: list[RawProbeServer] = []
         self._last_good_probe_at: Optional[str] = None
+        self._last_good_probe_mono: float = 0.0
         self._mem_sub_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._mem_user_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
 
     @property
     def circuit_state(self) -> str:
@@ -111,10 +117,85 @@ class PanelClient:
 
         raise PanelClientError("Upstream panel unavailable") from last_exc
 
+    @staticmethod
+    def _collect_schema_enums(
+        schema: Any,
+        schemas: dict[str, Any],
+        seen: Optional[set[str]] = None,
+    ) -> list[str]:
+        if not isinstance(schema, dict):
+            return []
+        visited = seen if seen is not None else set()
+        values: list[str] = []
+
+        ref = schema.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+            target_name = ref.rsplit("/", 1)[-1]
+            if target_name not in visited:
+                visited.add(target_name)
+                values.extend(PanelClient._collect_schema_enums(schemas.get(target_name), schemas, visited))
+
+        raw_enum = schema.get("enum")
+        if isinstance(raw_enum, list):
+            for item in raw_enum:
+                if isinstance(item, str):
+                    values.append(item)
+
+        for key in ("anyOf", "allOf", "oneOf"):
+            nested = schema.get(key)
+            if isinstance(nested, list):
+                for item in nested:
+                    values.extend(PanelClient._collect_schema_enums(item, schemas, visited))
+
+        return values
+
+    @staticmethod
+    def _detect_reset_strategy(
+        schemas: dict[str, Any],
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        candidate_fields = ("data_limit_reset_strategy", "reset_strategy", "data_limit_reset")
+        for schema_name in ("UserCreate", "UserModify"):
+            props = schemas.get(schema_name, {}).get("properties", {})
+            if not isinstance(props, dict):
+                continue
+            for field_name in candidate_fields:
+                if field_name not in props:
+                    continue
+                field_schema = props[field_name]
+                enum_values = PanelClient._collect_schema_enums(field_schema, schemas)
+                lower_map = {val.lower(): val for val in enum_values}
+                daily_val: Optional[str] = None
+                none_val: Optional[str] = None
+                for candidate in ("day", "daily"):
+                    if candidate in lower_map:
+                        daily_val = lower_map[candidate]
+                        break
+                for candidate in ("no_reset", "none", "never"):
+                    if candidate in lower_map:
+                        none_val = lower_map[candidate]
+                        break
+                if not enum_values:
+                    # Plain string property without explicit enum in OpenAPI schema
+                    daily_val = "day"
+                    none_val = "no_reset"
+                return field_name, daily_val, none_val
+        return None, None, None
+
+    def _apply_reset_strategy(self, payload: dict[str, Any], *, reset_daily: bool) -> None:
+        if reset_daily:
+            if not self._reset_strategy_field or not self._reset_strategy_daily_value:
+                raise PanelClientError(
+                    "Upstream panel OpenAPI spec does not expose a daily traffic reset strategy field; "
+                    "refusing to provision a daily-reset quota silently"
+                )
+            payload[self._reset_strategy_field] = self._reset_strategy_daily_value
+        elif self._reset_strategy_field and self._reset_strategy_none_value:
+            payload[self._reset_strategy_field] = self._reset_strategy_none_value
+
     async def verify_openapi_spec(self) -> dict[str, Any]:
         """
-        Inspect GET {PANEL_BASE_URL}/openapi.json before calling modify/revoke endpoints.
-        Confirms exact paths, HTTP methods, and unlimited data_limit representation.
+        Inspect GET {PANEL_BASE_URL}/openapi.json before calling create/modify/revoke endpoints.
+        Confirms exact paths, HTTP methods, unlimited data_limit representation, and daily reset strategy support.
         """
         if self._spec_cache is not None:
             return self._spec_cache
@@ -131,11 +212,21 @@ class PanelClient:
         accepts_null = any(item.get("type") == "null" for item in any_of if isinstance(item, dict))
         self._unlimited_uses_zero = not accepts_null
 
+        # Inspect daily traffic reset strategy field and enum values
+        field_name, daily_val, none_val = self._detect_reset_strategy(schemas)
+        self._reset_strategy_field = field_name
+        self._reset_strategy_daily_value = daily_val
+        self._reset_strategy_none_value = none_val
+
         summary = {
             "has_put_user": "put" in paths.get("/api/user/{username}", {}),
             "has_revoke_sub": "post" in paths.get("/api/user/{username}/revoke_sub", {}),
             "has_groups_simple": "get" in paths.get("/api/groups/simple", {}),
             "unlimited_uses_zero": self._unlimited_uses_zero,
+            "supports_daily_reset": bool(field_name and daily_val),
+            "reset_strategy_field": field_name,
+            "reset_strategy_daily_value": daily_val,
+            "reset_strategy_none_value": none_val,
         }
         self._spec_cache = summary
         return summary
@@ -144,6 +235,14 @@ class PanelClient:
         if data_limit_bytes is None:
             return 0 if self._unlimited_uses_zero else None
         return int(data_limit_bytes)
+
+    async def _invalidate_user_cache(self, username: str) -> None:
+        self._mem_user_cache.pop(username, None)
+        if self._redis is not None:
+            try:
+                await self._redis.delete(f"pp:panel_user:{username}")
+            except Exception:
+                pass
 
     async def get_system_status(self) -> dict[str, Any]:
         resp = await self._request("GET", "/api/system")
@@ -155,12 +254,34 @@ class PanelClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def get_user(self, username: str) -> Optional[dict[str, Any]]:
+    async def get_user(self, username: str, *, use_cache: bool = True) -> Optional[dict[str, Any]]:
+        ttl = max(10, self._settings.PANEL_SUB_CACHE_SECONDS)
+        redis_key = f"pp:panel_user:{username}"
+
+        if use_cache:
+            if self._redis is not None:
+                cached = await self._redis.get(redis_key)
+                if cached is not None:
+                    return None if cached == "__NONE__" else json.loads(cached)
+            else:
+                now = time.monotonic()
+                mem = self._mem_user_cache.get(username)
+                if mem and mem[0] > now:
+                    return mem[1]
+
         resp = await self._request("GET", f"/api/user/{username}")
         if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return resp.json()
+            result: Optional[dict[str, Any]] = None
+        else:
+            resp.raise_for_status()
+            result = resp.json()
+
+        if use_cache:
+            if self._redis is not None:
+                await self._redis.setex(redis_key, ttl, "__NONE__" if result is None else json.dumps(result))
+            else:
+                self._mem_user_cache[username] = (time.monotonic() + ttl, result)
+        return result
 
     async def create_user(
         self,
@@ -169,7 +290,9 @@ class PanelClient:
         data_limit_bytes: Optional[int],
         expire: datetime,
         group_ids: list[int],
+        reset_daily: bool = False,
     ) -> dict[str, Any]:
+        await self.verify_openapi_spec()
         payload: dict[str, Any] = {
             "username": username,
             "status": "active",
@@ -177,9 +300,12 @@ class PanelClient:
             "expire": expire.astimezone(timezone.utc).isoformat(),
             "group_ids": [int(g) for g in group_ids],
         }
+        self._apply_reset_strategy(payload, reset_daily=reset_daily)
         resp = await self._request("POST", "/api/user", json_body=payload)
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        await self._invalidate_user_cache(username)
+        return data
 
     async def modify_user(
         self,
@@ -189,6 +315,7 @@ class PanelClient:
         expire: datetime,
         group_ids: list[int],
         status: str = "active",
+        reset_daily: bool = False,
     ) -> dict[str, Any]:
         await self.verify_openapi_spec()
         payload: dict[str, Any] = {
@@ -197,9 +324,12 @@ class PanelClient:
             "expire": expire.astimezone(timezone.utc).isoformat(),
             "group_ids": [int(g) for g in group_ids],
         }
+        self._apply_reset_strategy(payload, reset_daily=reset_daily)
         resp = await self._request("PUT", f"/api/user/{username}", json_body=payload)
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        await self._invalidate_user_cache(username)
+        return data
 
     async def revoke_user_subscription(self, username: str) -> dict[str, Any]:
         spec = await self.verify_openapi_spec()
@@ -207,12 +337,15 @@ class PanelClient:
             raise PanelClientError("Panel OpenAPI spec does not expose /api/user/{username}/revoke_sub")
         resp = await self._request("POST", f"/api/user/{username}/revoke_sub")
         resp.raise_for_status()
-        return resp.json()
+        data = resp.json()
+        await self._invalidate_user_cache(username)
+        return data
 
     async def delete_user(self, username: str) -> None:
         resp = await self._request("DELETE", f"/api/user/{username}")
         if resp.status_code not in (200, 204, 404):
             resp.raise_for_status()
+        await self._invalidate_user_cache(username)
 
     async def fetch_singbox_subscription(self, subscription_url: str, cache_key: str) -> dict[str, Any]:
         """
@@ -226,7 +359,7 @@ class PanelClient:
             if cached:
                 return json.loads(cached)
         else:
-            now = asyncio.get_running_loop().time()
+            now = time.monotonic()
             mem = self._mem_sub_cache.get(cache_key)
             if mem and mem[0] > now:
                 return mem[1]
@@ -244,7 +377,7 @@ class PanelClient:
         if self._redis is not None:
             await self._redis.setex(redis_key, ttl, json.dumps(data))
         else:
-            self._mem_sub_cache[cache_key] = (asyncio.get_running_loop().time() + ttl, data)
+            self._mem_sub_cache[cache_key] = (time.monotonic() + ttl, data)
 
         return data
 
@@ -254,6 +387,67 @@ class PanelClient:
             (6, self._settings.PANEL_PROBE_USER_GROUP_6),
             (7, self._settings.PANEL_PROBE_USER_GROUP_7),
         ]
+
+    async def peek_probe_snapshot(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
+        """
+        Return the last known probe catalog from memory or Redis WITHOUT triggering
+        an upstream network refresh. Used by admin overview and catalog views so
+        status pages stay fast and never fabricate server availability.
+        """
+        refresh_ttl = max(30, self._settings.PANEL_PROBE_REFRESH_SECONDS)
+        now_mono = time.monotonic()
+
+        if self._last_good_probe_servers:
+            is_stale = (now_mono - self._last_good_probe_mono) >= refresh_ttl
+            return self._last_good_probe_servers, is_stale, self._last_good_probe_at
+
+        if self._redis is not None:
+            for key, stale_flag in (("pp:catalog:fresh", False), ("pp:catalog:last_good", True)):
+                raw_json = await self._redis.get(key)
+                if raw_json:
+                    parsed = json.loads(raw_json)
+                    restored = [
+                        RawProbeServer(
+                            group_id=item["group_id"],
+                            section=item["section"],
+                            raw_entry=item["raw_entry"],
+                        )
+                        for item in parsed.get("servers", [])
+                    ]
+                    return restored, stale_flag, parsed.get("updated_at")
+
+        return [], True, None
+
+    async def get_cached_probe_catalog(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
+        """
+        Return the cached probe catalog if fresh within PANEL_PROBE_REFRESH_SECONDS.
+        Falls back to refresh_probe_catalog() only on cache miss or expiry so hot
+        GET /v1/servers requests do not fan out to upstream panel endpoints.
+        """
+        refresh_ttl = max(30, self._settings.PANEL_PROBE_REFRESH_SECONDS)
+        now_mono = time.monotonic()
+
+        if self._last_good_probe_servers and (now_mono - self._last_good_probe_mono) < refresh_ttl:
+            return self._last_good_probe_servers, False, self._last_good_probe_at
+
+        if self._redis is not None:
+            fresh = await self._redis.get("pp:catalog:fresh")
+            if fresh:
+                parsed = json.loads(fresh)
+                restored = [
+                    RawProbeServer(
+                        group_id=item["group_id"],
+                        section=item["section"],
+                        raw_entry=item["raw_entry"],
+                    )
+                    for item in parsed.get("servers", [])
+                ]
+                self._last_good_probe_servers = restored
+                self._last_good_probe_at = parsed.get("updated_at")
+                self._last_good_probe_mono = now_mono
+                return restored, False, self._last_good_probe_at
+
+        return await self.refresh_probe_catalog()
 
     async def refresh_probe_catalog(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
         """
@@ -279,15 +473,16 @@ class PanelClient:
                 now_iso = datetime.now(timezone.utc).isoformat()
                 self._last_good_probe_servers = collected
                 self._last_good_probe_at = now_iso
+                self._last_good_probe_mono = time.monotonic()
                 if self._redis is not None:
                     serializable = [
                         {"group_id": s.group_id, "section": s.section, "raw_entry": s.raw_entry}
                         for s in collected
                     ]
-                    await self._redis.set(
-                        "pp:catalog:last_good",
-                        json.dumps({"updated_at": now_iso, "servers": serializable}),
-                    )
+                    payload_json = json.dumps({"updated_at": now_iso, "servers": serializable})
+                    refresh_ttl = max(30, self._settings.PANEL_PROBE_REFRESH_SECONDS)
+                    await self._redis.set("pp:catalog:last_good", payload_json)
+                    await self._redis.setex("pp:catalog:fresh", refresh_ttl, payload_json)
                 return collected, False, now_iso
         except (PanelClientError, CircuitBreakerOpenError, httpx.HTTPError) as exc:
             logger.warning("Probe catalog refresh failed; serving stale fallback (%s)", type(exc).__name__)

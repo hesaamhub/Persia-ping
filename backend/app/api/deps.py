@@ -13,9 +13,10 @@ from app.core.config import IPNetwork, Settings, get_settings
 from app.core.rate_limit import RateLimiter
 from app.db.session import get_db
 from app.models import AdminUser, Device, User
-from app.services.auth_service import AuthError, decode_access_token
+from app.services.auth_service import AuthError, PlayIntegrityVerifier, decode_access_token
 from app.services.panel_client import PanelClient
 from app.services.payment_provider import PaymentProvider
+from app.services.security_policy import enforce_admin_ip_allowlist, get_security_policy
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -36,6 +37,10 @@ def get_panel_client(request: Request) -> PanelClient:
 
 def get_payment_provider(request: Request) -> PaymentProvider:
     return request.app.state.payment_provider
+
+
+def get_integrity_verifier(request: Request) -> Optional[PlayIntegrityVerifier]:
+    return getattr(request.app.state, "integrity_verifier", None)
 
 
 def _parse_ip(raw: Optional[str]) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
@@ -138,10 +143,14 @@ async def get_current_auth(
 
 
 async def get_current_admin(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> AdminUser:
+    policy = await get_security_policy(db, settings)
+    enforce_admin_ip_allowlist(get_client_ip(request), policy)
+
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing admin token")
 

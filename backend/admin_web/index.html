@@ -3,116 +3,207 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Persia Ping Admin Console</title>
+  <title>Persia Ping — Admin Console</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Toast Container -->
-  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+  <!-- Toast Notifications -->
+  <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
   <!-- Login & First-Run 2FA Enrollment View -->
   <main id="loginView" class="auth-shell">
-    <section class="auth-card">
-      <div class="auth-brand">
-        <div class="brand-mark" aria-hidden="true">P</div>
-        <div>
-          <h1>Persia Ping Admin</h1>
-          <p class="muted">Sign in with your operator credentials and authenticator 2FA code.</p>
-        </div>
-      </div>
+    <header class="auth-topbar">
+      <div class="auth-topbar-brand">Persia Ping</div>
+      <button id="loginThemeToggleBtn" type="button" class="pill-btn" aria-label="Toggle color theme">
+        <span class="btn-icon" data-icon="moon" aria-hidden="true"></span>
+        <span class="theme-label">Dark</span>
+      </button>
+    </header>
 
-      <form id="loginForm" class="stack-md">
-        <div class="field">
-          <label for="u">Username</label>
-          <input id="u" type="text" placeholder="admin" autocomplete="username" required />
+    <div class="auth-center">
+      <section class="auth-card" aria-labelledby="loginTitle">
+        <div class="auth-brand">
+          <div class="logo-squircle" aria-hidden="true">
+            <svg viewBox="0 0 40 40" width="26" height="26" fill="none">
+              <defs>
+                <linearGradient id="ppLogoGradLogin" x1="6" y1="6" x2="34" y2="34" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#1465F0" />
+                  <stop offset="100%" stop-color="#2FA0FF" />
+                </linearGradient>
+              </defs>
+              <path d="M9.5 29.5L13.8 11.5H23.2C27.8 11.5 30.8 14.1 30.2 18.4C29.6 22.8 26.2 25.1 21.2 25.1H15.8L14.8 29.5H9.5ZM17.1 20.5H21.1C23.3 20.5 24.6 19.5 24.9 18C25.2 16.5 24.1 15.8 22 15.8H18.2L17.1 20.5Z" fill="url(#ppLogoGradLogin)" />
+            </svg>
+          </div>
+          <div>
+            <h1 id="loginTitle" class="auth-title">Admin <span class="auth-title-muted">Console</span></h1>
+            <p class="auth-subtitle">Isolated subdomain &middot; Mandatory TOTP 2FA</p>
+          </div>
         </div>
-        <div class="field">
-          <label for="p">Password</label>
-          <input id="p" type="password" placeholder="Enter password" autocomplete="current-password" required />
-        </div>
-        <div class="field">
-          <label for="totp">6-digit 2FA Code</label>
-          <input id="totp" type="text" inputmode="numeric" placeholder="Required once 2FA is enrolled" autocomplete="one-time-code" maxlength="6" />
-        </div>
-        <button id="loginSubmitBtn" type="submit" class="btn btn-primary btn-full">Sign In</button>
-      </form>
 
-      <div id="totpSetupBox" class="totp-box hidden">
-        <h2>Enroll 2FA Authenticator</h2>
-        <p class="muted">Add this otpauth URI to your authenticator app (Google Authenticator, Aegis, or 1Password), enter the generated 6-digit code above, then confirm.</p>
-        <code id="totpUri" class="totp-uri"></code>
-        <div class="row-gap">
-          <button id="copyTotpUriBtn" type="button" class="btn btn-secondary">Copy URI</button>
-          <button id="confirmTotpBtn" type="button" class="btn btn-primary flex-1">Confirm &amp; Enable 2FA</button>
-        </div>
-      </div>
+        <form id="loginForm" class="stack-md" novalidate>
+          <div class="field">
+            <label for="u">Username</label>
+            <input id="u" type="text" placeholder="admin" autocomplete="username" required />
+          </div>
+          <div class="field">
+            <label for="p">Password</label>
+            <input id="p" type="password" placeholder="Enter operator password" autocomplete="current-password" required />
+          </div>
+          <div class="field">
+            <label for="totp">6-Digit 2FA Code or Backup Code</label>
+            <input id="totp" type="text" placeholder="123456 or XXXXX-XXXXX" autocomplete="one-time-code" maxlength="24" />
+          </div>
+          <button id="loginSubmitBtn" type="submit" class="btn btn-primary btn-full btn-lg">
+            <span class="btn-icon" data-icon="lock" aria-hidden="true"></span>
+            <span>Verify 2FA &amp; Sign In</span>
+          </button>
+        </form>
 
-      <div id="loginErr" class="error-banner hidden" role="alert"></div>
-    </section>
+        <div id="totpSetupBox" class="totp-box hidden">
+          <div class="totp-box-head">
+            <span class="btn-icon" data-icon="shield" aria-hidden="true"></span>
+            <h2>Enroll 2FA Authenticator</h2>
+          </div>
+          <p class="muted-sm">Scan this QR code with Google Authenticator, Aegis, or 1Password (or copy the URI / type the secret manually), then enter the 6-digit code above and confirm.</p>
+          <div id="totpQr" class="totp-qr"></div>
+          <p class="muted-sm" id="totpSecretLine" style="display:none;">Manual secret: <code id="totpSecret"></code></p>
+          <code id="totpUri" class="totp-uri"></code>
+          <div class="row-gap">
+            <button id="copyTotpUriBtn" type="button" class="btn btn-secondary">Copy URI</button>
+            <button id="confirmTotpBtn" type="button" class="btn btn-primary flex-1">Confirm &amp; Enable 2FA</button>
+          </div>
+        </div>
+
+        <div id="loginErr" class="error-banner hidden" role="alert"></div>
+
+        <p class="auth-footnote">
+          Admin tokens are held strictly in memory and require verified TOTP 2FA on your isolated admin subdomain.
+        </p>
+      </section>
+    </div>
   </main>
 
   <!-- Authenticated Admin Console Shell -->
   <div id="appView" class="console-shell hidden">
-    <!-- Mobile Drawer Backdrop -->
-    <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
-
-    <!-- Sidebar Navigation -->
-    <aside id="sidebar" class="sidebar" aria-label="Admin sections">
-      <div class="sidebar-header">
-        <div class="brand-lockup">
-          <div class="brand-mark" aria-hidden="true">P</div>
-          <span class="brand-title">Persia Ping</span>
+    <!-- Sidebar (Desktop) & Horizontal Pill Strip (Mobile) -->
+    <aside id="sidebar" class="sidebar" aria-label="Admin navigation">
+      <div class="sidebar-brand">
+        <div class="logo-squircle logo-sm" aria-hidden="true">
+          <svg viewBox="0 0 40 40" width="22" height="22" fill="none">
+            <defs>
+              <linearGradient id="ppLogoGradNav" x1="6" y1="6" x2="34" y2="34" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#1465F0" />
+                <stop offset="100%" stop-color="#2FA0FF" />
+              </linearGradient>
+            </defs>
+            <path d="M9.5 29.5L13.8 11.5H23.2C27.8 11.5 30.8 14.1 30.2 18.4C29.6 22.8 26.2 25.1 21.2 25.1H15.8L14.8 29.5H9.5ZM17.1 20.5H21.1C23.3 20.5 24.6 19.5 24.9 18C25.2 16.5 24.1 15.8 22 15.8H18.2L17.1 20.5Z" fill="url(#ppLogoGradNav)" />
+          </svg>
         </div>
-        <button id="closeSidebarBtn" type="button" class="icon-btn mobile-only" aria-label="Close navigation">&times;</button>
+        <div class="brand-copy">
+          <div class="brand-name">Persia Ping</div>
+          <div class="brand-sub">Operations Console</div>
+        </div>
       </div>
 
-      <nav id="sidebarNav" class="sidebar-nav">
-        <button type="button" class="nav-item active" data-tab="overview">Overview &amp; Launch</button>
-        <button type="button" class="nav-item" data-tab="users">Users &amp; Devices</button>
-        <button type="button" class="nav-item" data-tab="orders">Orders &amp; Billing</button>
-        <button type="button" class="nav-item" data-tab="plans">Plans, Trial &amp; Support</button>
-        <button type="button" class="nav-item" data-tab="servers">Server Fleet</button>
-        <button type="button" class="nav-item" data-tab="growth">Growth &amp; Remote Config</button>
-        <button type="button" class="nav-item" data-tab="rules">Category Rules</button>
-        <button type="button" class="nav-item" data-tab="security">Security &amp; Operators</button>
+      <nav id="sidebarNav" class="sidebar-nav" aria-label="Sections">
+        <button type="button" class="nav-item active" data-tab="overview">
+          <span class="nav-icon" data-icon="grid" aria-hidden="true"></span>
+          <span class="nav-label">Overview</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="users">
+          <span class="nav-icon" data-icon="users" aria-hidden="true"></span>
+          <span class="nav-label">Users &amp; Devices</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="orders">
+          <span class="nav-icon" data-icon="credit-card" aria-hidden="true"></span>
+          <span class="nav-label">Orders &amp; Billing</span>
+          <span id="pendingOrdersBadge" class="nav-badge hidden">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="plans">
+          <span class="nav-icon" data-icon="sliders" aria-hidden="true"></span>
+          <span class="nav-label">Plans, Trial &amp; Support</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="servers">
+          <span class="nav-icon" data-icon="globe" aria-hidden="true"></span>
+          <span class="nav-label">Upstream Catalog</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="growth">
+          <span class="nav-icon" data-icon="megaphone" aria-hidden="true"></span>
+          <span class="nav-label">Promos &amp; Broadcast</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="rules">
+          <span class="nav-icon" data-icon="layers" aria-hidden="true"></span>
+          <span class="nav-label">Category Rules</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="security">
+          <span class="nav-icon" data-icon="shield" aria-hidden="true"></span>
+          <span class="nav-label">RBAC &amp; Security</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
-        <div class="operator-meta">
-          <span id="operatorName" class="operator-name">Operator</span>
-          <span id="operatorRole" class="operator-role">super_admin</span>
+        <div class="operator-pill">
+          <div id="operatorName" class="operator-name">Operator</div>
+          <div id="operatorRoleSidebar" class="operator-role-sub">Role: super_admin</div>
         </div>
-        <button id="logoutBtn" type="button" class="btn btn-secondary btn-full">Log out</button>
       </div>
     </aside>
 
     <!-- Main Content Column -->
     <div class="main-column">
       <header class="topbar">
-        <div class="topbar-left">
-          <button id="openSidebarBtn" type="button" class="icon-btn mobile-only" aria-label="Open navigation">&#9776;</button>
-          <div class="breadcrumb">
-            <span class="breadcrumb-root">Admin</span>
-            <span class="breadcrumb-sep" aria-hidden="true">/</span>
-            <span id="activeSectionTitle" class="breadcrumb-current">Overview &amp; Launch</span>
-          </div>
+        <div class="breadcrumb">
+          <span class="breadcrumb-root">Admin</span>
+          <span class="breadcrumb-sep" aria-hidden="true">/</span>
+          <span id="activeSectionTitle" class="breadcrumb-current">Overview</span>
         </div>
+
         <div class="topbar-actions">
-          <button id="refreshBtn" type="button" class="btn btn-secondary">Refresh</button>
-          <button id="themeToggleBtn" type="button" class="btn btn-secondary" aria-label="Toggle color theme">Dark</button>
+          <span id="rolePill" class="role-badge" title="Server-verified operator role">
+            <span class="btn-icon" data-icon="shield" aria-hidden="true"></span>
+            <span id="operatorRole">Role: Super Admin</span>
+          </span>
+          <button id="refreshBtn" type="button" class="pill-btn" aria-label="Refresh current view">
+            <span class="btn-icon" data-icon="refresh" aria-hidden="true"></span>
+            <span class="hide-xs">Refresh</span>
+          </button>
+          <button id="themeToggleBtn" type="button" class="pill-btn" aria-label="Toggle color theme">
+            <span class="btn-icon" data-icon="moon" aria-hidden="true"></span>
+            <span class="theme-label">Dark</span>
+          </button>
+          <button id="logoutBtn" type="button" class="pill-btn">
+            <span class="btn-icon" data-icon="logout" aria-hidden="true"></span>
+            <span>Sign Out</span>
+          </button>
         </div>
       </header>
 
-      <section id="tabContent" class="workspace"></section>
+      <main class="workspace-wrap">
+        <div class="section-header">
+          <div>
+            <h1 id="sectionHeading" class="section-title">Overview</h1>
+            <p class="section-subtitle">Persia Ping production operations &middot; No browsing or connection activity stored</p>
+          </div>
+          <div id="liveStatusStrip" class="live-strip" aria-live="polite"></div>
+        </div>
+
+        <section id="tabContent" class="workspace"></section>
+      </main>
     </div>
   </div>
 
-  <!-- Devices Modal -->
-  <div id="modalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+  <!-- Modal Dialog (Inspect User / Backup Codes) -->
+  <div id="modalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-card">
       <div class="modal-header">
-        <h2 id="modalTitle">User Devices</h2>
-        <button id="closeModalBtn" type="button" class="icon-btn" aria-label="Close modal">&times;</button>
+        <div class="modal-header-left">
+          <div id="modalIconWell" class="icon-well well-blue" aria-hidden="true"></div>
+          <div>
+            <h2 id="modalTitle" class="modal-title">Details</h2>
+            <p id="modalSubtitle" class="modal-subtitle hidden"></p>
+          </div>
+        </div>
+        <button id="closeModalBtn" type="button" class="icon-close-btn" aria-label="Close dialog">&times;</button>
       </div>
       <div id="modalBody" class="modal-body"></div>
     </div>

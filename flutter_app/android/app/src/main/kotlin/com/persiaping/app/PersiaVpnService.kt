@@ -85,6 +85,15 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         var lastErrorMessage: String? = null
             private set
 
+        /**
+         * Most recent sing-box log line that looks like an error. Start failures used to
+         * only surface the last line, and runtime failures (e.g. the handshake never
+         * completing) surfaced nothing at all, which left "tunnel up but no traffic"
+         * with no diagnosis at all.
+         */
+        @Volatile
+        internal var lastCoreLogLine: String? = null
+
         @Volatile
         private var libboxInitialized: Boolean = false
 
@@ -109,7 +118,8 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             "connectedSinceMs" to connectedSinceMs,
             "coreVersion" to getCoreVersion(),
             "errorCode" to lastErrorCode,
-            "errorMessage" to lastErrorMessage
+            "errorMessage" to lastErrorMessage,
+            "coreLogHint" to lastCoreLogLine
         )
     }
 
@@ -127,9 +137,6 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
     @Volatile
     private var defaultInterfaceListener: InterfaceUpdateListener? = null
-
-    @Volatile
-    private var lastCoreLogLine: String? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -156,7 +163,9 @@ class PersiaVpnService : VpnService(), PlatformInterface {
                 serviceScope.launch {
                     startTunnel(serverName = serverName, configJson = configJson)
                 }
-                return START_STICKY
+                // Not sticky: Android restarting a dead tunnel on its own is how the
+                // app ended up "connecting" forever after the user cancelled.
+                return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY
@@ -238,10 +247,37 @@ class PersiaVpnService : VpnService(), PlatformInterface {
      */
     private fun attachCore(configJson: String): BoxService {
         validateOutboundPresence(configJson)
-        ensureLibboxSetup()
+        try {
+            ensureLibboxSetup()
+        } catch (e: UnsatisfiedLinkError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) is missing or failed to load: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } catch (e: NoClassDefFoundError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) classes are unavailable: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } catch (e: Throwable) {
+            throw VpnStartupException(
+                "CORE_INIT_FAILED",
+                "Failed to initialize sing-box environment: ${e.message ?: e.javaClass.simpleName}"
+            )
+        }
 
         try {
             Libbox.checkConfig(configJson)
+        } catch (e: UnsatisfiedLinkError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) failed to load during config check: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } catch (e: NoClassDefFoundError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) classes are unavailable: ${e.message ?: e.javaClass.simpleName}"
+            )
         } catch (e: Throwable) {
             throw VpnStartupException(
                 "INVALID_SINGBOX_CONFIG",
@@ -251,6 +287,16 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
         val service = try {
             Libbox.newService(configJson, this)
+        } catch (e: UnsatisfiedLinkError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) is unavailable: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } catch (e: NoClassDefFoundError) {
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) classes are unavailable: ${e.message ?: e.javaClass.simpleName}"
+            )
         } catch (e: Throwable) {
             throw VpnStartupException(
                 "CORE_INIT_FAILED",
@@ -260,6 +306,12 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
         try {
             service.start()
+        } catch (e: UnsatisfiedLinkError) {
+            runCatching { service.close() }
+            throw VpnStartupException(
+                "VPN_CORE_UNAVAILABLE",
+                "sing-box native library (libbox.aar) failed while starting: ${e.message ?: e.javaClass.simpleName}"
+            )
         } catch (e: Throwable) {
             runCatching { service.close() }
             throw VpnStartupException(
@@ -359,6 +411,12 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             lastErrorMessage = null
             emitState(state = "disconnected", errorCode = null, errorMessage = null)
         }
+    }
+
+    /** Called by MainActivity when the tunnel is up but carries no traffic. */
+    fun attachRuntimeErrorDetail(base: String): String {
+        val hint = lastCoreLogLine
+        return if (hint.isNullOrBlank() || base.contains(hint)) base else "$base | core: $hint"
     }
 
     private fun emitState(state: String, errorCode: String?, errorMessage: String?) {
@@ -484,29 +542,37 @@ class PersiaVpnService : VpnService(), PlatformInterface {
                     }
                 }
             } else {
-                // Always exclude Persia Ping itself so control-plane API calls never loop
-                runCatching { builder.addDisallowedApplication(packageName) }
+                // The app stays INSIDE the tunnel. Excluding it would make every in-app
+                // request bypass the TUN, so nothing the app does could ever prove the
+                // tunnel works, and a dead tunnel would still look green. Control-plane
+                // traffic is instead pinned to the `direct` outbound by a sing-box domain
+                // rule for the API host (see SingboxConfigBuilder), so the app keeps
+                // working while user traffic is genuinely proxied.
                 val excludePackages = options.excludePackage
                 while (excludePackages.hasNext()) {
                     val pkg = excludePackages.next()
                     runCatching { builder.addDisallowedApplication(pkg) }
                 }
             }
-        } else {
-            runCatching { builder.addDisallowedApplication(packageName) }
         }
 
         val pfd = builder.establish()
             ?: throw IllegalStateException("TUN_ESTABLISH_FAILED: VpnService.Builder.establish() returned null")
+
         tunInterface = pfd
         return pfd.fd
     }
 
     override fun writeLog(message: String) {
-        if (message.contains("ERROR", ignoreCase = true) ||
-            message.contains("FATAL", ignoreCase = true)
+        // Keep the newest line that looks like a problem. WARN is included because
+        // sing-box reports failed dials/handshakes there, not only as ERROR.
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        if (trimmed.contains("ERROR", ignoreCase = true) ||
+            trimmed.contains("FATAL", ignoreCase = true) ||
+            trimmed.contains("WARN", ignoreCase = true)
         ) {
-            lastCoreLogLine = message.take(220)
+            lastCoreLogLine = trimmed.take(240)
         }
     }
 

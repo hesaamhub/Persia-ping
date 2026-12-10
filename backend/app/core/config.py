@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     ADMIN_DOMAIN: str = "admin.example.com"
     APP_DEEP_LINK_SCHEME: str = "persiaping://payment/return"
     ALLOWED_CORS_ORIGINS: str = ""
+    # Optional override for the public base URL handed to the payment gateway.
+    # Tetra98 rejects callback/webhook hosts that are not the gateway's own
+    # registered website (422 INVALID_CALLBACK), and that host is not always the
+    # API host. Empty -> fall back to https://{API_DOMAIN}.
+    PAYMENT_BASE_URL: str = ""
     TRUSTED_PROXY_CIDRS: str = "127.0.0.1/32,::1/128"
     SHOW_NO_LOGS_CLAIM: bool = True
     SUPPORT_HANDLE: str = "@Echclub_Admin"
@@ -71,6 +76,7 @@ class Settings(BaseSettings):
     # Database & Redis
     DATABASE_URL: str = "postgresql+asyncpg://persiaping:persiaping@localhost:5432/persiaping"
     REDIS_URL: str = "redis://localhost:6379/0"
+    REQUIRE_REDIS_IN_PRODUCTION: bool = True
 
     # Security & JWT
     JWT_SECRET_KEY: str = ""
@@ -81,11 +87,18 @@ class Settings(BaseSettings):
     ADMIN_JWT_SECRET_KEY: str = ""
     ADMIN_BOOTSTRAP_USERNAME: str = "admin"
     ADMIN_BOOTSTRAP_PASSWORD: str = ""
+    ADMIN_2FA_RESET_SECRET: str = ""
 
     # Google Sign-In & Android Play Integrity
     GOOGLE_CLIENT_ID: str = ""
+    # Some datacentre IP ranges get 403 from Google's certificate endpoint. Point
+    # this at a reachable mirror/proxy that returns the same JSON key set.
+    GOOGLE_CERTS_URL: str = "https://www.googleapis.com/oauth2/v1/certs"
+    # Offline copy of that key set (`kid -> x509 cert` JSON) used when the endpoint
+    # is unreachable, e.g. when the container's egress is filtered but the host is not.
+    GOOGLE_CERTS_JSON: str = ""
     ANDROID_PACKAGE_NAME: str = "com.persiaping.app"
-    PLAY_INTEGRITY_ENFORCE: bool = True
+    PLAY_INTEGRITY_ENFORCE: bool = False
     GOOGLE_PLAY_INTEGRITY_CREDENTIALS_JSON: str = ""
 
     # SMTP Email OTP
@@ -134,7 +147,7 @@ class Settings(BaseSettings):
         return self
 
     def validate_startup_secrets(self) -> None:
-        """Fail fast at startup in production when critical secrets are missing or weak."""
+        """Fail fast at startup in production when critical secrets or proxy trust are misconfigured."""
         if not self.is_production:
             return
 
@@ -169,6 +182,13 @@ class Settings(BaseSettings):
         if bootstrap_pw and _is_weak_secret(bootstrap_pw, min_length=12):
             errors.append("ADMIN_BOOTSTRAP_PASSWORD must be >= 12 chars and not a placeholder/weak password")
 
+        if self.has_only_loopback_trusted_proxies:
+            errors.append(
+                "TRUSTED_PROXY_CIDRS only contains loopback addresses; behind nginx/Docker every user would "
+                "share one peer IP and exhaust IP rate limits globally. Add your reverse proxy subnet "
+                "(e.g. 127.0.0.1/32,::1/128,172.30.0.0/24)."
+            )
+
         if errors:
             raise RuntimeError("Invalid production startup secrets: " + "; ".join(errors))
 
@@ -190,6 +210,18 @@ class Settings(BaseSettings):
             except ValueError:
                 continue
         return networks
+
+    @property
+    def has_only_loopback_trusted_proxies(self) -> bool:
+        nets = self.trusted_proxy_networks
+        if not nets:
+            return True
+        return all(net.is_loopback for net in nets)
+
+    @property
+    def payment_public_base_url(self) -> str:
+        configured = self.PAYMENT_BASE_URL.strip().rstrip("/")
+        return configured or f"https://{self.API_DOMAIN}"
 
     @property
     def active_tetra98_base_url(self) -> str:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import unittest
@@ -153,6 +154,89 @@ class TestNormalizerAndCategories(unittest.TestCase):
         entries = extract_proxy_entries(singbox)
         self.assertEqual(len(entries), 3)
         self.assertEqual([s for s, _ in entries], ["outbounds", "outbounds", "endpoints"])
+
+
+class TestConnectivityProbe(unittest.TestCase):
+    """The probe must report the exit address, so the client can tell a working
+    proxy apart from a leaked/direct request that also reaches the API."""
+
+    def test_probe_body_carries_exit_address(self) -> None:
+        import asyncio
+        from app.api.v1.routes import connectivity_probe
+
+        class _Client:
+            host = "5.6.7.8"
+
+        class _State:
+            settings = None
+
+        class _App:
+            state = _State()
+
+        class _Request:
+            client = _Client()
+            headers: dict[str, str] = {}
+            app = _App()
+
+        resp = asyncio.run(connectivity_probe(_Request()))
+        text = resp.body.decode()
+        self.assertTrue(text.startswith("pong "))
+        self.assertIn("5.6.7.8", text)
+
+    def test_client_parses_exit_address_and_accepts_both_formats(self) -> None:
+        # mirrors ApiClient.exitAddressFromProbe / _probeSucceeded semantics
+        def parse(body: str) -> str | None:
+            parts = body.strip().split()
+            return parts[1] if len(parts) >= 2 else None
+
+        self.assertEqual(parse("pong 1.2.3.4"), "1.2.3.4")
+        self.assertIsNone(parse("pong"))
+        self.assertTrue("pong".startswith("pong"))
+
+
+class TestPanelTlsFieldCompatibility(unittest.TestCase):
+    """PasarGuard emits sing-box 1.13+/1.15+ TLS keys; the pinned libbox (1.11.15)
+    rejects the whole config with `unknown field ...`. Those keys must be stripped
+    while everything 1.11 understands survives."""
+
+    def test_unsupported_tls_fields_are_dropped_and_rest_kept(self) -> None:
+        from app.services.normalizer import sanitize_outbound_config
+
+        raw = {
+            "type": "vless",
+            "tag": "🇫🇮 Helsinki",
+            "server": "fi.example.com",
+            "server_port": 443,
+            "tls": {
+                "enabled": True,
+                "server_name": "example.com",
+                "utls": {"enabled": True, "fingerprint": "chrome"},
+                "reality": {"enabled": True, "public_key": "pk", "short_id": "ab"},
+                "certificate_public_key_sha256": ["AAAA"],
+                "certificate_sha256": ["BBBB"],
+            },
+        }
+        sanitized = sanitize_outbound_config(raw, "srv-id", "outbounds")["config"]
+        tls = sanitized["tls"]
+        self.assertNotIn("certificate_public_key_sha256", tls)
+        self.assertNotIn("certificate_sha256", tls)
+        self.assertTrue(tls["enabled"])
+        self.assertEqual(tls["server_name"], "example.com")
+        self.assertEqual(tls["utls"]["fingerprint"], "chrome")
+        self.assertEqual(tls["reality"]["public_key"], "pk")
+        self.assertEqual(sanitized["tag"], "srv-id")
+        # the source entry is never mutated
+        self.assertIn("certificate_public_key_sha256", raw["tls"])
+
+    def test_node_without_tls_or_without_unsupported_keys_is_untouched(self) -> None:
+        from app.services.normalizer import sanitize_outbound_config
+
+        plain = {"type": "shadowsocks", "method": "aes-128-gcm", "password": "x"}
+        self.assertNotIn("tls", sanitize_outbound_config(plain, "s1", "outbounds")["config"])
+
+        reality_only = {"type": "vless", "tls": {"enabled": True, "server_name": "a.b"}}
+        out = sanitize_outbound_config(reality_only, "s2", "outbounds")["config"]["tls"]
+        self.assertEqual(out, {"enabled": True, "server_name": "a.b"})
 
 
 class TestTetra98PaymentCrypto(unittest.TestCase):
@@ -376,7 +460,22 @@ class TestClientIpAndStartupSecrets(unittest.TestCase):
         self.assertIn("TETRA98_WEBHOOK_SECRET", msg)
         self.assertIn("ADMIN_BOOTSTRAP_PASSWORD", msg)
 
-        # Strong distinct secrets + valid Fernet key must pass
+        # Loopback-only TRUSTED_PROXY_CIDRS in production must fail closed
+        with self.assertRaises(RuntimeError) as ctx_proxy:
+            Settings(
+                APP_ENV="production",
+                JWT_SECRET_KEY=secrets.token_urlsafe(48),
+                ADMIN_JWT_SECRET_KEY=secrets.token_urlsafe(48),
+                HASH_PEPPER=secrets.token_urlsafe(32),
+                FIELD_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+                TETRA98_API_KEY="live_key_123",
+                TETRA98_WEBHOOK_SECRET="whsec_" + secrets.token_urlsafe(32),
+                ADMIN_BOOTSTRAP_PASSWORD="UltraStrongAdminPass!2026",
+                TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128",
+            ).validate_startup_secrets()
+        self.assertIn("TRUSTED_PROXY_CIDRS", str(ctx_proxy.exception))
+
+        # Strong distinct secrets + valid Fernet key + proxy CIDR must pass
         Settings(
             APP_ENV="production",
             JWT_SECRET_KEY=secrets.token_urlsafe(48),
@@ -386,8 +485,225 @@ class TestClientIpAndStartupSecrets(unittest.TestCase):
             TETRA98_API_KEY="live_key_123",
             TETRA98_WEBHOOK_SECRET="whsec_" + secrets.token_urlsafe(32),
             ADMIN_BOOTSTRAP_PASSWORD="UltraStrongAdminPass!2026",
+            TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128,172.30.0.0/24",
         ).validate_startup_secrets()
+
+    def test_extract_client_ip_trusts_docker_internal_subnet(self) -> None:
+        import ipaddress
+        from app.api.deps import extract_client_ip
+
+        trusted = [
+            ipaddress.ip_network("127.0.0.1/32"),
+            ipaddress.ip_network("172.30.0.0/24"),
+        ]
+        resolved = extract_client_ip(
+            peer_ip="172.30.0.10",
+            x_forwarded_for="1.2.3.4, 198.51.100.42",
+            x_real_ip="198.51.100.42",
+            trusted_networks=trusted,
+        )
+        self.assertEqual(resolved, "198.51.100.42")
+
+
+class TestLogFilterPlayIntegrityAndRedisRateLimit(unittest.IsolatedAsyncioTestCase):
+    def test_sensitive_data_filter_redacts_exception_tracebacks(self) -> None:
+        import logging
+        from app.core.logging import SensitiveDataFilter
+
+        flt = SensitiveDataFilter()
+        try:
+            raise RuntimeError(
+                "Upstream failed with Bearer eyJhbGciOiJIUzI1NiJ9.aaa.bbb and https://panel.example.com/sub/topsecret999/sing_box otp=654321"
+            )
+        except RuntimeError:
+            exc_info = sys.exc_info()
+
+        record = logging.LogRecord(
+            name="test.logger",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="request failed",
+            args=(),
+            exc_info=exc_info,
+        )
+        self.assertTrue(flt.filter(record))
+        self.assertIsNone(record.exc_info)
+        self.assertIsNotNone(record.exc_text)
+        assert record.exc_text is not None
+        self.assertNotIn("eyJhbGci", record.exc_text)
+        self.assertNotIn("topsecret999", record.exc_text)
+        self.assertNotIn("654321", record.exc_text)
+
+    async def test_play_integrity_verifier_retries_503_and_checks_nonce(self) -> None:
+        import httpx
+        from app.core.config import Settings
+        from app.services.auth_service import AuthError, PlayIntegrityVerifier, verify_play_integrity
+
+        class _FakeCreds:
+            valid = True
+            token = "ya29.fake-access-token"
+
+            def refresh(self, _req: object) -> None:
+                self.valid = True
+
+        attempts = {"count": 0}
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return httpx.Response(503, json={"error": "temporary"})
+            return httpx.Response(
+                200,
+                json={
+                    "tokenPayloadExternal": {
+                        "requestDetails": {
+                            "nonce": "expected-nonce-123",
+                            "requestPackageName": "com.persiaping.app",
+                        },
+                        "appIntegrity": {"appRecognitionVerdict": "PLAY_RECOGNIZED"},
+                        "deviceIntegrity": {
+                            "deviceRecognitionVerdict": ["MEETS_DEVICE_INTEGRITY"]
+                        },
+                    }
+                },
+            )
+
+        settings = Settings(APP_ENV="test", ANDROID_PACKAGE_NAME="com.persiaping.app", PLAY_INTEGRITY_ENFORCE=True)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            verifier = PlayIntegrityVerifier(settings, http_client=client, credentials=_FakeCreds())
+            verdict = await verify_play_integrity(
+                integrity_token="tok-ok",
+                expected_nonce="expected-nonce-123",
+                settings=settings,
+                enforce=True,
+                verifier=verifier,
+            )
+            self.assertTrue(verdict["verified"])
+            self.assertEqual(attempts["count"], 2)
+
+            # Nonce mismatch must fail closed
+            with self.assertRaises(AuthError):
+                await verify_play_integrity(
+                    integrity_token="tok-ok",
+                    expected_nonce="wrong-nonce",
+                    settings=settings,
+                    enforce=True,
+                    verifier=verifier,
+                )
+
+    async def test_rate_limiter_with_fakeredis_exact_limit_and_nonces(self) -> None:
+        import fakeredis.aioredis
+        from app.core.rate_limit import RateLimitExceeded, RateLimiter
+
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        limiter = RateLimiter(fake_redis)
+
+        # Allow exactly 3 hits
+        await limiter.hit("test:user1", limit=3, window_seconds=60)
+        await limiter.hit("test:user1", limit=3, window_seconds=60)
+        await limiter.hit("test:user1", limit=3, window_seconds=60)
+
+        # 4th hit is rejected and removed from the sorted set (no window pollution)
+        with self.assertRaises(RateLimitExceeded) as ctx:
+            await limiter.hit("test:user1", limit=3, window_seconds=60)
+        self.assertGreaterEqual(ctx.exception.retry_after_seconds, 1)
+        self.assertEqual(await fake_redis.zcard("pp:rl:test:user1"), 3)
+
+        # Single-use attestation nonce
+        await limiter.set_nonce("nonce-xyz-1", ttl_seconds=60)
+        self.assertTrue(await limiter.consume_nonce("nonce-xyz-1"))
+        self.assertFalse(await limiter.consume_nonce("nonce-xyz-1"))
+        await fake_redis.aclose()
+
+
+
+class TestGoogleCertsCacheFallback(unittest.TestCase):
+    """Google's certs endpoint 403s some datacentre ranges; the cached key set
+    must keep signature verification working and must fail closed when absent."""
+
+    def setUp(self) -> None:
+        import tempfile
+
+        from app.services import auth_service
+
+        self.auth_service = auth_service
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache_path = Path(self.tmp.name) / "certs.json"
+        self._orig_path = auth_service._CERTS_CACHE_PATH
+        auth_service._CERTS_CACHE_PATH = str(self.cache_path)
+        self.keys = {"kid1": "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----"}
+
+    def tearDown(self) -> None:
+        self.auth_service._CERTS_CACHE_PATH = self._orig_path
+        self.tmp.cleanup()
+
+    class _Response:
+        def __init__(self, status: int, data: bytes) -> None:
+            self.status = status
+            self.data = data
+
+    def _inner(self, status: int, data: bytes = b"forbidden"):
+        def _call(url, method="GET", **kwargs):
+            return self._Response(status, data)
+
+        return _call
+
+    def _transport(self, inner):
+        return self.auth_service._CachedCertsRequest("https://certs.example/certs", inner=inner)
+
+    def test_success_is_cached_then_served_when_endpoint_fails(self) -> None:
+        ok = self._transport(self._inner(200, json.dumps(self.keys).encode()))
+        self.assertEqual(ok("https://certs.example/certs").status, 200)
+        self.assertTrue(self.cache_path.exists())
+
+        for failing in (self._inner(403), self._raise_oserror()):
+            served = self._transport(failing)("https://certs.example/certs")
+            self.assertEqual(served.status, 200)
+            self.assertEqual(json.loads(served.data), self.keys)
+
+    def _raise_oserror(self):
+        def _call(url, method="GET", **kwargs):
+            raise OSError("network down")
+
+        return _call
+
+    def test_fails_closed_without_cache(self) -> None:
+        with self.assertRaises(OSError):
+            self._transport(self._raise_oserror())("https://certs.example/certs")
+        self.assertEqual(
+            self._transport(self._inner(403))("https://certs.example/certs").status,
+            403,
+        )
+
+    def test_seed_json_covers_a_cold_start(self) -> None:
+        seed = json.dumps({"kid9": "SEEDED"})
+        transport = self.auth_service._CachedCertsRequest(
+            "https://certs.example/certs", inner=self._inner(403), seed_json=seed
+        )
+        served = transport("https://certs.example/certs")
+        self.assertEqual(served.status, 200)
+        self.assertEqual(json.loads(served.data), {"kid9": "SEEDED"})
+        # the seed also primes the disk cache for later calls
+        self.assertEqual(json.loads(self.cache_path.read_text(encoding="utf-8")), {"kid9": "SEEDED"})
+
+    def test_invalid_seed_json_is_ignored(self) -> None:
+        for bad in ("not json", "[]", "{}"):
+            transport = self.auth_service._CachedCertsRequest(
+                "https://certs.example/certs", inner=self._inner(403), seed_json=bad
+            )
+            self.assertEqual(transport("https://certs.example/certs").status, 403)
+
+    def test_stale_cache_is_not_trusted(self) -> None:
+        self.cache_path.write_text(json.dumps(self.keys), encoding="utf-8")
+        stale = time.time() - 24 * 3600
+        os.utime(self.cache_path, (stale, stale))
+        self.assertEqual(
+            self._transport(self._inner(403))("https://certs.example/certs").status,
+            403,
+        )
 
 
 if __name__ == "__main__":
     unittest.main()
+

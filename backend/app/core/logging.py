@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import contextvars
 import logging
 import re
+import traceback
 from typing import Any
+
+# Request correlation ID propagated across async handlers and logs
+request_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
 
 # Patterns that must NEVER appear in application logs (tokens, UUIDs, sub URLs, OTPs, API keys)
 _REDACT_PATTERNS = [
@@ -24,9 +29,14 @@ def redact_sensitive_text(message: str) -> str:
 
 
 class SensitiveDataFilter(logging.Filter):
-    """Logging filter that guarantees secrets and user tokens never reach stdout/stderr."""
+    """
+    Logging filter that guarantees secrets and user tokens never reach stdout/stderr,
+    including inside formatted exception tracebacks (`exc_info` / `exc_text`), and
+    attaches the current request correlation ID.
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        record.request_id = request_id_ctx.get()
         if isinstance(record.msg, str):
             record.msg = redact_sensitive_text(record.msg)
         if record.args:
@@ -40,24 +50,32 @@ class SensitiveDataFilter(logging.Filter):
                     redact_sensitive_text(a) if isinstance(a, str) else a
                     for a in record.args
                 )
+        if record.exc_info:
+            formatted = "".join(traceback.format_exception(*record.exc_info))
+            record.exc_text = redact_sensitive_text(formatted)
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = redact_sensitive_text(record.exc_text)
         return True
 
 
 def configure_logging(level: str = "INFO") -> None:
     root = logging.getLogger()
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
+    formatter = logging.Formatter(
+        fmt="%(asctime)s %(levelname)s [%(name)s] [req=%(request_id)s] %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%SZ",
+    )
     if not root.handlers:
         handler = logging.StreamHandler()
-        formatter = logging.Formatter(
-            fmt="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-            datefmt="%Y-%m-%dT%H:%M:%SZ",
-        )
         handler.setFormatter(formatter)
         handler.addFilter(SensitiveDataFilter())
         root.addHandler(handler)
     else:
         for h in root.handlers:
-            h.addFilter(SensitiveDataFilter())
+            h.setFormatter(formatter)
+            if not any(isinstance(f, SensitiveDataFilter) for f in h.filters):
+                h.addFilter(SensitiveDataFilter())
 
     # Silence noisy third-party request loggers that may print full URLs/headers
     logging.getLogger("httpx").setLevel(logging.WARNING)

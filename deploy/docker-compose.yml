@@ -61,6 +61,28 @@ services:
       - /tmp
     networks:
       - internal
+      - egress
+
+  migrate:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    profiles:
+      - migrate
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks:
+      - internal
+      - egress
 
   nginx:
     image: nginx:1.27-alpine
@@ -76,15 +98,38 @@ services:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
       - ./certs:/etc/nginx/certs:ro
       - ../backend/admin_web:/usr/share/nginx/admin_web:ro
+      - certbot_webroot:/var/www/certbot:ro
+      - certbot_conf:/etc/letsencrypt:ro
     networks:
       - internal
+      - public
+
+  certbot:
+    image: certbot/certbot:v3.2.0
+    profiles:
+      - certbot
+    volumes:
+      - certbot_webroot:/var/www/certbot
+      - certbot_conf:/etc/letsencrypt
+    networks:
       - public
 
 volumes:
   pg_data:
   redis_data:
+  certbot_webroot:
+  certbot_conf:
 
 networks:
   internal:
     internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
   public:
+    driver: bridge
+  # Outbound-only network: containers here reach the internet (Google token
+  # verification, SMTP, panel + payment APIs) but nothing reaches them from
+  # outside — no ports are published here and nginx is not attached to it.
+  egress:
+    driver: bridge

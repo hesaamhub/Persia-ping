@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hmac
+import sys
+from typing import Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings, get_settings
+from app.db.session import AsyncSessionLocal
+from app.models import AdminUser, AuditLog, PanelAccount, Subscription, User
+from app.services.auth_service import FieldEncryptor
+from app.services.normalizer import extract_proxy_entries
+
+
+async def reset_admin_2fa_in_db(
+    *,
+    db: AsyncSession,
+    username: str,
+    provided_secret: str,
+    settings: Settings,
+) -> bool:
+    """
+    Break-glass TOTP 2FA reset for an operator who lost both authenticator and backup codes.
+    Requires ADMIN_2FA_RESET_SECRET to be configured and matched in constant time.
+    Never exposed over HTTP.
+    """
+    expected_secret = (settings.ADMIN_2FA_RESET_SECRET or "").strip()
+    if len(expected_secret) < 16:
+        raise RuntimeError(
+            "ADMIN_2FA_RESET_SECRET must be set (>= 16 chars) in environment before resetting admin 2FA"
+        )
+    if not provided_secret or not hmac.compare_digest(provided_secret.strip(), expected_secret):
+        raise PermissionError("Invalid ADMIN_2FA_RESET_SECRET")
+
+    admin = await db.scalar(select(AdminUser).where(AdminUser.username == username.strip()))
+    if not admin:
+        return False
+
+    admin.totp_enabled = False
+    admin.totp_secret_encrypted = None
+    admin.totp_last_step = None
+    admin.backup_codes_hashes = []
+    db.add(
+        AuditLog(
+            actor_type="system",
+            actor_id="cli_breakglass",
+            action="admin.totp_reset_cli",
+            target_type="admin",
+            target_id=admin.id,
+            metadata_json={"username": admin.username},
+        )
+    )
+    await db.commit()
+    return True
+
+
+def _looks_encrypted(value: str) -> bool:
+    """Fernet tokens are url-safe base64 that always start with the version byte 0x80 -> 'gAAAA'."""
+    return value.startswith("gAAAA")
+
+
+async def reencrypt_plaintext_fields(*, db: AsyncSession, settings: Settings, apply: bool) -> int:
+    """
+    Re-encrypt sensitive columns that were stored as plaintext.
+
+    FieldEncryptor.encrypt() is a no-op when FIELD_ENCRYPTION_KEY is empty, so a host
+    bootstrapped without that key silently wrote plaintext. Values that are not valid
+    Fernet tokens are re-encrypted with the configured key; the plaintext itself
+    (subscription URL, TOTP secret) never changes.
+    """
+    key = (settings.FIELD_ENCRYPTION_KEY or "").strip()
+    if not key:
+        raise RuntimeError("FIELD_ENCRYPTION_KEY must be set before re-encrypting fields")
+    encryptor = FieldEncryptor(key)
+
+    changed = 0
+
+    panel_accounts = (
+        await db.scalars(select(PanelAccount).where(PanelAccount.encrypted_sub_url.is_not(None)))
+    ).all()
+    for account in panel_accounts:
+        value = account.encrypted_sub_url or ""
+        if not value or _looks_encrypted(value):
+            continue
+        print(f"panel_accounts.{account.panel_username}: plaintext subscription URL")
+        if apply:
+            account.encrypted_sub_url = encryptor.encrypt(value)
+            db.add(
+                AuditLog(
+                    actor_type="system",
+                    actor_id="cli_reencrypt",
+                    action="panel_account.sub_url_reencrypted",
+                    target_type="panel_account",
+                    target_id=account.id,
+                    metadata_json={"panel_username": account.panel_username},
+                )
+            )
+        changed += 1
+
+    admins = (
+        await db.scalars(select(AdminUser).where(AdminUser.totp_secret_encrypted.is_not(None)))
+    ).all()
+    for admin in admins:
+        value = admin.totp_secret_encrypted or ""
+        if not value or _looks_encrypted(value):
+            continue
+        print(f"admin_users.{admin.username}: plaintext TOTP secret (secret itself is unchanged)")
+        if apply:
+            admin.totp_secret_encrypted = encryptor.encrypt(value)
+            db.add(
+                AuditLog(
+                    actor_type="system",
+                    actor_id="cli_reencrypt",
+                    action="admin.totp_secret_reencrypted",
+                    target_type="admin",
+                    target_id=admin.id,
+                    metadata_json={"username": admin.username},
+                )
+            )
+        changed += 1
+
+    if apply:
+        await db.commit()
+    return changed
+
+
+async def _run_reencrypt(apply: bool) -> int:
+    settings = get_settings()
+    async with AsyncSessionLocal() as session:
+        changed = await reencrypt_plaintext_fields(db=session, settings=settings, apply=apply)
+    if not changed:
+        print("Nothing to do: every sensitive field is already encrypted.")
+        return 0
+    if apply:
+        print(f"Re-encrypted {changed} field(s).")
+    else:
+        print(f"{changed} field(s) would be re-encrypted. Re-run with --apply to write them.")
+    return 0
+
+
+async def _run_reset_2fa(username: str, secret: Optional[str]) -> int:
+    settings = get_settings()
+    effective_secret = secret if secret is not None else settings.ADMIN_2FA_RESET_SECRET
+    async with AsyncSessionLocal() as session:
+        ok = await reset_admin_2fa_in_db(
+            db=session,
+            username=username,
+            provided_secret=effective_secret,
+            settings=settings,
+        )
+    if not ok:
+        print(f"Admin operator '{username}' not found.", file=sys.stderr)
+        return 1
+    print(f"2FA reset complete for '{username}'. The operator must re-enroll TOTP on next login.")
+    return 0
+
+
+
+async def diagnose_user_servers(*, db: AsyncSession, email: str, settings: Settings) -> int:
+    """
+    Operator-only account diagnosis for "no servers listed" reports (read-only).
+
+    Reproduces exactly what GET /v1/servers does for the newest device of a user and
+    prints every condition that makes it fail, so the cause is named instead of guessed.
+    No credentials are printed: addresses stay in the panel config.
+    """
+    from sqlalchemy.orm import selectinload
+
+    from app.models import Device
+    from app.services.panel_client import PanelClient
+
+    user = await db.scalar(
+        select(User).where(User.email == email.strip()).options(selectinload(User.devices))
+    )
+    if user is None:
+        print(f"user '{email}' not found", file=sys.stderr)
+        return 1
+
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    sub = await db.scalar(
+        select(Subscription)
+        .where(
+            Subscription.user_id == user.id,
+            Subscription.status == "active",
+            Subscription.expires_at > now,
+        )
+        .order_by(Subscription.expires_at.desc())
+    )
+    devices = sorted(
+        [d for d in user.devices if not d.is_revoked],
+        key=lambda d: d.last_seen_at,
+        reverse=True,
+    )
+    device = devices[0] if devices else None
+    panel_acc = None
+    if device is not None:
+        panel_acc = await db.scalar(
+            select(PanelAccount).where(
+                PanelAccount.user_id == user.id,
+                PanelAccount.device_id == device.id,
+                PanelAccount.status == "active",
+            )
+        )
+
+    print(f"user            : {user.email} ({user.status})")
+    print(f"active devices  : {len(devices)}")
+    print(f"subscription    : {sub.kind if sub else 'NONE'} "
+          f"expires={sub.expires_at.isoformat() if sub else '-'} "
+          f"groups={list(sub.group_ids or []) if sub else '-'}")
+    print(f"device used     : {device.device_label if device else 'NONE'} "
+          f"(slot={getattr(device, 'slot_index', None)})")
+    print(f"panel account   : {panel_acc.slot_index if panel_acc else 'NONE'} "
+          f"status={panel_acc.status if panel_acc else '-'} "
+          f"has_sub_url={bool(panel_acc and panel_acc.encrypted_sub_url)} "
+          f"expires={panel_acc.expires_at.isoformat() if panel_acc else '-'}")
+
+    problems: list[str] = []
+    if sub is None:
+        problems.append("no active unexpired subscription -> GET /v1/servers returns 403")
+    if device is None:
+        problems.append("no active device row -> cannot bind a slot")
+    if panel_acc is None:
+        problems.append("newest device is not bound to a panel slot -> GET /v1/servers returns 409")
+    elif not panel_acc.encrypted_sub_url:
+        problems.append("panel slot has no subscription URL -> GET /v1/servers returns 503")
+
+    if panel_acc is not None and panel_acc.encrypted_sub_url:
+        client = PanelClient(settings)
+        try:
+            encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
+            sub_url = encryptor.decrypt(panel_acc.encrypted_sub_url)
+            payload = await client.fetch_singbox_subscription(
+                sub_url, cache_key=f"diag_{panel_acc.id}"
+            )
+            entries = extract_proxy_entries(payload)
+            types: dict[str, int] = {}
+            for _section, entry in entries:
+                key = str(entry.get("type", "<missing>")).lower()
+                types[key] = types.get(key, 0) + 1
+            print(f"upstream entries: {len(entries)} types={types}")
+            if not entries:
+                problems.append(
+                    "panel subscription had no supported proxy entry -> catalog is empty "
+                    "(reason NO_SERVERS_AVAILABLE)"
+                )
+        except Exception as exc:  # network / decrypt / upstream
+            problems.append(f"panel subscription fetch failed: {type(exc).__name__}: {exc}")
+        finally:
+            await client.close()
+    elif panel_acc is not None:
+        client = PanelClient(settings)
+        try:
+            probe, stale, _at = await client.get_cached_probe_catalog()
+            print(f"probe tags      : {len(probe)} stale={stale}")
+        except Exception as exc:
+            print(f"probe catalog   : FAILED {type(exc).__name__}: {exc}")
+        finally:
+            await client.close()
+
+    if not problems:
+        print("problems        : none found — /v1/servers should return servers")
+    else:
+        print("problems        :")
+        for item in problems:
+            print(f"  - {item}")
+    return 0
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m app.cli", description="Persia Ping ops CLI")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    reset_cmd = subparsers.add_parser(
+        "reset-admin-2fa",
+        help="Break-glass reset of an admin operator's TOTP 2FA (requires ADMIN_2FA_RESET_SECRET)",
+    )
+    reset_cmd.add_argument("--username", required=True, help="Admin username to reset")
+    reset_cmd.add_argument(
+        "--secret",
+        default=None,
+        help="Break-glass secret (defaults to ADMIN_2FA_RESET_SECRET env var)",
+    )
+
+    reencrypt_cmd = subparsers.add_parser(
+        "reencrypt-fields",
+        help="Re-encrypt sensitive columns that were written as plaintext (needs FIELD_ENCRYPTION_KEY)",
+    )
+    reencrypt_cmd.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write the changes (default is a dry run that only reports what would change)",
+    )
+
+    diag_cmd = subparsers.add_parser(
+        "diagnose-user-servers",
+        help="Explain why a user's app shows no servers (read-only, no credentials printed)",
+    )
+    diag_cmd.add_argument("--email", required=True, help="Account email to diagnose")
+
+    args = parser.parse_args(argv)
+    if args.command == "reencrypt-fields":
+        try:
+            return asyncio.run(_run_reencrypt(args.apply))
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "diagnose-user-servers":
+        async def _run() -> int:
+            settings = get_settings()
+            async with AsyncSessionLocal() as session:
+                return await diagnose_user_servers(
+                    db=session, email=args.email, settings=settings
+                )
+        try:
+            return asyncio.run(_run())
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "reset-admin-2fa":
+        try:
+            return asyncio.run(_run_reset_2fa(args.username, args.secret))
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

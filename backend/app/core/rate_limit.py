@@ -23,15 +23,23 @@ class RateLimiter:
 
         if self._redis is not None:
             redis_key = f"pp:rl:{key}"
+            member = f"{now}:{time.monotonic_ns()}"
             pipe = self._redis.pipeline()
             pipe.zremrangebyscore(redis_key, 0, window_start)
+            pipe.zadd(redis_key, {member: now})
             pipe.zcard(redis_key)
-            pipe.zadd(redis_key, {f"{now}:{time.monotonic_ns()}": now})
             pipe.expire(redis_key, window_seconds + 5)
             results = await pipe.execute()
-            current_count = int(results[1])
-            if current_count >= limit:
-                raise RateLimitExceeded(retry_after_seconds=window_seconds)
+            total_count = int(results[2])
+            if total_count > limit:
+                await self._redis.zrem(redis_key, member)
+                oldest = await self._redis.zrange(redis_key, 0, 0, withscores=True)
+                if oldest:
+                    oldest_ts = float(oldest[0][1])
+                    retry_after = max(1, int(window_seconds - (now - oldest_ts)))
+                else:
+                    retry_after = max(1, window_seconds)
+                raise RateLimitExceeded(retry_after_seconds=retry_after)
             return
 
         # In-memory fallback (unit/integration tests)

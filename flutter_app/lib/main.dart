@@ -2,11 +2,14 @@ import 'dart:async';
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'core/i18n/app_strings.dart';
 import 'core/theme/app_theme.dart';
 import 'state/app_controller.dart';
 import 'ui/screens/login_screen.dart';
 import 'ui/screens/main_shell.dart';
 import 'ui/screens/onboarding_screen.dart';
+import 'ui/widgets/liquid_glass.dart';
 import 'ui/widgets/persia_logo.dart';
 
 void main() {
@@ -39,7 +42,7 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
       final appLinks = AppLinks();
       _linkSub = appLinks.uriLinkStream.listen((uri) {
         if (uri.scheme == 'persiaping' && uri.host == 'payment') {
-          _controller.refreshUserData();
+          _controller.handlePaymentReturn(uri);
         }
       });
     } catch (_) {}
@@ -94,16 +97,63 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
   Widget _buildRoot() {
     if (!_controller.initialized) {
       return const Scaffold(
-        body: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              PersiaLogo(size: 72),
-              SizedBox(height: 18),
-              CircularProgressIndicator(),
-            ],
+        backgroundColor: Colors.transparent,
+        body: AmbientBackdrop(
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                PersiaLogo(size: 76),
+                SizedBox(height: 20),
+                SizedBox(
+                  width: 24,
+                  height: 24,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.5,
+                    color: PersiaColors.primaryBlue,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
+      );
+    }
+
+    if (_controller.isMaintenanceBlocked) {
+      final s = AppStrings(_controller.isPersian);
+      final body = _controller.remoteConfig.maintenanceMessage.trim().isNotEmpty
+          ? _controller.remoteConfig.maintenanceMessage.trim()
+          : s.maintenanceDefaultBody;
+      return _GateScreen(
+        key: const Key('maintenance_gate_screen'),
+        icon: Icons.build_circle_outlined,
+        title: s.maintenanceTitle,
+        body: body,
+        actionLabel: s.retryBtn,
+        busy: _controller.busy,
+        onAction: _controller.retryBootstrap,
+      );
+    }
+
+    if (_controller.isUpdateRequired) {
+      final s = AppStrings(_controller.isPersian);
+      return _GateScreen(
+        key: const Key('force_update_gate_screen'),
+        icon: Icons.system_update_rounded,
+        title: s.updateRequiredTitle,
+        body: s.updateRequiredBody,
+        actionLabel: s.updateNowBtn,
+        busy: _controller.busy,
+        onAction: () async {
+          final url = _controller.remoteConfig.supportTelegramUrl;
+          if (url.isNotEmpty) {
+            await launchUrl(
+              Uri.parse(url),
+              mode: LaunchMode.externalApplication,
+            );
+          }
+        },
       );
     }
 
@@ -116,5 +166,88 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
     }
 
     return MainShell(controller: _controller);
+  }
+}
+
+class _GateScreen extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String body;
+  final String actionLabel;
+  final bool busy;
+  final VoidCallback onAction;
+
+  const _GateScreen({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.body,
+    required this.actionLabel,
+    required this.busy,
+    required this.onAction,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final muted = isDark ? PersiaColors.mutedDark : PersiaColors.mutedLight;
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: AmbientBackdrop(
+        child: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 380),
+                child: LiquidGlassCard(
+                  borderRadius: 30,
+                  padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const PersiaLogo(size: 64),
+                      const SizedBox(height: 18),
+                      SquircleIconWell(
+                        icon: icon,
+                        tone: SquircleTone.blue,
+                        size: 52,
+                        iconSize: 26,
+                        radius: 16,
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        title,
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context)
+                            .textTheme
+                            .headlineSmall
+                            ?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        body,
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context)
+                            .textTheme
+                            .bodyMedium
+                            ?.copyWith(color: muted, height: 1.5),
+                      ),
+                      const SizedBox(height: 24),
+                      PrimaryPillButton(
+                        label: actionLabel,
+                        loading: busy,
+                        onPressed: busy ? null : onAction,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

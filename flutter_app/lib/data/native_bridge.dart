@@ -9,6 +9,15 @@ class NativeHttpResponse {
   const NativeHttpResponse({required this.statusCode, required this.body});
 }
 
+class NativeByteDownloadResponse {
+  final int statusCode;
+  final int bytes;
+  const NativeByteDownloadResponse({
+    required this.statusCode,
+    required this.bytes,
+  });
+}
+
 class NativeIntegrityResult {
   final bool available;
   final String? token;
@@ -46,6 +55,21 @@ class NativeBridge {
 
   bool get _isAndroidNative => !kIsWeb && Platform.isAndroid;
 
+  /// Normalizes any raw native/platform risk map to the exact 4-key schema
+  /// accepted by the backend (`extra="forbid"`).
+  static Map<String, bool> normalizeRiskSignals(Map<String, dynamic> raw) {
+    bool asBool(dynamic value) => value == true;
+    return <String, bool>{
+      'is_rooted': asBool(raw['is_rooted']) || asBool(raw['rooted']),
+      'is_emulator': asBool(raw['is_emulator']) || asBool(raw['emulator']),
+      'is_debugger_attached': asBool(raw['is_debugger_attached']) ||
+          asBool(raw['adb_enabled']) ||
+          asBool(raw['debugger_attached']),
+      'is_hooking_detected': asBool(raw['is_hooking_detected']) ||
+          asBool(raw['hooking_detected']),
+    };
+  }
+
   Future<NativeHttpResponse?> httpRequest({
     required String method,
     required String url,
@@ -64,6 +88,29 @@ class NativeBridge {
       return NativeHttpResponse(
         statusCode: (raw['statusCode'] as num?)?.toInt() ?? 500,
         body: (raw['body'] ?? '').toString(),
+      );
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  Future<NativeByteDownloadResponse?> httpDownloadBytes({
+    required String url,
+    required Map<String, String> headers,
+  }) async {
+    if (!_isAndroidNative) return null;
+    try {
+      final raw = await _channel.invokeMapMethod<String, dynamic>(
+        'downloadBytes',
+        {
+          'url': url,
+          'headers': headers,
+        },
+      );
+      if (raw == null) return null;
+      return NativeByteDownloadResponse(
+        statusCode: (raw['statusCode'] as num?)?.toInt() ?? 500,
+        bytes: (raw['bytes'] as num?)?.toInt() ?? 0,
       );
     } on MissingPluginException {
       return null;
@@ -97,16 +144,29 @@ class NativeBridge {
     }
   }
 
-  Future<Map<String, dynamic>> getRiskSignals() async {
+  Future<Map<String, bool>> getRiskSignals() async {
     if (!_isAndroidNative) {
-      return {'platform': 'non_android', 'debug_build': kDebugMode};
+      return normalizeRiskSignals(const {});
     }
     try {
       final raw =
           await _channel.invokeMapMethod<String, dynamic>('getRiskSignals');
-      return raw ?? {'debug_build': kDebugMode};
+      return normalizeRiskSignals(raw ?? const {});
     } catch (_) {
-      return {'debug_build': kDebugMode};
+      return normalizeRiskSignals(const {});
+    }
+  }
+
+  /// Stable per-device identifier from Android (survives reinstall).
+  /// Returns null on non-Android or when the platform refuses to provide it.
+  Future<String?> getHardwareDeviceId() async {
+    if (!_isAndroidNative) return null;
+    try {
+      final raw = await _channel.invokeMethod<String>('getHardwareDeviceId');
+      final trimmed = (raw ?? '').trim();
+      return trimmed.isEmpty ? null : trimmed;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -129,8 +189,6 @@ class NativeBridge {
     }
   }
 
-  /// Starts the native sing-box Android VPN tunnel.
-  /// Always fails closed if the platform is unsupported or native core fails.
   Future<VpnConnectResult> connectVpn({
     required String serverName,
     required String configJson,

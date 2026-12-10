@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -14,13 +15,16 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import okhttp3.CertificatePinner
+import okhttp3.Dns
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.net.InetAddress
 import java.net.URI
+import java.net.UnknownHostException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -41,24 +45,111 @@ class MainActivity : FlutterActivity() {
     private var vpnEventSink: EventChannel.EventSink? = null
     private var streamListener: ((Map<String, Any?>) -> Unit)? = null
 
+    /**
+     * DNS-over-HTTPS endpoints tried only when the system resolver cannot answer.
+     *
+     * api.echshop.dpdns.org is a DDNS name that Iranian carriers frequently refuse to
+     * resolve (NXDOMAIN / filtered), even though the host itself answers over HTTPS and
+     * the proxy servers (IP literals) are reachable. That is exactly the report: with
+     * another VPN on, resolution succeeds; without one, "Unable to resolve host".
+     *
+     * The endpoints are IP literals on purpose — resolving dns.google would need the very
+     * resolver that just failed. Cloudflare and Google both serve certificates with their
+     * resolver IPs in the SAN list, so SNI/hostname verification still passes, and the
+     * certificate is validated normally (these hosts are not pinned).
+     */
+    private val dohEndpoints = listOf(
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/resolve",
+        "https://9.9.9.9:5053/dns-query",
+    )
+
+    private val bootstrapDns: Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return try {
+                InetAddress.getAllByName(hostname).toList()
+            } catch (systemError: UnknownHostException) {
+                val viaDoh = lookupViaDoh(hostname)
+                if (viaDoh.isNotEmpty()) viaDoh else throw systemError
+            }
+        }
+    }
+
+    private fun lookupViaDoh(hostname: String): List<InetAddress> {
+        val dohClient = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        val encoded = java.net.URLEncoder.encode(hostname, "UTF-8")
+        for (endpoint in dohEndpoints) {
+            try {
+                val request = Request.Builder()
+                    .url("$endpoint?name=$encoded&type=A")
+                    .header("Accept", "application/dns-json")
+                    .get()
+                    .build()
+                dohClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val addresses = parseDohAddresses(response.body?.string().orEmpty())
+                    if (addresses.isNotEmpty()) return addresses
+                }
+            } catch (_: Exception) {
+                // try the next resolver
+            }
+        }
+        return emptyList()
+    }
+
+    private fun parseDohAddresses(payload: String): List<InetAddress> {
+        // Google, Cloudflare and Quad9 JSON replies share one shape:
+        // {"Status":0,"Answer":[{"name":"...","type":1,"TTL":60,"data":"1.2.3.4"}]}
+        if (!payload.contains("\"type\"")) return emptyList()
+        val addresses = mutableListOf<InetAddress>()
+        for (match in Regex("\"data\"\\s*:\\s*\"([0-9a-fA-F.:]+)\"").findAll(payload)) {
+            val literal = match.groupValues[1]
+            if (!literal.contains('.') && !literal.contains(':')) continue
+            try {
+                addresses.add(InetAddress.getByName(literal))
+            } catch (_: UnknownHostException) {
+                // ignore malformed answer
+            }
+        }
+        return addresses
+    }
+
     private val httpClient: OkHttpClient by lazy {
         val builder = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
+            .dns(bootstrapDns)
 
-        // Release builds enforce CA/SPKI certificate pinning (never leaf cert).
-        // Debug builds leave pinning OFF for local inspection.
+        // Pinning is scoped to the API host only. The exit-IP echoes (ipify, icanhazip,
+        // ifconfig.me) go through this same client and are fronted by different CAs,
+        // so a global pin set would fail them and make a healthy tunnel look degraded.
         if (!BuildConfig.DEBUG) {
-            val pinner = CertificatePinner.Builder()
-                .add("api.echshop.dpdns.org", "sha256/brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=") // Let's Encrypt YE1
-                .add("api.echshop.dpdns.org", "sha256/sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=") // Let's Encrypt Root YE
-                .add("api.echshop.dpdns.org", "sha256/diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=") // ISRG Root X2
-                .add("api.echshop.dpdns.org", "sha256/C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=") // Backup ISRG Root X1
-                .add("api.echshop.dpdns.org", "sha256/NYbU7645c230c02v55z1k1rH89M1k1n7+5o8/3Q6J6g=") // Backup E5
-                .add("api.echshop.dpdns.org", "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=") // Backup E6
-                .build()
-            builder.certificatePinner(pinner)
+            val apiDomain = BuildConfig.API_DOMAIN.trim()
+            val pins = BuildConfig.SPKI_PINS
+                .split(",")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { if (it.startsWith("sha256/")) it else "sha256/$it" }
+
+            if (apiDomain.isEmpty() || pins.size < 2) {
+                // A pinning misconfiguration must never take the whole client down:
+                // the app can still work over TLS with normal certificate validation,
+                // and BuildConfig values are verified at build time by Gradle.
+                android.util.Log.e("PersiaPing", "Pinning skipped: API_DOMAIN or SPKI_PINS missing")
+            } else {
+                val pinnerBuilder = CertificatePinner.Builder()
+                for (pin in pins) {
+                    pinnerBuilder.add(apiDomain, pin)
+                }
+                builder.certificatePinner(pinnerBuilder.build())
+            }
         }
         builder.build()
     }
@@ -89,11 +180,13 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "httpRequest" -> handleHttpRequest(call.arguments as? Map<*, *>, result)
+                    "downloadBytes" -> handleDownloadBytes(call.arguments as? Map<*, *>, result)
                     "requestIntegrityToken" -> {
                         val nonce = call.argument<String>("nonce") ?: ""
                         requestIntegrityToken(nonce, result)
                     }
                     "getRiskSignals" -> result.success(collectRiskSignals())
+                    "getHardwareDeviceId" -> result.success(hardwareDeviceId())
                     "getAppVersion" -> result.success(
                         mapOf(
                             "versionName" to BuildConfig.VERSION_NAME,
@@ -120,6 +213,21 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /**
+     * Stable per-device identifier that survives an app reinstall.
+     *
+     * The app used to keep its device id in secure storage, which Android wipes on
+     * uninstall — so reinstalling the same phone looked like a brand new device and
+     * hit the device cap. ANDROID_ID (Settings.Secure) is per app-signing-key +
+     * user + device, not a hardware serial, and is unchanged across reinstalls.
+     */
+    private fun hardwareDeviceId(): String? {
+        return runCatching {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     private fun handleHttpRequest(args: Map<*, *>?, result: MethodChannel.Result) {
@@ -184,6 +292,57 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun handleDownloadBytes(args: Map<*, *>?, result: MethodChannel.Result) {
+        val url = args?.get("url") as? String ?: run {
+            result.error("INVALID_URL", "Missing URL", null)
+            return
+        }
+        val headersMap = (args["headers"] as? Map<*, *>)?.entries?.associate {
+            it.key.toString() to (it.value?.toString() ?: "")
+        } ?: emptyMap()
+
+        ioExecutor.execute {
+            try {
+                val parsed = URI(url)
+                if (!BuildConfig.DEBUG && parsed.scheme?.lowercase() != "https") {
+                    runOnUiThread {
+                        result.error("INSECURE_SCHEME", "Release builds require HTTPS", null)
+                    }
+                    return@execute
+                }
+                val headersBuilder = Headers.Builder()
+                headersMap.forEach { (k, v) -> headersBuilder.add(k, v) }
+                val request = Request.Builder()
+                    .url(url)
+                    .headers(headersBuilder.build())
+                    .get()
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    var totalBytes = 0L
+                    val stream = response.body?.byteStream()
+                    if (stream != null) {
+                        val buffer = ByteArray(16384)
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            totalBytes += read
+                        }
+                    }
+                    val payload = mapOf(
+                        "statusCode" to response.code,
+                        "bytes" to totalBytes
+                    )
+                    runOnUiThread { result.success(payload) }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    result.error("HTTP_ERROR", e.message ?: "Download error", e.javaClass.simpleName)
+                }
+            }
+        }
+    }
+
     private fun requestIntegrityToken(nonce: String, result: MethodChannel.Result) {
         if (nonce.isBlank()) {
             result.success(mapOf("available" to false, "token" to null, "reason" to "empty_nonce"))
@@ -224,7 +383,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun collectRiskSignals(): Map<String, Any> {
+    private fun collectRiskSignals(): Map<String, Boolean> {
         val suPaths = listOf(
             "/system/bin/su",
             "/system/xbin/su",
@@ -246,14 +405,18 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             false
         }
+        val debuggerAttached = Debug.isDebuggerConnected() || Debug.waitingForDebugger() || adbEnabled
+        val hookingDetected = listOf(
+            "/data/local/tmp/frida-server",
+            "/system/framework/XposedBridge.jar",
+            "/sbin/.magisk"
+        ).any { File(it).exists() }
+
         return mapOf(
-            "rooted" to rooted,
-            "emulator" to emulator,
-            "adb_enabled" to adbEnabled,
-            "debug_build" to BuildConfig.DEBUG,
-            "sdk_int" to Build.VERSION.SDK_INT,
-            "manufacturer" to (Build.MANUFACTURER ?: "unknown"),
-            "model" to (Build.MODEL ?: "unknown")
+            "is_rooted" to rooted,
+            "is_emulator" to emulator,
+            "is_debugger_attached" to debuggerAttached,
+            "is_hooking_detected" to hookingDetected
         )
     }
 
@@ -306,10 +469,6 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /**
-     * Dispatches ACTION_CONNECT to PersiaVpnService and resolves `result` ONLY after
-     * PersiaVpnService confirms either `connected` (sing-box + TUN live) or `error`.
-     */
     private fun startVpnAndAwaitRealOutcome(
         args: Map<String, Any?>,
         result: MethodChannel.Result

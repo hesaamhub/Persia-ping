@@ -524,6 +524,9 @@ class VpnConnectResult {
   final String? serverName;
   final int? connectedSinceMs;
 
+  /// Last line sing-box logged that looked like an error (start or runtime).
+  final String? coreLogHint;
+
   const VpnConnectResult({
     required this.connected,
     required this.state,
@@ -532,6 +535,7 @@ class VpnConnectResult {
     this.coreVersion,
     this.serverName,
     this.connectedSinceMs,
+    this.coreLogHint,
   });
 
   factory VpnConnectResult.fromMap(Map<String, dynamic> map) {
@@ -545,6 +549,7 @@ class VpnConnectResult {
       coreVersion: map['coreVersion']?.toString(),
       serverName: map['serverName']?.toString(),
       connectedSinceMs: (map['connectedSinceMs'] as num?)?.toInt(),
+      coreLogHint: map['coreLogHint']?.toString(),
     );
   }
 

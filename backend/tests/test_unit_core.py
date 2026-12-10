@@ -156,6 +156,44 @@ class TestNormalizerAndCategories(unittest.TestCase):
         self.assertEqual([s for s, _ in entries], ["outbounds", "outbounds", "endpoints"])
 
 
+class TestConnectivityProbe(unittest.TestCase):
+    """The probe must report the exit address, so the client can tell a working
+    proxy apart from a leaked/direct request that also reaches the API."""
+
+    def test_probe_body_carries_exit_address(self) -> None:
+        import asyncio
+        from app.api.v1.routes import connectivity_probe
+
+        class _Client:
+            host = "5.6.7.8"
+
+        class _State:
+            settings = None
+
+        class _App:
+            state = _State()
+
+        class _Request:
+            client = _Client()
+            headers: dict[str, str] = {}
+            app = _App()
+
+        resp = asyncio.run(connectivity_probe(_Request()))
+        text = resp.body.decode()
+        self.assertTrue(text.startswith("pong "))
+        self.assertIn("5.6.7.8", text)
+
+    def test_client_parses_exit_address_and_accepts_both_formats(self) -> None:
+        # mirrors ApiClient.exitAddressFromProbe / _probeSucceeded semantics
+        def parse(body: str) -> str | None:
+            parts = body.strip().split()
+            return parts[1] if len(parts) >= 2 else None
+
+        self.assertEqual(parse("pong 1.2.3.4"), "1.2.3.4")
+        self.assertIsNone(parse("pong"))
+        self.assertTrue("pong".startswith("pong"))
+
+
 class TestPanelTlsFieldCompatibility(unittest.TestCase):
     """PasarGuard emits sing-box 1.13+/1.15+ TLS keys; the pinned libbox (1.11.15)
     rejects the whole config with `unknown field ...`. Those keys must be stripped

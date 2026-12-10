@@ -1090,16 +1090,18 @@ async def servers_diagnostics(
 
 
 @router.get("/connectivity/probe", include_in_schema=False)
-async def connectivity_probe() -> Response:
+async def connectivity_probe(request: Request) -> Response:
     """
-    Tiny response the Android app uses to prove the tunnel actually carries traffic.
+    Response the Android app uses to prove the tunnel actually carries traffic.
 
-    It deliberately echoes the client's source address, so the app can tell a real
-    proxy exit apart from a plain-text request (and from being offline). Only the
-    peer IP is exposed; nothing about the caller is stored.
+    The body carries the exit address the request arrived from. The app compares it
+    with the address it saw before connecting: same address means the traffic never
+    left through the proxy, which is exactly the "green but nothing works" case.
+    Only the peer IP is touched; nothing about the caller is stored.
     """
+    exit_ip = get_client_ip(request)
     return Response(
-        content=b"pong",
+        content=b"pong " + exit_ip.encode("utf-8", "ignore"),
         media_type="text/plain",
         headers={"Cache-Control": "no-store, max-age=0"},
     )

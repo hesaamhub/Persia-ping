@@ -89,6 +89,7 @@ class _FakeApiClient extends ApiClient {
   final bool healthOk;
   final SpeedFileDownload? speedDownload;
   final bool tunnelVerified;
+  final bool exitChanged;
   int tunnelProbes = 0;
 
   _FakeApiClient({
@@ -96,6 +97,7 @@ class _FakeApiClient extends ApiClient {
     this.healthOk = true,
     this.speedDownload,
     this.tunnelVerified = true,
+    this.exitChanged = true,
   }) : super(
           nativeBridge: _FakeNativeBridge(),
           baseUrlOverride: 'https://api.persiaping.test',
@@ -116,6 +118,22 @@ class _FakeApiClient extends ApiClient {
     return tunnelVerified;
   }
 
+  bool directAddressRemembered = false;
+  bool rememberBaselineFails = false;
+
+  @override
+  Future<bool> verifyTunnelChangedExit() async {
+    tunnelProbes += 1;
+    // Without a recorded baseline the real client must never claim success.
+    if (!directAddressRemembered) return false;
+    return tunnelVerified && exitChanged;
+  }
+
+  @override
+  Future<void> rememberDirectExitAddress() async {
+    directAddressRemembered = !rememberBaselineFails;
+  }
+
   @override
   Future<SpeedFileDownload> downloadSpeedFile({
     required String accessToken,
@@ -128,6 +146,7 @@ class _FakeApiClient extends ApiClient {
 class _FakeNativeBridge extends NativeBridge {
   VpnConnectResult nextConnectResult;
   int connectCalls = 0;
+  int disconnectCalls = 0;
   String? lastConfigJson;
 
   _FakeNativeBridge({
@@ -150,14 +169,16 @@ class _FakeNativeBridge extends NativeBridge {
   }
 
   @override
+  Future<void> disconnectVpn() async {
+    disconnectCalls += 1;
+  }
+
+  @override
   Future<VpnConnectResult> getVpnStatus() async =>
       const VpnConnectResult(connected: false, state: 'disconnected');
 
   @override
   Stream<VpnConnectResult> vpnEvents() => const Stream.empty();
-
-  @override
-  Future<void> disconnectVpn() async {}
 
   @override
   Future<NativeHttpResponse?> httpRequest({
@@ -494,6 +515,143 @@ void main() {
     expect(controller.vpnPhase, VpnConnectionPhase.degraded);
     expect(controller.connectedSince, isNull);
     expect(controller.errorMessage, isNotNull);
+  });
+
+  test('AppController tears the tunnel down when the exit address never changes',
+      () async {
+    // The probe answers, but from the same address as before connecting: traffic
+    // never rode the proxy, so this must NOT be shown as connected.
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final fakeApi = _FakeApiClient(
+      configToReturn: const RemoteAppConfig(),
+      tunnelVerified: true,
+      exitChanged: false,
+    );
+    final controller = AppController(
+      api: fakeApi,
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    await controller.toggleVpnConnection();
+
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
+    expect(controller.connectedSince, isNull);
+    expect(controller.errorMessage, contains('EXIT_ADDRESS_UNCHANGED'));
+    // A tunnel that carries nothing must not keep hijacking traffic.
+    expect(fakeNative.disconnectCalls, greaterThan(0));
+  });
+
+  test('AppController reports connected only when the exit address changed', () async {
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    await controller.toggleVpnConnection();
+
+    expect(controller.vpnPhase, VpnConnectionPhase.connected);
+  });
+
+  test('Cancelling while verifying disconnects instead of finishing the attempt',
+      () async {
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final fakeApi = _FakeApiClient(
+      configToReturn: const RemoteAppConfig(),
+      tunnelVerified: false,
+    );
+    final controller = AppController(
+      api: fakeApi,
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    // Start connecting and cancel before the verification loop can finish.
+    final connecting = controller.toggleVpnConnection();
+    await Future<void>.delayed(Duration.zero);
+    await controller.toggleVpnConnection();
+    await connecting;
+
+    expect(controller.vpnPhase, VpnConnectionPhase.disconnected);
+    expect(fakeNative.disconnectCalls, greaterThan(0));
+  });
+
+  test('No baseline exit address means no "connected" claim', () async {
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final fakeApi = _FakeApiClient(configToReturn: const RemoteAppConfig());
+    // Simulates the probe endpoint being unreachable while the tunnel was down.
+    fakeApi.rememberBaselineFails = true;
+    final controller = AppController(
+      api: fakeApi,
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    await controller.toggleVpnConnection();
+
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
+    expect(fakeNative.disconnectCalls, greaterThan(0));
+  });
+
+  test('A failed attempt is retried, not "cancelled" into a no-op', () async {
+    final fakeNative = _FakeNativeBridge(
+      nextConnectResult: const VpnConnectResult(
+        connected: true,
+        state: 'connected',
+        coreVersion: '1.11.15',
+      ),
+    );
+    final fakeApi = _FakeApiClient(
+      configToReturn: const RemoteAppConfig(),
+      tunnelVerified: true,
+      exitChanged: false,
+    );
+    final controller = AppController(
+      api: fakeApi,
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    await controller.toggleVpnConnection(); // fails, marked failed-closed
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
+    final callsAfterFailure = fakeNative.connectCalls;
+
+    // CTA reads "Retry" here, so this tap must start a new attempt (and fail again
+    // for the same reason, which is fine — what matters is that it did try).
+    await controller.toggleVpnConnection();
+    expect(fakeNative.connectCalls, callsAfterFailure + 1);
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
   });
 
   testWidgets('HomeScreen displays real VPN error banner when connection fails closed',

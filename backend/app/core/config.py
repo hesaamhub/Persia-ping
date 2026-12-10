@@ -91,6 +91,12 @@ class Settings(BaseSettings):
 
     # Google Sign-In & Android Play Integrity
     GOOGLE_CLIENT_ID: str = ""
+    # Some datacentre IP ranges get 403 from Google's certificate endpoint. Point
+    # this at a reachable mirror/proxy that returns the same JSON key set.
+    GOOGLE_CERTS_URL: str = "https://www.googleapis.com/oauth2/v1/certs"
+    # Offline copy of that key set (`kid -> x509 cert` JSON) used when the endpoint
+    # is unreachable, e.g. when the container's egress is filtered but the host is not.
+    GOOGLE_CERTS_JSON: str = ""
     ANDROID_PACKAGE_NAME: str = "com.persiaping.app"
     PLAY_INTEGRITY_ENFORCE: bool = False
     GOOGLE_PLAY_INTEGRITY_CREDENTIALS_JSON: str = ""

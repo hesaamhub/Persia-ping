@@ -628,6 +628,24 @@ class _LocationsScreenState extends State<LocationsScreen> {
                                   ),
                                 ),
                               ],
+                              // Never an unexplained empty list: say what failed.
+                              if (_filter == _LocationFilter.all &&
+                                  (c.bindBlockMessage ?? c.errorMessage)
+                                          ?.trim()
+                                          .isNotEmpty ==
+                                      true) ...[
+                                const SizedBox(height: 6),
+                                Text(
+                                  (c.bindBlockMessage ?? c.errorMessage)!.trim(),
+                                  textAlign: TextAlign.center,
+                                  textDirection: TextDirection.ltr,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    color: muted,
+                                    height: 1.4,
+                                  ),
+                                ),
+                              ],
                               const SizedBox(height: 14),
                               PrimaryPillButton(
                                 label: _filter != _LocationFilter.all

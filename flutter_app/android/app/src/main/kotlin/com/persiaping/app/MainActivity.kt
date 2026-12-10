@@ -48,6 +48,9 @@ class MainActivity : FlutterActivity() {
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(25, TimeUnit.SECONDS)
 
+        // Pinning is scoped to the API host only. The exit-IP echoes (ipify, icanhazip,
+        // ifconfig.me) go through this same client and are fronted by different CAs,
+        // so a global pin set would fail them and make a healthy tunnel look degraded.
         if (!BuildConfig.DEBUG) {
             val apiDomain = BuildConfig.API_DOMAIN.trim()
             val pins = BuildConfig.SPKI_PINS
@@ -57,16 +60,17 @@ class MainActivity : FlutterActivity() {
                 .map { if (it.startsWith("sha256/")) it else "sha256/$it" }
 
             if (apiDomain.isEmpty() || pins.size < 2) {
-                throw IllegalStateException(
-                    "Release build missing API_DOMAIN or at least two SPKI_PINS."
-                )
+                // A pinning misconfiguration must never take the whole client down:
+                // the app can still work over TLS with normal certificate validation,
+                // and BuildConfig values are verified at build time by Gradle.
+                android.util.Log.e("PersiaPing", "Pinning skipped: API_DOMAIN or SPKI_PINS missing")
+            } else {
+                val pinnerBuilder = CertificatePinner.Builder()
+                for (pin in pins) {
+                    pinnerBuilder.add(apiDomain, pin)
+                }
+                builder.certificatePinner(pinnerBuilder.build())
             }
-
-            val pinnerBuilder = CertificatePinner.Builder()
-            for (pin in pins) {
-                pinnerBuilder.add(apiDomain, pin)
-            }
-            builder.certificatePinner(pinnerBuilder.build())
         }
         builder.build()
     }

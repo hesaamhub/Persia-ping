@@ -35,9 +35,12 @@ class SingboxConfigBuilder {
           ];
 
     final Map<String, dynamic> config = {
+      // Logging stays on at warn level: libbox forwards these lines to the app, and
+      // they are the only way to explain "tunnel up, nothing flows" (bad handshake,
+      // DNS loop, rejected outbound). The ring buffer keeps just the last line.
       'log': {
-        'disabled': true,
-        'level': 'error',
+        'disabled': false,
+        'level': 'warn',
       },
       'dns': {
         'servers': [

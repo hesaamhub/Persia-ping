@@ -764,7 +764,7 @@ class AppController extends ChangeNotifier {
             : 'Tunnel started but no traffic flows through it; it was closed.';
         // Surface the core's own complaint (bad UUID, dead exit, TLS failure) rather
         // than a generic message, otherwise nobody can tell why it failed.
-        errorMessage = (hint == null || hint.isEmpty) ? base : '$base [$hint]';
+        errorMessage = hint.isEmpty ? base : '$base [$hint]';
       }
     } else {
       vpnPhase = VpnConnectionPhase.disconnected;

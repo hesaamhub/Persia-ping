@@ -1602,6 +1602,42 @@ void main() {
     expect(outbounds.first['tag'], 'proxy');
   });
 
+  test(
+      'SingboxConfigBuilder resolves the proxy server hostname via bootstrap-dns (no DNS loop)',
+      () {
+        const node = VpnServerNode(
+          id: 'de-vless-01',
+          countryCode: 'DE',
+          countryName: 'Germany',
+          countryNameFa: 'آلمان',
+          city: 'Frankfurt',
+          cityFa: 'فرانکفورت',
+          host: 'de.example.com',
+          port: 443,
+          latencyMs: 80,
+          loadPercent: 20,
+          singboxSection: 'outbounds',
+          singboxConfig: {
+            'type': 'vless',
+            'server': 'de.example.com',
+            'server_port': 443,
+            'uuid': '00000000-0000-0000-0000-000000000000',
+          },
+        );
+        final decoded = jsonDecode(SingboxConfigBuilder.buildConfigJson(node))
+            as Map<String, dynamic>;
+        final dns = decoded['dns'] as Map<String, dynamic>;
+        final rules = dns['rules'] as List;
+        expect(
+          rules.any((r) => r['outbound'] == 'any' && r['server'] == 'bootstrap-dns'),
+          isTrue,
+        );
+        final bootstrap =
+            (dns['servers'] as List).firstWhere((s) => s['tag'] == 'bootstrap-dns');
+        expect(bootstrap.containsKey('detour'), isFalse);
+        expect(dns['final'], 'remote-dns');
+      });
+
   testWidgets('AboutLicensesScreen renders GPL-3.0, sing-box credit, source link, and opens URLs in EN and FA',
       (tester) async {
     final openedUris = <Uri>[];

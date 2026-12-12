@@ -162,6 +162,7 @@ def decode_access_token(token: str, settings: Settings, expected_role: str = "us
 
 _CERTS_CACHE_PATH = "/tmp/.google_oauth2_certs.json"
 _CERTS_CACHE_TTL_SECONDS = 12 * 60 * 60
+_CERTS_FETCH_TIMEOUT_SECONDS = 6
 
 
 class _CachedCertsRequest:
@@ -186,6 +187,9 @@ class _CachedCertsRequest:
 
     def __call__(self, url: str, method: str = "GET", **kwargs: Any) -> Any:
         self._last_error = None
+        # google-auth defaults to a 120 s timeout; a filtered route to googleapis.com must fall
+        # back to the cached keys within seconds, not minutes.
+        kwargs.setdefault("timeout", _CERTS_FETCH_TIMEOUT_SECONDS)
         try:
             response = self._inner(url, method=method, **kwargs)
         except Exception as exc:  # network/proxy/TLS failure

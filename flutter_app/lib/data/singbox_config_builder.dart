@@ -51,10 +51,19 @@ class SingboxConfigBuilder {
             'detour': proxyTag,
           },
           {
+            // Plain DNS over the physical network (the default dialer is protected by
+            // auto_detect_interface). No `detour`: pointing a DNS server at an empty
+            // `direct` outbound is rejected by some sing-box versions.
             'tag': 'bootstrap-dns',
             'address': '1.1.1.1',
-            'detour': directTag,
           },
+        ],
+        'rules': [
+          // Resolving the PROXY SERVER's own hostname must never go through the proxy
+          // (remote-dns detours via `proxy`, which needs the address it is resolving):
+          // that is the classic "tunnel up, nothing flows" DNS loop whenever a panel
+          // host is a domain instead of an IP.
+          {'outbound': 'any', 'server': 'bootstrap-dns'},
         ],
         'final': 'remote-dns',
         'strategy': 'prefer_ipv4',

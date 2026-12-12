@@ -41,6 +41,10 @@ services:
     build:
       context: ../backend
       dockerfile: Dockerfile
+      # Some hosts (notably Iranian VPS carriers) cannot resolve or reach PyPI from
+      # inside a container network, while the host itself can. Build on the host
+      # network so image builds never depend on container DNS.
+      network: host
     restart: unless-stopped
     env_file:
       - .env
@@ -69,6 +73,7 @@ services:
     build:
       context: ../backend
       dockerfile: Dockerfile
+      network: host
     profiles:
       - migrate
     env_file:

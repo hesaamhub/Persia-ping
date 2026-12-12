@@ -639,10 +639,6 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             val active = cm.activeNetwork
             val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
             if (active != null && activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) return active
-            val underlying = underlyingNetworks?.firstOrNull { network ->
-                cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-            }
-            if (underlying != null) return underlying
             return cm.allNetworks.asSequence()
                 .filter { network ->
                     val caps = cm.getNetworkCapabilities(network)

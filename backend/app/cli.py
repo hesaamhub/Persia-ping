@@ -272,6 +272,121 @@ async def diagnose_user_servers(*, db: AsyncSession, email: str, settings: Setti
     return 0
 
 
+
+async def resync_panel_subscriptions(*, db: AsyncSession, settings: Settings) -> int:
+    """
+    Re-point every active panel slot at its *live* upstream subscription URL.
+
+    Needed after the PasarGuard panel (or its domain) is rebuilt: the panel URL is
+    baked into the stored subscription link, so every encrypted_sub_url still points
+    at the old host and each user's server list fails to load. The upstream user is
+    re-read, its current subscription_url is re-encrypted and stored. Passwords are
+    untouched — nothing rotates on the panel side.
+    """
+    from app.services.panel_client import PanelClient
+
+    client = PanelClient(settings)
+    encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
+    rows = (
+        await db.scalars(
+            select(PanelAccount).where(
+                PanelAccount.status == "active",
+                PanelAccount.encrypted_sub_url.is_not(None),
+            )
+        )
+    ).all()
+    if not rows:
+        print("No active panel accounts to resync.")
+        await client.close()
+        return 0
+
+    updated = 0
+    missing: list[str] = []
+    failed: list[str] = []
+    try:
+        for acc in rows:
+            try:
+                info = await client.get_user(acc.panel_username, use_cache=False)
+            except Exception as exc:
+                failed.append(f"{acc.panel_username} (panel error {type(exc).__name__})")
+                continue
+            if not info:
+                missing.append(acc.panel_username)
+                continue
+            fresh_url = str(info.get("subscription_url", "") or "").strip()
+            if not fresh_url:
+                failed.append(f"{acc.panel_username} (no subscription_url)")
+                continue
+            if encryptor.decrypt(acc.encrypted_sub_url) == fresh_url:
+                continue
+            acc.encrypted_sub_url = encryptor.encrypt(fresh_url)
+            updated += 1
+    finally:
+        await client.close()
+
+    if updated:
+        await db.commit()
+    print(f"panel accounts scanned : {len(rows)}")
+    print(f"subscription URLs fixed: {updated}")
+    if missing:
+        print(f"missing on panel       : {len(missing)} -> run rebind-device-slots for these")
+        for name in missing:
+            print(f"  - {name}")
+    if failed:
+        print(f"failed                 : {len(failed)}")
+        for name in failed:
+            print(f"  - {name}")
+    return 0
+
+
+async def rebind_device_slots(*, db: AsyncSession, settings: Settings, email: Optional[str]) -> int:
+    """
+    Remove panel accounts whose upstream user no longer exists (panel rebuilt from
+    scratch) and clear the affected device slot, so POST /v1/devices/bind can
+    provision a brand-new panel user for that device.
+    """
+    from app.models import Device
+    from app.services.panel_client import PanelClient
+
+    client = PanelClient(settings)
+    stmt = select(PanelAccount).where(PanelAccount.status == "active")
+    if email:
+        user = await db.scalar(select(User).where(User.email == email.strip()))
+        if user is None:
+            print(f"user '{email}' not found", file=sys.stderr)
+            await client.close()
+            return 1
+        stmt = stmt.where(PanelAccount.user_id == user.id)
+    rows = (await db.scalars(stmt)).all()
+
+    orphans = 0
+    try:
+        for acc in rows:
+            try:
+                info = await client.get_user(acc.panel_username, use_cache=False)
+            except Exception as exc:
+                print(f"skip {acc.panel_username}: panel error {type(exc).__name__}", file=sys.stderr)
+                continue
+            if info:
+                continue
+            acc.status = "deleted"
+            acc.needs_revoke_retry = False
+            if acc.device_id:
+                device = await db.get(Device, acc.device_id)
+                if device is not None:
+                    device.slot_index = None
+                    device.slot_bound_at = None
+            orphans += 1
+    finally:
+        await client.close()
+
+    if orphans:
+        await db.commit()
+    print(f"panel accounts inspected: {len(rows)}")
+    print(f"orphaned slots cleared  : {orphans}")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="Persia Ping ops CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -303,6 +418,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     diag_cmd.add_argument("--email", required=True, help="Account email to diagnose")
 
+    subparsers.add_parser(
+        "resync-panel-subscriptions",
+        help="Re-store every active panel slot's live subscription URL (after a panel/domain move)",
+    )
+
+    rebind_cmd = subparsers.add_parser(
+        "rebind-device-slots",
+        help="Clear slots whose upstream panel user no longer exists so devices can re-bind",
+    )
+    rebind_cmd.add_argument("--email", default=None, help="Limit to one account email")
+
     args = parser.parse_args(argv)
     if args.command == "reencrypt-fields":
         try:
@@ -319,6 +445,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
         try:
             return asyncio.run(_run())
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "resync-panel-subscriptions":
+        async def _run_resync() -> int:
+            settings = get_settings()
+            async with AsyncSessionLocal() as session:
+                return await resync_panel_subscriptions(db=session, settings=settings)
+        try:
+            return asyncio.run(_run_resync())
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "rebind-device-slots":
+        async def _run_rebind() -> int:
+            settings = get_settings()
+            async with AsyncSessionLocal() as session:
+                return await rebind_device_slots(
+                    db=session, settings=settings, email=args.email
+                )
+        try:
+            return asyncio.run(_run_rebind())
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2

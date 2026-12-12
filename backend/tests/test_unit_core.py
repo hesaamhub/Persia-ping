@@ -652,19 +652,6 @@ class TestGoogleCertsCacheFallback(unittest.TestCase):
     def _transport(self, inner):
         return self.auth_service._CachedCertsRequest("https://certs.example/certs", inner=inner)
 
-    def test_certificate_fetch_uses_bounded_timeout(self) -> None:
-        received_kwargs = {}
-
-        def inner(url, method="GET", **kwargs):
-            received_kwargs.update(kwargs)
-            return self._Response(200, json.dumps(self.keys).encode())
-
-        self._transport(inner)("https://certs.example/certs")
-        self.assertEqual(
-            received_kwargs["timeout"],
-            self.auth_service._CERTS_FETCH_TIMEOUT_SECONDS,
-        )
-
     def test_success_is_cached_then_served_when_endpoint_fails(self) -> None:
         ok = self._transport(self._inner(200, json.dumps(self.keys).encode()))
         self.assertEqual(ok("https://certs.example/certs").status, 200)

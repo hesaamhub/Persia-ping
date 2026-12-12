@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import secrets
@@ -110,9 +109,6 @@ from app.services.tetra98_crypto import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Orders that expired locally but may still have been paid at the gateway.
-_LATE_PAYMENT_GRACE = timedelta(hours=48)
 
 router = APIRouter(prefix="/v1", tags=["v1"])
 
@@ -361,7 +357,7 @@ async def auth_google(
     )
 
     try:
-        g_info = await asyncio.to_thread(verify_google_id_token, body.id_token, settings)
+        g_info = verify_google_id_token(body.id_token, settings)
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
 
@@ -1390,13 +1386,8 @@ async def get_order_status(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
     now = datetime.now(timezone.utc)
-    order_pk = order.id
-    # Re-check pending orders, and recently expired ones too: a payment that completes right
-    # at the expiry boundary must still be fulfilled (never trust the client; ask the gateway).
-    recheck = order.status == "pending" or (
-        order.status == "expired" and order.expires_at > now - _LATE_PAYMENT_GRACE
-    )
-    if recheck and order.gateway_token:
+    # If still pending, check server-side via Tetra98 POST /payments/{token}/verify (never trust client!)
+    if order.status == "pending" and order.gateway_token:
         try:
             verify_resp = await payment_provider.verify_payment(order.gateway_token)
             gw_status = str(verify_resp.get("status", "")).lower()
@@ -1417,17 +1408,11 @@ async def get_order_status(
                         panel_client=panel_client,
                         settings=settings,
                     )
-            elif gw_status == "expired" and order.status == "pending":
+            elif gw_status == "expired":
                 order.status = "expired"
                 await db.commit()
         except PaymentProviderError:
             pass
-        except Exception:
-            # Panel outage / DB hiccup while provisioning: the webhook retry (or the next poll)
-            # will finish the job. The client must see a pending order, not an HTTP 500.
-            logger.exception("order_status_fulfillment_failed order=%s", order_pk)
-            await db.rollback()
-            order = await db.scalar(select(Order).where(Order.id == order_pk))
 
     if order.status == "pending" and order.expires_at <= now:
         order.status = "expired"
@@ -1493,17 +1478,11 @@ async def payment_return_callback(
                     result_state = "paid"
                 else:
                     gw_status = str(verify_resp.get("status", "pending")).lower()
-                    if gw_status == "expired" and order.status == "pending":
+                    if gw_status == "expired":
                         order.status = "expired"
                         await db.commit()
                     result_state = gw_status
             except PaymentProviderError:
-                result_state = "pending"
-            except Exception:
-                # e.g. panel down while provisioning. Always bounce the user back to the app
-                # (it polls /orders/{id}); the webhook retry completes the fulfillment.
-                logger.exception("payment_return_fulfillment_failed order=%s", order_id_param)
-                await db.rollback()
                 result_state = "pending"
 
     query = urlencode({"order_id": order_id_param, "state": result_state})

@@ -94,29 +94,6 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         @Volatile
         internal var lastCoreLogLine: String? = null
 
-        /** Newest distinct problem lines from sing-box (WARN/ERROR/FATAL), oldest first. */
-        private val coreLogTail = ArrayDeque<String>()
-        private const val CORE_LOG_TAIL_LINES = 3
-
-        private fun recordCoreProblem(line: String) {
-            synchronized(coreLogTail) {
-                if (coreLogTail.lastOrNull() == line) return
-                coreLogTail.addLast(line)
-                while (coreLogTail.size > CORE_LOG_TAIL_LINES) coreLogTail.removeFirst()
-                // One field feeds every consumer (start errors, runtime hint, UI): keep the
-                // last few lines instead of only the newest, which is often a benign repeat
-                // of an unrelated warning that hides the real cause.
-                lastCoreLogLine = coreLogTail.joinToString(" ¦ ").take(480)
-            }
-        }
-
-        private fun clearCoreProblems() {
-            synchronized(coreLogTail) {
-                coreLogTail.clear()
-                lastCoreLogLine = null
-            }
-        }
-
         @Volatile
         private var libboxInitialized: Boolean = false
 
@@ -216,7 +193,7 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             stopTunnel(emitDisconnected = false)
             lastErrorCode = null
             lastErrorMessage = null
-            clearCoreProblems()
+            lastCoreLogLine = null
             currentServerName = serverName
             emitState(state = "connecting", errorCode = null, errorMessage = null)
 
@@ -595,11 +572,7 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             trimmed.contains("FATAL", ignoreCase = true) ||
             trimmed.contains("WARN", ignoreCase = true)
         ) {
-            recordCoreProblem(trimmed.take(160))
-        }
-        if (BuildConfig.DEBUG) {
-            // `adb logcat -s PersiaCore` shows the full core log in debug builds.
-            android.util.Log.w("PersiaCore", trimmed.take(500))
+            lastCoreLogLine = trimmed.take(240)
         }
     }
 

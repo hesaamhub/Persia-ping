@@ -319,30 +319,12 @@ class ApiClient {
   /// directly from the app — that request goes through the TUN — and requires the answer
   /// to differ from the address seen before connecting.
   Future<bool> verifyTunnelChangedExit() async {
-    lastTunnelCheckReason = null;
     final direct = _directExitAddress;
-    if (direct == null || direct.isEmpty) {
-      // We never learned our physical address, so nothing can be compared.
-      lastTunnelCheckReason = 'EXIT_BASELINE_UNAVAILABLE';
-      return false;
-    }
+    if (direct == null || direct.isEmpty) return false;
     final proxied = await _fetchExitIp(throughTunnel: true);
-    if (proxied == null || proxied.isEmpty) {
-      // Nothing answered through the tunnel: dead proxy, DNS loop or blocked echo hosts.
-      lastTunnelCheckReason = 'EXIT_ECHO_UNREACHABLE';
-      return false;
-    }
-    if (proxied == direct) {
-      lastTunnelCheckReason = 'EXIT_ADDRESS_UNCHANGED';
-      return false;
-    }
-    return true;
+    if (proxied == null || proxied.isEmpty) return false;
+    return proxied != direct;
   }
-
-  /// Machine-readable reason the last [verifyTunnelChangedExit] returned false
-  /// (`null` when it succeeded or has not run). Shown to the user so "tunnel up, no
-  /// traffic" can be told apart from "could not measure".
-  String? lastTunnelCheckReason;
 
   /// Address an independent echo service sees for our connection.
   ///

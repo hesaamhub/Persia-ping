@@ -735,21 +735,12 @@ async def fulfill_paid_order_idempotently(
 
     claim_result = await db.execute(
         update(Order)
-        # A gateway-confirmed payment must win even if the order was already flipped to
-        # "expired" locally (poll/callback race, clock skew, late webhook delivery).
-        .where(Order.id == order_id, Order.status.in_(("pending", "expired")))
+        .where(Order.id == order_id, Order.status == "pending")
         .values(status="paid", paid_at=now)
     )
     if (claim_result.rowcount or 0) != 1:
         await db.rollback()
         refreshed = await db.get(Order, order_id)
-        if refreshed is not None and refreshed.status != "paid":
-            logger.warning(
-                "paid_order_not_fulfilled order=%s local_status=%s gateway_ref=%s",
-                refreshed.order_code,
-                refreshed.status,
-                gateway_ref,
-            )
         return False, refreshed or locked_order
 
     def _to_int(val: Any) -> Optional[int]:

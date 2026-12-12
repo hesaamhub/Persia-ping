@@ -572,7 +572,12 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             trimmed.contains("FATAL", ignoreCase = true) ||
             trimmed.contains("WARN", ignoreCase = true)
         ) {
-            lastCoreLogLine = trimmed.take(240)
+            // Preserve a short diagnostic window rather than only the final
+            // fragment; libbox often emits the useful cause immediately before
+            // a generic tunnel teardown line.
+            val previous = lastCoreLogLine.orEmpty()
+            lastCoreLogLine = (if (previous.isEmpty()) trimmed else "$previous\n$trimmed").takeLast(1200)
+            android.util.Log.w("PersiaPingSingbox", trimmed.take(600))
         }
     }
 
@@ -630,8 +635,28 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             listener.updateDefaultInterface(ifName, ifIndex, isExpensive, false)
         }
 
-        // Seed immediately with active default non-VPN network if available
-        runCatching { notifyNetwork(cm.activeNetwork) }
+        fun physicalNetwork(): Network? {
+            val active = cm.activeNetwork
+            val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+            if (active != null && activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) return active
+            val underlying = underlyingNetworks?.firstOrNull { network ->
+                cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            }
+            if (underlying != null) return underlying
+            return cm.allNetworks.asSequence()
+                .filter { network ->
+                    val caps = cm.getNetworkCapabilities(network)
+                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN).not()
+                }
+                .sortedByDescending { network ->
+                    cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                }
+                .firstOrNull()
+        }
+
+        // Seed only from a physical interface; activeNetwork may be our own TUN.
+        runCatching { notifyNetwork(physicalNetwork()) }
 
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -652,7 +677,8 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             }
 
             override fun onLost(network: Network) {
-                runCatching { notifyNetwork(cm.activeNetwork) }
+                runCatching { notifyNetwork(physicalNetwork()) }
+                runCatching { boxService?.resetNetwork() }
             }
         }
         defaultInterfaceCallback = callback

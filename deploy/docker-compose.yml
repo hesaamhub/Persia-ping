@@ -24,7 +24,9 @@ services:
       --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
       --appendonly yes
       --maxmemory 256mb
-      --maxmemory-policy allkeys-lru
+      # Do not evict rate-limit / nonce keys under memory pressure: eviction would
+      # silently reset security counters. Monitor Redis memory; write failures fail closed.
+      --maxmemory-policy noeviction
     volumes:
       - redis_data:/data
     healthcheck:

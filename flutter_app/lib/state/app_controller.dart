@@ -728,6 +728,7 @@ class AppController extends ChangeNotifier {
       notifyListeners();
 
       final verified = await _verifyTunnelWithRetry(attempt);
+      api.lastTunnelVerificationHint = null;
       final exitChanged = verified && await api.verifyTunnelChangedExit();
       if (_isAttemptCancelled(attempt)) {
         // The user cancelled while we were probing: tear the tunnel down instead
@@ -752,7 +753,8 @@ class AppController extends ChangeNotifier {
         // killed from Android settings).
         // Either the probe never answered (dead tunnel) or it answered from the same
         // address as before connecting (traffic never left through the proxy).
-        final hint = verified ? 'EXIT_ADDRESS_UNCHANGED' : result.coreLogHint;
+        final hint = api.lastTunnelVerificationHint ?? result.coreLogHint ??
+            (verified ? 'EXIT_ADDRESS_UNCHANGED' : 'TUNNEL_PROBE_UNREACHABLE');
         await nativeBridge.disconnectVpn();
         vpnFailedClosed = true;
         vpnPhase = VpnConnectionPhase.degraded;

@@ -23,6 +23,7 @@ from app.core.security_primitives import (
     hash_otp_code,
     hash_password,
     is_disposable_email,
+    normalize_email,
     verify_otp_code,
     verify_password,
     verify_totp_code,
@@ -333,6 +334,9 @@ class TestTetra98PaymentCrypto(unittest.TestCase):
 
 class TestSecurityPrimitivesAndCircuitBreaker(unittest.TestCase):
     def test_otp_disposable_email_passwords_and_totp(self) -> None:
+        self.assertEqual(normalize_email("victim+tag@gmail.com"), "victim@gmail.com")
+        self.assertEqual(normalize_email("v.i.c.t.i.m+one@googlemail.com"), "victim@gmail.com")
+        self.assertEqual(normalize_email("first.last+tag@yahoo.com"), "first.last+tag@yahoo.com")
         self.assertTrue(is_disposable_email("tester@mailinator.com"))
         self.assertTrue(is_disposable_email("x@sub.yopmail.com"))
         self.assertFalse(is_disposable_email("user@gmail.com"))
@@ -591,6 +595,22 @@ class TestLogFilterPlayIntegrityAndRedisRateLimit(unittest.IsolatedAsyncioTestCa
                     enforce=True,
                     verifier=verifier,
                 )
+
+    async def test_rate_limiter_fails_closed_when_redis_is_unavailable(self) -> None:
+        from app.core.rate_limit import RateLimitBackendUnavailable, RateLimiter
+
+        class BrokenPipeline:
+            def zremrangebyscore(self, *args, **kwargs): return self
+            def zadd(self, *args, **kwargs): return self
+            def zcard(self, *args, **kwargs): return self
+            def expire(self, *args, **kwargs): return self
+            async def execute(self): raise OSError("redis down")
+
+        class BrokenRedis:
+            def pipeline(self): return BrokenPipeline()
+
+        with self.assertRaises(RateLimitBackendUnavailable):
+            await RateLimiter(BrokenRedis()).hit("key", limit=1, window_seconds=60)
 
     async def test_rate_limiter_with_fakeredis_exact_limit_and_nonces(self) -> None:
         import fakeredis.aioredis

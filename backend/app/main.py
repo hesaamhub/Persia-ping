@@ -4,27 +4,34 @@ import asyncio
 import logging
 import re
 import secrets
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import or_, select
 from redis.asyncio import Redis
 
 from app.api.admin.routes import router as admin_router
 from app.api.v1.routes import router as v1_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, request_id_ctx
-from app.core.rate_limit import RateLimiter
+from app.core.rate_limit import RateLimitBackendUnavailable, RateLimiter
 from app.db.seed import seed_initial_data
 from app.db.session import AsyncSessionLocal
+from app.models import Order
 from app.services.auth_service import PlayIntegrityVerifier
 from app.services.panel_client import PanelClient
 from app.services.payment_provider import PaymentProvider, Tetra98PaymentProvider
+from app.services.provisioning import fulfill_paid_order_idempotently
+from app.services.tetra98_crypto import validate_tetra98_settlement
 from app.services.provisioning import (
     expire_stale_subscriptions,
     retry_failed_panel_revocations,
+    retry_paid_order_provisioning,
+    retry_unprovisioned_trial_slots,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,6 +49,71 @@ async def _probe_refresh_loop(panel_client: PanelClient, interval_seconds: int) 
         await asyncio.sleep(max(60, interval_seconds))
 
 
+async def _reconcile_paid_orders_loop(
+    payment_provider: PaymentProvider,
+    panel_client: PanelClient,
+    settings: Settings,
+    interval_seconds: int = 120,
+) -> None:
+    """Recheck locally pending/expired orders against the gateway to recover lost webhooks."""
+    while True:
+        try:
+            async with AsyncSessionLocal() as session:
+                orders = list((await session.scalars(
+                    select(Order)
+                    .where(or_(
+                        ((Order.status == "expired") & Order.gateway_token.is_not(None)),
+                        ((Order.status == "pending") & Order.gateway_token.is_not(None)
+                         & (Order.created_at <= datetime.now(timezone.utc) - timedelta(minutes=5))),
+                        ((Order.status == "paid") & (Order.provisioning_status == "pending")),
+                    ))
+                    .order_by(Order.updated_at.asc())
+                    .limit(25)
+                )).all())
+                for order in orders:
+                    order_id, order_code, order_status = order.id, order.order_code, order.status
+                    try:
+                        if order_status == "paid":
+                            await retry_paid_order_provisioning(
+                                db=session, order_id=order_id,
+                                panel_client=panel_client, settings=settings,
+                            )
+                        else:
+                            payload = await payment_provider.verify_payment(str(order.gateway_token))
+                            valid, _reason = validate_tetra98_settlement(
+                                payload=payload,
+                                expected_order_code=order_code,
+                                expected_amount_rial=order.amount_rial,
+                                allow_sandbox=settings.TETRA98_SANDBOX,
+                            )
+                            if valid:
+                                await fulfill_paid_order_idempotently(
+                                    db=session, order=order, gateway_ref=str(order.gateway_token),
+                                    gateway_payload=payload, webhook_event_id=None,
+                                    panel_client=panel_client, settings=settings,
+                                )
+                        # Move checked orders to the back of the bounded scan so
+                        # abandoned old orders cannot starve later paid webhooks.
+                        checked = await session.get(Order, order_id)
+                        if checked is not None:
+                            checked.updated_at = datetime.now(timezone.utc)
+                            await session.commit()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        await session.rollback()
+                        checked = await session.get(Order, order_id)
+                        if checked is not None:
+                            checked.updated_at = datetime.now(timezone.utc)
+                            await session.commit()
+                        logger.warning("Order reconciliation deferred for order=%s (%s)", order_code, type(exc).__name__)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Order reconciliation sweep failed (%s)", type(exc).__name__)
+        await asyncio.sleep(max(60, interval_seconds))
+
+
 async def _lifecycle_sweep_loop(
     panel_client: PanelClient,
     settings: Settings,
@@ -56,11 +128,15 @@ async def _lifecycle_sweep_loop(
                     settings=settings,
                 )
                 retried = await retry_failed_panel_revocations(db=session, panel_client=panel_client)
-                if expired or retried.get("attempted"):
+                trial_slots = await retry_unprovisioned_trial_slots(
+                    db=session, panel_client=panel_client, settings=settings
+                )
+                if expired or retried.get("attempted") or trial_slots:
                     logger.info(
-                        "Lifecycle sweep finished: expired=%d revoke_retries=%s",
+                        "Lifecycle sweep finished: expired=%d revoke_retries=%s trial_slots_recovered=%d",
                         expired,
                         retried,
+                        trial_slots,
                     )
         except asyncio.CancelledError:
             raise
@@ -109,6 +185,7 @@ def create_app(
 
         probe_task: Optional[asyncio.Task] = None
         lifecycle_task: Optional[asyncio.Task] = None
+        reconciliation_task: Optional[asyncio.Task] = None
         if enable_background_tasks:
             try:
                 async with AsyncSessionLocal() as session:
@@ -121,6 +198,7 @@ def create_app(
                     _probe_refresh_loop(app.state.panel_client, settings.PANEL_PROBE_REFRESH_SECONDS)
                 )
             lifecycle_task = asyncio.create_task(_lifecycle_sweep_loop(app.state.panel_client, settings))
+            reconciliation_task = asyncio.create_task(_reconcile_paid_orders_loop(app.state.payment_provider, app.state.panel_client, settings))
 
         try:
             yield
@@ -129,6 +207,8 @@ def create_app(
                 probe_task.cancel()
             if lifecycle_task:
                 lifecycle_task.cancel()
+            if reconciliation_task:
+                reconciliation_task.cancel()
             if panel_client_override is None:
                 await app.state.panel_client.close()
             if payment_provider_override is None and hasattr(app.state.payment_provider, "close"):
@@ -181,6 +261,13 @@ def create_app(
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         req_id = getattr(request.state, "request_id", None) or request_id_ctx.get()
+        if isinstance(exc, RateLimitBackendUnavailable):
+            logger.error("Rate-limit backend unavailable [request_id=%s]", req_id)
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Service temporarily unavailable", "request_id": req_id},
+                headers={"Retry-After": "5", "X-Request-ID": str(req_id)},
+            )
         logger.exception("Unhandled API exception [request_id=%s]", req_id)
         return JSONResponse(
             status_code=500,

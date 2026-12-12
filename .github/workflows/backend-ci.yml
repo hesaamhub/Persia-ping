@@ -25,6 +25,45 @@ permissions:
   contents: read
 
 jobs:
+  postgres-migrations:
+    name: PostgreSQL Migration Smoke Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pp_ci
+          POSTGRES_PASSWORD: pp_ci_password
+          POSTGRES_DB: pp_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pp_ci -d pp_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements-dev.txt
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Upgrade, downgrade and re-upgrade PostgreSQL schema
+        env:
+          DATABASE_URL: postgresql+asyncpg://pp_ci:pp_ci_password@localhost:5432/pp_ci
+        run: |
+          alembic upgrade head
+          alembic downgrade -1
+          alembic upgrade head
+
   backend-test:
     name: Python 3.12 Backend Verification
     runs-on: ubuntu-latest

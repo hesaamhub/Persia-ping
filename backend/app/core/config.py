@@ -115,6 +115,10 @@ class Settings(BaseSettings):
     PANEL_BASE_URL: str = ""
     PANEL_API_KEY: str = ""
     PANEL_API_KEY_SECONDARY: str = ""
+    # OAuth2 credentials for panels exposing POST /api/admin/token. When set,
+    # bearer authentication is preferred over the legacy X-Api-Key mechanism.
+    PANEL_ADMIN_USERNAME: str = ""
+    PANEL_ADMIN_PASSWORD: str = ""
     PANEL_PROBE_USER_GROUP_1: str = "probe_g1_internal"
     PANEL_PROBE_USER_GROUP_6: str = "probe_g6_internal"
     PANEL_PROBE_USER_GROUP_7: str = "probe_g7_internal"

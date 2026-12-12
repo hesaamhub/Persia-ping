@@ -22,9 +22,13 @@ class SingboxConfigBuilder {
 
     final proxyNode = _deepCopyMap(node.singboxConfig);
     proxyNode['tag'] = proxyTag;
+    final isEndpoint = node.singboxSection == 'endpoints';
+    // Resolve a domain-valued proxy server through the bootstrap resolver that
+    // uses the physical interface. Otherwise remote-dns itself detours through
+    // this not-yet-resolved proxy and creates a DNS bootstrap loop.
+    if (!isEndpoint) proxyNode['domain_resolver'] = 'bootstrap-dns';
     _sanitizeTls(proxyNode);
 
-    final isEndpoint = node.singboxSection == 'endpoints';
     final List<Map<String, dynamic>> outbounds = isEndpoint
         ? [
             {'type': 'direct', 'tag': directTag},
@@ -87,6 +91,9 @@ class SingboxConfigBuilder {
           // own API (and therefore the tunnel verification) down with it.
           if (directDomain.isNotEmpty)
             {'domain': [directDomain], 'outbound': directTag},
+          // Iranian domestic sites (including .ir banking/government domains)
+          // are routed directly to avoid unnecessary international detours.
+          {'domain_suffix': ['.ir'], 'outbound': directTag},
         ],
       },
     };

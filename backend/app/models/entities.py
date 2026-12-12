@@ -184,6 +184,7 @@ class Order(Base):
     bonus_days: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     currency: Mapped[str] = mapped_column(String(8), default="IRR", nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)  # pending | paid | expired | failed | cancelled
+    provisioning_status: Mapped[str] = mapped_column(String(16), default="complete", nullable=False)  # pending | complete
     gateway_provider: Mapped[str] = mapped_column(String(32), default="tetra98", nullable=False)
     gateway_token: Mapped[Optional[str]] = mapped_column(String(128), unique=True, nullable=True)
     payment_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -307,6 +308,20 @@ class PromoCode(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class PromoRedemption(Base):
+    __tablename__ = "promo_redemptions"
+    __table_args__ = (
+        UniqueConstraint("promo_code_id", "user_id", name="uq_promo_redemptions_promo_user"),
+        UniqueConstraint("order_id", name="uq_promo_redemptions_order"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    promo_code_id: Mapped[str] = mapped_column(ForeignKey("promo_codes.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), nullable=False)
+    redeemed_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
 
 
 class ServerNode(Base):

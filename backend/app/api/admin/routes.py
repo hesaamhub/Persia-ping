@@ -224,9 +224,9 @@ async def admin_login(
     username = body.username.strip()
     username_key = username.lower()
     try:
+        # Before password verification only apply per-IP throttling: a username
+        # keyed limit here lets an attacker remotely lock out that administrator.
         await limiter.hit(f"admin_login:{ip}", limit=login_limit, window_seconds=300)
-        if username_key:
-            await limiter.hit(f"admin_login_user:{username_key}", limit=login_limit, window_seconds=300)
     except RateLimitExceeded as exc:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -239,6 +239,13 @@ async def admin_login(
     )
     if not admin or not verify_password(body.password, admin.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    try:
+        stored_iterations = int(admin.password_hash.split("$", 2)[1])
+    except (IndexError, ValueError):
+        stored_iterations = 0
+    if stored_iterations < 600_000:
+        admin.password_hash = hash_password(body.password)
+        await db.commit()
 
     encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
 
@@ -1117,7 +1124,7 @@ async def admin_mark_order_paid(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
     if order.status == "paid":
         return {"id": order.id, "order_code": order.order_code, "status": "paid", "newly_fulfilled": False}
-    if order.status != "pending":
+    if order.status not in {"pending", "expired"}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Cannot mark order in status '{order.status}' as paid",

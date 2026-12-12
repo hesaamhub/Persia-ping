@@ -22,8 +22,8 @@ class PanelClientError(RuntimeError):
 
 class PanelClient:
     """
-    Backend-only upstream panel v5.6.0 integration client.
-    - Uses X-Api-Key with optional secondary rotation key fallback.
+    Backend-only upstream panel integration client.
+    - Supports OAuth2 admin-token authentication, with legacy X-Api-Key fallback.
     - Never calls GET /api/hosts (403 for reseller key).
     - Inspects GET /openapi.json to verify optional endpoints and unlimited data_limit behavior.
     - Uses GET {subscription_url}/sing_box (underscore, never hyphen).
@@ -50,6 +50,8 @@ class PanelClient:
         self._last_good_probe_mono: float = 0.0
         self._mem_sub_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._mem_user_cache: dict[str, tuple[float, Optional[dict[str, Any]]]] = {}
+        self._admin_token: Optional[str] = None
+        self._admin_token_expires_at: float = 0.0
 
     @property
     def circuit_state(self) -> str:
@@ -69,6 +71,32 @@ class PanelClient:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
+
+    async def _bearer_headers(self, *, force_login: bool = False) -> dict[str, str]:
+        username = getattr(self._settings, "PANEL_ADMIN_USERNAME", "")
+        password = getattr(self._settings, "PANEL_ADMIN_PASSWORD", "")
+        if username and password:
+            if force_login or not self._admin_token or time.monotonic() >= self._admin_token_expires_at:
+                response = await self._client.post(
+                    f"{self._settings.PANEL_BASE_URL}/api/admin/token",
+                    data={"username": username, "password": password},
+                    headers={"Accept": "application/json"},
+                )
+                if response.status_code >= 400:
+                    raise PanelClientError(f"Panel admin token request failed (HTTP {response.status_code})")
+                body = response.json()
+                token = body.get("access_token") if isinstance(body, dict) else None
+                if not token:
+                    raise PanelClientError("Panel admin token response did not contain access_token")
+                self._admin_token = str(token)
+                expires = body.get("expires_in", 900)
+                try:
+                    ttl = max(30, int(expires) - 30)
+                except (TypeError, ValueError):
+                    ttl = 870
+                self._admin_token_expires_at = time.monotonic() + ttl
+            return {"Authorization": f"Bearer {self._admin_token}", "Accept": "application/json", "Content-Type": "application/json"}
+        return self._auth_headers()
 
     async def _request(
         self,
@@ -90,18 +118,22 @@ class PanelClient:
         last_exc: Optional[Exception] = None
         for attempt in range(1, max_attempts + 1):
             try:
-                headers = self._auth_headers(use_secondary=False) if authenticated else {"Accept": "application/json"}
+                use_oauth = bool(getattr(self._settings, "PANEL_ADMIN_USERNAME", "") and getattr(self._settings, "PANEL_ADMIN_PASSWORD", ""))
+                headers = await self._bearer_headers() if authenticated and use_oauth else (self._auth_headers(use_secondary=False) if authenticated else {"Accept": "application/json"})
                 resp = await self._client.request(method, url, headers=headers, json=json_body, params=params)
 
-                # Seamless key-rotation fallback on 401/403 if secondary key is configured
-                if (
-                    authenticated
-                    and resp.status_code in (401, 403)
-                    and self._settings.PANEL_API_KEY_SECONDARY
-                ):
+                if authenticated and use_oauth and resp.status_code == 401:
+                    self._admin_token = None
+                    self._admin_token_expires_at = 0.0
+                    headers = await self._bearer_headers(force_login=True)
+                    resp = await self._client.request(method, url, headers=headers, json=json_body, params=params)
+                elif authenticated and resp.status_code in (401, 403) and self._settings.PANEL_API_KEY_SECONDARY:
                     headers = self._auth_headers(use_secondary=True)
                     resp = await self._client.request(method, url, headers=headers, json=json_body, params=params)
 
+                if authenticated and resp.status_code in (401, 403):
+                    self._breaker.record_failure()
+                    raise PanelClientError(f"Panel authentication failed (HTTP {resp.status_code})")
                 if resp.status_code >= 500:
                     raise PanelClientError(f"Upstream panel returned HTTP {resp.status_code}")
 
@@ -236,6 +268,28 @@ class PanelClient:
             return 0 if self._unlimited_uses_zero else None
         return int(data_limit_bytes)
 
+    async def _cache_get(self, key: str) -> Any:
+        if self._redis is None:
+            return None
+        try:
+            return await self._redis.get(key)
+        except Exception as exc:
+            logger.warning("Redis cache read failed; using local cache fallback (%s)", type(exc).__name__)
+            self._redis = None
+            return None
+
+    async def _cache_write(self, operation: str, *args: Any) -> None:
+        if self._redis is None:
+            return
+        try:
+            if operation == "setex":
+                await self._redis.setex(*args)
+            elif operation == "set":
+                await self._redis.set(*args)
+        except Exception as exc:
+            logger.warning("Redis cache write failed; using local cache fallback (%s)", type(exc).__name__)
+            self._redis = None
+
     async def _invalidate_user_cache(self, username: str) -> None:
         self._mem_user_cache.pop(username, None)
         if self._redis is not None:
@@ -260,7 +314,7 @@ class PanelClient:
 
         if use_cache:
             if self._redis is not None:
-                cached = await self._redis.get(redis_key)
+                cached = await self._cache_get(redis_key)
                 if cached is not None:
                     return None if cached == "__NONE__" else json.loads(cached)
             else:
@@ -278,7 +332,7 @@ class PanelClient:
 
         if use_cache:
             if self._redis is not None:
-                await self._redis.setex(redis_key, ttl, "__NONE__" if result is None else json.dumps(result))
+                await self._cache_write("setex", redis_key, ttl, "__NONE__" if result is None else json.dumps(result))
             else:
                 self._mem_user_cache[username] = (time.monotonic() + ttl, result)
         return result
@@ -301,9 +355,21 @@ class PanelClient:
             "group_ids": [int(g) for g in group_ids],
         }
         self._apply_reset_strategy(payload, reset_daily=reset_daily)
-        resp = await self._request("POST", "/api/user", json_body=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        try:
+            resp = await self._request("POST", "/api/user", json_body=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception:
+            # POST may have succeeded upstream before a timeout, or the client may
+            # be retrying after its own DB transaction rolled back. Reconcile by
+            # stable username and update instead of blindly creating a duplicate.
+            existing = await self.get_user(username, use_cache=False)
+            if existing is None:
+                raise
+            data = await self.modify_user(
+                username=username, data_limit_bytes=data_limit_bytes, expire=expire,
+                group_ids=group_ids, status="active", reset_daily=reset_daily,
+            )
         await self._invalidate_user_cache(username)
         return data
 
@@ -355,7 +421,7 @@ class PanelClient:
         redis_key = f"pp:sub:{cache_key}"
 
         if self._redis is not None:
-            cached = await self._redis.get(redis_key)
+            cached = await self._cache_get(redis_key)
             if cached:
                 return json.loads(cached)
         else:
@@ -375,7 +441,7 @@ class PanelClient:
         data = resp.json()
 
         if self._redis is not None:
-            await self._redis.setex(redis_key, ttl, json.dumps(data))
+            await self._cache_write("setex", redis_key, ttl, json.dumps(data))
         else:
             self._mem_sub_cache[cache_key] = (time.monotonic() + ttl, data)
 
@@ -403,7 +469,7 @@ class PanelClient:
 
         if self._redis is not None:
             for key, stale_flag in (("pp:catalog:fresh", False), ("pp:catalog:last_good", True)):
-                raw_json = await self._redis.get(key)
+                raw_json = await self._cache_get(key)
                 if raw_json:
                     parsed = json.loads(raw_json)
                     restored = [
@@ -431,7 +497,7 @@ class PanelClient:
             return self._last_good_probe_servers, False, self._last_good_probe_at
 
         if self._redis is not None:
-            fresh = await self._redis.get("pp:catalog:fresh")
+            fresh = await self._cache_get("pp:catalog:fresh")
             if fresh:
                 parsed = json.loads(fresh)
                 restored = [
@@ -481,8 +547,8 @@ class PanelClient:
                     ]
                     payload_json = json.dumps({"updated_at": now_iso, "servers": serializable})
                     refresh_ttl = max(30, self._settings.PANEL_PROBE_REFRESH_SECONDS)
-                    await self._redis.set("pp:catalog:last_good", payload_json)
-                    await self._redis.setex("pp:catalog:fresh", refresh_ttl, payload_json)
+                    await self._cache_write("set", "pp:catalog:last_good", payload_json)
+                    await self._cache_write("setex", "pp:catalog:fresh", refresh_ttl, payload_json)
                 return collected, False, now_iso
         except (PanelClientError, CircuitBreakerOpenError, httpx.HTTPError) as exc:
             logger.warning("Probe catalog refresh failed; serving stale fallback (%s)", type(exc).__name__)
@@ -492,7 +558,7 @@ class PanelClient:
             return self._last_good_probe_servers, True, self._last_good_probe_at
 
         if self._redis is not None:
-            saved = await self._redis.get("pp:catalog:last_good")
+            saved = await self._cache_get("pp:catalog:last_good")
             if saved:
                 parsed = json.loads(saved)
                 restored = [

@@ -66,13 +66,34 @@ class MainActivity : FlutterActivity() {
 
     private val bootstrapDns: Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
-            return try {
+            val systemAnswers = try {
                 InetAddress.getAllByName(hostname).toList()
             } catch (systemError: UnknownHostException) {
                 val viaDoh = lookupViaDoh(hostname)
-                if (viaDoh.isNotEmpty()) viaDoh else throw systemError
+                if (viaDoh.isNotEmpty()) return viaDoh
+                throw systemError
             }
+            // Some filtered carrier resolvers return synthetic RFC1918 answers instead
+            // of NXDOMAIN. Treat those as poisoned for public proxy hostnames and retry DoH.
+            if (systemAnswers.isNotEmpty() && systemAnswers.all { isPrivateOrSynthetic(it) }) {
+                val viaDoh = lookupViaDoh(hostname)
+                if (viaDoh.isNotEmpty()) return viaDoh
+            }
+            return systemAnswers
         }
+    }
+
+    private fun isPrivateOrSynthetic(address: InetAddress): Boolean {
+        if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress) return true
+        val bytes = address.address
+        if (bytes.size == 4) {
+            val a = bytes[0].toInt() and 0xff
+            val b = bytes[1].toInt() and 0xff
+            return a == 10 || a == 127 || (a == 169 && b == 254) ||
+                (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
+                (a == 100 && b in 64..127)
+        }
+        return false
     }
 
     private fun lookupViaDoh(hostname: String): List<InetAddress> {

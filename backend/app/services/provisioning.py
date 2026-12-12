@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -18,6 +19,8 @@ from app.models import (
     PanelAccount,
     Payment,
     Plan,
+    PromoCode,
+    PromoRedemption,
     RefreshToken,
     Subscription,
     TrialClaim,
@@ -190,7 +193,9 @@ async def claim_free_trial(
     email_hash = hash_identifier(user.email, settings.HASH_PEPPER)
     existing_claim = await db.scalar(
         select(TrialClaim).where(
-            (TrialClaim.email_hash == email_hash) | (TrialClaim.device_id_hash == device.device_id_hash)
+            (TrialClaim.email_hash == email_hash)
+            | (TrialClaim.device_id_hash == device.device_id_hash)
+            | (TrialClaim.user_id == user.id)
         )
     )
     if existing_claim:
@@ -449,7 +454,7 @@ async def bind_device_slot(
     raise ProvisioningError(
         "No active device slot available. Remove an existing device or upgrade your plan to free a slot.",
         status_code=409,
-        code=DEVICE_LIMIT_REACHED,
+        code=DEVICE_SLOT_LIMIT_CODE,
     )
 
 
@@ -591,9 +596,10 @@ async def _ensure_panel_slots(
     bind_device: Optional[Device],
     panel_client: PanelClient,
     settings: Settings,
+    provisioning_key: Optional[str] = None,
 ) -> list[PanelAccount]:
     """
-    Create or extend 1..sub.max_devices separate panel accounts (random username pp_xxxxxxxx).
+    Create or extend 1..sub.max_devices separate panel accounts with opaque stable usernames.
     Each device slot = one separate panel user bound to one device_id.
     """
     encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
@@ -606,6 +612,9 @@ async def _ensure_panel_slots(
             )
         ).all()
     )
+    # Persist preceding entitlement/order state and release the DB connection
+    # before any slow upstream panel requests.
+    await db.commit()
     by_slot = {acc.slot_index: acc for acc in existing_accounts}
     effective_max_devices = max(1, int(sub.max_devices))
     reset_daily = sub.kind in ("trial", "free")
@@ -615,7 +624,13 @@ async def _ensure_panel_slots(
     for slot_idx in range(1, effective_max_devices + 1):
         acc = by_slot.get(slot_idx)
         if acc is None:
-            panel_username = generate_panel_username()
+            # Stable per paid order/slot: retrying after a timeout or DB rollback
+            # reuses the same upstream identity instead of creating orphan users.
+            seed = provisioning_key or sub.id
+            panel_username = (
+                f"pp_{hashlib.sha256(f'{seed}:{slot_idx}'.encode()).hexdigest()[:10]}"
+                if seed else generate_panel_username()
+            )
             panel_resp = await panel_client.create_user(
                 username=panel_username,
                 data_limit_bytes=sub.data_limit_bytes,
@@ -637,7 +652,6 @@ async def _ensure_panel_slots(
                 status="active",
             )
             db.add(acc)
-            await db.flush()
         else:
             panel_resp = await panel_client.modify_user(
                 username=acc.panel_username,
@@ -718,6 +732,8 @@ async def fulfill_paid_order_idempotently(
 
     if locked_order.status == "paid":
         return False, locked_order
+    if locked_order.status not in {"pending", "expired"}:
+        raise ProvisioningError("Order is not payable", status_code=409, code="ORDER_NOT_PAYABLE")
 
     existing_payment = await db.scalar(select(Payment).where(Payment.gateway_ref == gateway_ref))
     if existing_payment and existing_payment.status == "paid":
@@ -735,13 +751,38 @@ async def fulfill_paid_order_idempotently(
 
     claim_result = await db.execute(
         update(Order)
-        .where(Order.id == order_id, Order.status == "pending")
-        .values(status="paid", paid_at=now)
+        .where(Order.id == order_id, Order.status.in_(("pending", "expired")))
+        .values(status="paid", paid_at=now, provisioning_status="pending")
     )
     if (claim_result.rowcount or 0) != 1:
         await db.rollback()
         refreshed = await db.get(Order, order_id)
         return False, refreshed or locked_order
+
+    if locked_order.promo_code_id:
+        # The redemption ledger enforces one paid use per user/code, while an
+        # abandoned pending order never consumes either the global or user quota.
+        redemption_recorded = False
+        try:
+            async with db.begin_nested():
+                db.add(PromoRedemption(
+                    promo_code_id=locked_order.promo_code_id,
+                    user_id=locked_order.user_id,
+                    order_id=locked_order.id,
+                ))
+                await db.flush()
+                redemption_recorded = True
+        except IntegrityError:
+            # This can happen if two checkouts settle concurrently. The already
+            # verified payment must still be fulfilled; don't turn settlement into
+            # a failure after the customer was charged.
+            redemption_recorded = False
+        if redemption_recorded:
+            await db.execute(
+                update(PromoCode)
+                .where(PromoCode.id == locked_order.promo_code_id)
+                .values(used_count=PromoCode.used_count + 1)
+            )
 
     def _to_int(val: Any) -> Optional[int]:
         if val is None or val == "":
@@ -830,25 +871,6 @@ async def fulfill_paid_order_idempotently(
         db.add(sub)
         await db.flush()
 
-    recent_device = await db.scalar(
-        select(Device)
-        .where(Device.user_id == user.id, Device.is_revoked.is_(False))
-        .order_by(Device.last_seen_at.desc())
-    )
-
-    try:
-        await _ensure_panel_slots(
-            db=db,
-            user=user,
-            sub=sub,
-            bind_device=recent_device,
-            panel_client=panel_client,
-            settings=settings,
-        )
-    except Exception:
-        await db.rollback()
-        raise
-
     db.add(
         AuditLog(
             actor_type="system",
@@ -867,6 +889,9 @@ async def fulfill_paid_order_idempotently(
         )
     )
 
+    # Persist verified payment and entitlement before making any slow panel call.
+    # A panel outage can no longer roll back the paid order; the reconciler retries
+    # provisioning using this order's stable panel username namespace.
     try:
         await db.commit()
     except IntegrityError:
@@ -874,8 +899,56 @@ async def fulfill_paid_order_idempotently(
         refreshed = await db.get(Order, order_id)
         return False, refreshed or locked_order
 
+    recent_device = await db.scalar(
+        select(Device).where(Device.user_id == user.id, Device.is_revoked.is_(False))
+        .order_by(Device.last_seen_at.desc())
+    )
+    try:
+        await _ensure_panel_slots(
+            db=db, user=user, sub=sub, bind_device=recent_device,
+            panel_client=panel_client, settings=settings,
+            provisioning_key=locked_order.id,
+        )
+        locked_order.provisioning_status = "complete"
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+
     await db.refresh(locked_order)
     return True, locked_order
+
+
+async def retry_paid_order_provisioning(
+    *, db: AsyncSession, order_id: str, panel_client: PanelClient, settings: Settings,
+) -> bool:
+    """Idempotently finish panel provisioning for a settled order after an outage."""
+    order = await db.scalar(select(Order).where(Order.id == order_id).with_for_update())
+    if order is None or order.status != "paid" or order.provisioning_status == "complete":
+        return False
+    user = await db.get(User, order.user_id)
+    if user is None:
+        raise ProvisioningError("Paid order user is missing", status_code=404)
+    sub = await db.scalar(
+        select(Subscription).where(
+            Subscription.user_id == user.id,
+            Subscription.kind == "paid",
+            Subscription.status == "active",
+        ).order_by(Subscription.expires_at.desc()).with_for_update()
+    )
+    if sub is None:
+        raise ProvisioningError("Paid order entitlement is missing", status_code=409)
+    device = await db.scalar(
+        select(Device).where(Device.user_id == user.id, Device.is_revoked.is_(False))
+        .order_by(Device.last_seen_at.desc())
+    )
+    await _ensure_panel_slots(
+        db=db, user=user, sub=sub, bind_device=device,
+        panel_client=panel_client, settings=settings, provisioning_key=order.id,
+    )
+    order.provisioning_status = "complete"
+    await db.commit()
+    return True
 
 
 async def remove_device_slot(
@@ -1087,6 +1160,9 @@ async def retry_failed_panel_revocations(
         )
     stmt = stmt.order_by(PanelAccount.revoke_retry_after.asc())
     pending_accounts = list((await db.scalars(stmt)).all())
+    # The database already contains durable retry intent; release its read
+    # transaction before making panel network requests.
+    await db.commit()
 
     attempted = 0
     succeeded = 0
@@ -1105,9 +1181,19 @@ async def retry_failed_panel_revocations(
             if operation == "delete_user":
                 await panel_client.delete_user(acc.panel_username)
                 acc.status = "deleted"
+            elif operation == "disable_user":
+                await panel_client.modify_user(
+                    username=acc.panel_username,
+                    data_limit_bytes=acc.data_limit_bytes,
+                    expire=acc.expires_at,
+                    group_ids=list(acc.group_ids),
+                    status="disabled",
+                    reset_daily=False,
+                )
             else:
                 await panel_client.revoke_user_subscription(acc.panel_username)
-            acc.encrypted_sub_url = None
+            if operation != "disable_user":
+                acc.encrypted_sub_url = None
             acc.needs_revoke_retry = False
             acc.revoke_retry_operation = None
             acc.revoke_retry_after = None
@@ -1149,6 +1235,49 @@ async def retry_failed_panel_revocations(
     return {"attempted": attempted, "succeeded": succeeded, "failed": still_failing}
 
 
+async def retry_unprovisioned_trial_slots(
+    *, db: AsyncSession, panel_client: PanelClient, settings: Settings, limit: int = 20,
+) -> int:
+    """Recover trial entitlements committed before a transient panel create failure."""
+    now = datetime.now(timezone.utc)
+    subscriptions = list((await db.scalars(
+        select(Subscription).where(
+            Subscription.kind == "trial",
+            Subscription.status == "active",
+            Subscription.expires_at > now,
+        ).order_by(Subscription.created_at.asc()).limit(limit)
+    )).all())
+    completed = 0
+    for sub in subscriptions:
+        accounts = list((await db.scalars(
+            select(PanelAccount).where(
+                PanelAccount.user_id == sub.user_id,
+                PanelAccount.status != "deleted",
+            )
+        )).all())
+        if len(accounts) >= max(1, int(sub.max_devices)):
+            continue
+        user = await db.get(User, sub.user_id)
+        if user is None or user.status != "active":
+            continue
+        device = await db.scalar(
+            select(Device).where(Device.user_id == user.id, Device.is_revoked.is_(False))
+            .order_by(Device.last_seen_at.desc())
+        )
+        try:
+            await _ensure_panel_slots(
+                db=db, user=user, sub=sub, bind_device=device,
+                panel_client=panel_client, settings=settings,
+                provisioning_key=f"trial-{sub.id}",
+            )
+            await db.commit()
+            completed += 1
+        except Exception as exc:
+            await db.rollback()
+            logger.warning("Trial panel slot recovery deferred for user=%s (%s)", user.id, type(exc).__name__)
+    return completed
+
+
 async def transition_trial_to_free_allowance(
     *,
     db: AsyncSession,
@@ -1171,12 +1300,6 @@ async def transition_trial_to_free_allowance(
     free_groups = validate_trial_group_ids(trial_cfg.get("trial_group_ids", TRIAL_ALLOWED_GROUPS))
     free_expires_at = ts + timedelta(days=POST_TRIAL_ACTIVE_WINDOW_DAYS)
 
-    sub.kind = "free"
-    sub.status = "active"
-    sub.group_ids = free_groups
-    sub.data_limit_bytes = free_limit_bytes
-    sub.expires_at = free_expires_at
-
     accounts = (
         await db.scalars(
             select(PanelAccount).where(
@@ -1185,27 +1308,31 @@ async def transition_trial_to_free_allowance(
             )
         )
     ).all()
+    # No SQL transaction should remain open while calling the panel.
+    await db.commit()
+    for acc in accounts:
+        await panel_client.modify_user(
+            username=acc.panel_username,
+            data_limit_bytes=free_limit_bytes,
+            expire=free_expires_at,
+            group_ids=list(free_groups),
+            status="active",
+            reset_daily=True,
+        )
+
+    # Commit local state only after every upstream panel account was updated.
+    # An exception leaves the subscription eligible for the next lifecycle retry.
+    sub.kind = "free"
+    sub.status = "active"
+    sub.group_ids = free_groups
+    sub.data_limit_bytes = free_limit_bytes
+    sub.expires_at = free_expires_at
     for acc in accounts:
         acc.subscription_id = sub.id
         acc.status = "active"
         acc.group_ids = list(free_groups)
         acc.data_limit_bytes = free_limit_bytes
         acc.expires_at = free_expires_at
-        try:
-            await panel_client.modify_user(
-                username=acc.panel_username,
-                data_limit_bytes=free_limit_bytes,
-                expire=free_expires_at,
-                group_ids=list(free_groups),
-                status="active",
-                reset_daily=True,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to update panel_username=%s to post-trial free allowance (%s)",
-                acc.panel_username,
-                type(exc).__name__,
-            )
 
     db.add(
         AuditLog(
@@ -1297,8 +1424,16 @@ async def expire_stale_subscriptions(
                     )
                 )
             ).all()
+            # Persist expiry/disable intent, then release the connection before
+            # upstream calls. Failed disables become durable retry work.
+            await db.commit()
             for acc in accounts:
                 acc.status = "disabled"
+                acc.needs_revoke_retry = True
+                acc.revoke_retry_operation = "disable_user"
+                acc.revoke_retry_count = 0
+                acc.revoke_retry_after = now
+                await db.commit()
                 try:
                     await panel_client.modify_user(
                         username=acc.panel_username,
@@ -1308,9 +1443,16 @@ async def expire_stale_subscriptions(
                         status="disabled",
                         reset_daily=(sub.kind in ("trial", "free")),
                     )
+                    acc.needs_revoke_retry = False
+                    acc.revoke_retry_operation = None
+                    acc.revoke_retry_after = None
+                    await db.commit()
                 except Exception as exc:
+                    acc.revoke_retry_count = 1
+                    acc.revoke_retry_after = now + timedelta(seconds=REVOKE_RETRY_BASE_SECONDS)
+                    await db.commit()
                     logger.warning(
-                        "Failed to disable expired panel_username=%s (%s)",
+                        "Failed to disable expired panel_username=%s (%s); queued retry",
                         acc.panel_username,
                         type(exc).__name__,
                     )

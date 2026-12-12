@@ -186,6 +186,7 @@ class _CachedCertsRequest:
 
     def __call__(self, url: str, method: str = "GET", **kwargs: Any) -> Any:
         self._last_error = None
+        kwargs.setdefault("timeout", 5)
         try:
             response = self._inner(url, method=method, **kwargs)
         except Exception as exc:  # network/proxy/TLS failure

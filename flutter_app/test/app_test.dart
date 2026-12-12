@@ -147,11 +147,10 @@ class _FakeApiClient extends ApiClient {
   @override
   Future<bool> verifyTunnelChangedExit() async {
     tunnelProbes += 1;
-    // Without a baseline, or without an answer from the exit echo, the real client
-    // must never claim success.
-    if (!directAddressRemembered) return false;
+    // A successful independent tunnel echo proves traffic even when the direct
+    // baseline was blocked; if a baseline exists, require the address to change.
     if (proxiedExit == null) return false;
-    return tunnelVerified && exitChanged;
+    return tunnelVerified && (!directAddressRemembered || exitChanged);
   }
 
 
@@ -405,6 +404,8 @@ void main() {
           (r['domain'] as List?)?.contains('api.example.com') == true),
       isTrue,
     );
+    expect((decoded['outbounds'] as List).first['domain_resolver'], 'bootstrap-dns');
+    expect(rules.any((r) => r is Map && (r['domain_suffix'] as List?)?.contains('.ir') == true), isTrue);
   });
 
   test('SingboxConfigBuilder supports WireGuard endpoints section', () {
@@ -633,7 +634,7 @@ void main() {
     expect(fakeNative.disconnectCalls, greaterThan(0));
   });
 
-  test('No baseline exit address means no "connected" claim', () async {
+  test('A reachable tunnel probe can verify traffic when direct baseline is blocked', () async {
     final fakeNative = _FakeNativeBridge(
       nextConnectResult: const VpnConnectResult(
         connected: true,
@@ -653,8 +654,8 @@ void main() {
 
     await controller.toggleVpnConnection();
 
-    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
-    expect(fakeNative.disconnectCalls, greaterThan(0));
+    expect(controller.vpnPhase, VpnConnectionPhase.connected);
+    expect(fakeNative.disconnectCalls, 0);
   });
 
   test('Device identity survives a reinstall (hardware id is preferred)', () async {

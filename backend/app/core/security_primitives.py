@@ -71,7 +71,16 @@ DISPOSABLE_EMAIL_DOMAINS: frozenset[str] = frozenset(
 
 
 def normalize_email(email: str) -> str:
-    return email.strip().lower()
+    normalized = email.strip().lower()
+    if "@" not in normalized:
+        return normalized
+    local, domain = normalized.rsplit("@", 1)
+    # Gmail treats dots and plus-addressing as aliases. Normalize only Google's
+    # consumer domains; other providers may assign these as distinct mailboxes.
+    if domain in {"gmail.com", "googlemail.com"}:
+        local = local.split("+", 1)[0].replace(".", "")
+        domain = "gmail.com"
+    return f"{local}@{domain}"
 
 
 def is_disposable_email(email: str) -> bool:
@@ -133,8 +142,8 @@ def generate_order_code() -> str:
     return f"PP-{ts}-{rand}"
 
 
-def hash_password(password: str, iterations: int = 310_000) -> str:
-    """PBKDF2-HMAC-SHA256 password hash (stdlib, OWASP compliant)."""
+def hash_password(password: str, iterations: int = 600_000) -> str:
+    """PBKDF2-HMAC-SHA256 password hash (OWASP-recommended work factor)."""
     salt = secrets.token_bytes(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
     return f"pbkdf2_sha256${iterations}${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"

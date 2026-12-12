@@ -1557,7 +1557,7 @@ async def test_trial_post_trial_free_allowance_and_paid_expiry_lifecycle(test_ct
 
 
 @pytest.mark.asyncio
-async def test_promo_percent_bonus_days_and_atomic_max_uses(test_ctx: dict[str, Any]) -> None:
+async def test_promo_percent_bonus_days_and_abandoned_orders_do_not_consume_limit(test_ctx: dict[str, Any]) -> None:
     import asyncio
 
     client: AsyncClient = test_ctx["client"]
@@ -1582,7 +1582,8 @@ async def test_promo_percent_bonus_days_and_atomic_max_uses(test_ctx: dict[str, 
     plans = (await client.get("/v1/plans")).json()
     plan = plans[0]
 
-    # Race 3 users for the single-use ONCE20 promo -> exactly 1 succeeds, 2 get 409!
+    # Checkout alone does not redeem a single-use promo; abandoned payment links
+    # must not burn its quota. Settlement is what records the redemption.
     u1 = await _login_via_email(test_ctx, "p1@gmail.com", "device-promo-0001")
     u2 = await _login_via_email(test_ctx, "p2@gmail.com", "device-promo-0002")
     u3 = await _login_via_email(test_ctx, "p3@gmail.com", "device-promo-0003")
@@ -1604,13 +1605,13 @@ async def test_promo_percent_bonus_days_and_atomic_max_uses(test_ctx: dict[str, 
             json={"plan_id": plan["id"], "discount_code": "ONCE20"},
         ),
     )
-    statuses = sorted(r.status_code for r in res)
-    assert statuses == [201, 409, 409]
-    winner = next(r.json() for r in res if r.status_code == 201)
+    assert [r.status_code for r in res] == [201, 201, 201]
     expected_discount = (plan["price_toman"] * 20) // 100
-    assert winner["discount_toman"] == expected_discount
-    assert winner["amount_toman"] == plan["price_toman"] - expected_discount
-    assert winner["amount_rial"] == winner["amount_toman"] * 10
+    for response in res:
+        order = response.json()
+        assert order["discount_toman"] == expected_discount
+        assert order["amount_toman"] == plan["price_toman"] - expected_discount
+        assert order["amount_rial"] == order["amount_toman"] * 10
 
     # Test bonus_days promo adds +7 days on fulfillment
     u_bonus = await _login_via_email(test_ctx, "bonus@gmail.com", "device-bonus-0001")

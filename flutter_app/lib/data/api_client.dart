@@ -318,12 +318,55 @@ class ApiClient {
   /// even with a dead tunnel. This instead asks an independent "what is my IP?" service
   /// directly from the app — that request goes through the TUN — and requires the answer
   /// to differ from the address seen before connecting.
+  String? lastTunnelVerificationHint;
+
   Future<bool> verifyTunnelChangedExit() async {
     final direct = _directExitAddress;
-    if (direct == null || direct.isEmpty) return false;
     final proxied = await _fetchExitIp(throughTunnel: true);
-    if (proxied == null || proxied.isEmpty) return false;
-    return proxied != direct;
+    if (proxied == null || proxied.isEmpty) {
+      final reachable = await _probeReachableThroughTunnel();
+      if (reachable) {
+        lastTunnelVerificationHint = direct == null || direct.isEmpty
+            ? 'TUNNEL_HTTP_PROBE_OK_BASELINE_UNAVAILABLE'
+            : 'TUNNEL_HTTP_PROBE_OK_EXIT_IP_ECHO_BLOCKED';
+        return true;
+      }
+      lastTunnelVerificationHint = 'EXIT_IP_AND_HTTP_PROBES_UNREACHABLE';
+      return false;
+    }
+    // A direct baseline may be unavailable on filtered mobile networks. A
+    // successful independent echo through the established TUN still proves that
+    // traffic is flowing; don't fail closed solely because the control baseline
+    // service was blocked.
+    if (direct == null || direct.isEmpty) {
+      lastTunnelVerificationHint = 'DIRECT_BASELINE_UNAVAILABLE_TUNNEL_PROBE_OK';
+      return true;
+    }
+    if (proxied == direct) {
+      lastTunnelVerificationHint = 'EXIT_ADDRESS_UNCHANGED';
+      return false;
+    }
+    lastTunnelVerificationHint = null;
+    return true;
+  }
+
+  Future<bool> _probeReachableThroughTunnel() async {
+    const urls = ['https://connectivitycheck.gstatic.com/generate_204'];
+    for (final url in urls) {
+      try {
+        final native = await _nativeBridge.httpRequest(
+          method: 'GET', url: url,
+          headers: const {'Accept': '*/*'}, body: null,
+        );
+        if (native != null && (native.statusCode == 204 || native.statusCode == 200)) return true;
+        final response = await _fallbackHttp.get(Uri.parse(url))
+            .timeout(const Duration(seconds: 4));
+        if (response.statusCode == 204 || response.statusCode == 200) return true;
+      } catch (_) {
+        // Try no alternate host here: all checks must remain independent of our API.
+      }
+    }
+    return false;
   }
 
   /// Address an independent echo service sees for our connection.
@@ -384,7 +427,12 @@ class ApiClient {
 
   /// Baseline: our address without the tunnel.
   Future<void> rememberDirectExitAddress() async {
-    _directExitAddress = await _fetchExitIp(throughTunnel: false);
+    try {
+      _directExitAddress = await _fetchExitIp(throughTunnel: false)
+          .timeout(const Duration(seconds: 6));
+    } catch (_) {
+      _directExitAddress = null;
+    }
   }
 
   String? _directExitAddress;

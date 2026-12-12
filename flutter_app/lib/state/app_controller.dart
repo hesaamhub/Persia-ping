@@ -752,7 +752,22 @@ class AppController extends ChangeNotifier {
         // killed from Android settings).
         // Either the probe never answered (dead tunnel) or it answered from the same
         // address as before connecting (traffic never left through the proxy).
-        final hint = verified ? 'EXIT_ADDRESS_UNCHANGED' : result.coreLogHint;
+        // Read the core's latest complaints BEFORE tearing the tunnel down: the lines
+        // that explain the failure usually arrive after the connect result was built.
+        String? freshCoreHint;
+        try {
+          freshCoreHint = (await nativeBridge.getVpnStatus()).coreLogHint;
+        } catch (error) {
+          debugPrint('Could not read latest sing-box diagnostics: $error');
+        }
+        final coreHint = (freshCoreHint != null && freshCoreHint.isNotEmpty)
+            ? freshCoreHint
+            : result.coreLogHint;
+        final hintParts = <String>[
+          if (verified) (api.lastTunnelCheckReason ?? 'EXIT_ADDRESS_UNCHANGED'),
+          if (coreHint != null && coreHint.isNotEmpty) coreHint,
+        ];
+        final hint = hintParts.join(' | ');
         await nativeBridge.disconnectVpn();
         vpnFailedClosed = true;
         vpnPhase = VpnConnectionPhase.degraded;

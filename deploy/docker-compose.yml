@@ -19,13 +19,16 @@ services:
   redis:
     image: redis:7.4-alpine
     restart: unless-stopped
+    # Do not evict rate-limit / nonce keys under memory pressure: eviction would
+    # silently reset security counters. Monitor Redis memory; write failures fail closed.
+    # NOTE: keep every comment OUTSIDE this folded block scalar — YAML treats '#'
+    # lines inside '>' as literal arguments, which made redis-server exit with
+    # "FATAL CONFIG FILE ERROR ... wrong number of arguments".
     command: >
       redis-server
       --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
       --appendonly yes
       --maxmemory 256mb
-      # Do not evict rate-limit / nonce keys under memory pressure: eviction would
-      # silently reset security counters. Monitor Redis memory; write failures fail closed.
       --maxmemory-policy noeviction
     volumes:
       - redis_data:/data

@@ -132,7 +132,12 @@ volumes:
 
 networks:
   internal:
-    internal: true
+    # NOTE: do not set 'internal: true' here. On some hosts the internal-bridge
+    # iptables rules make containers unable to reach each other at all
+    # (connect() -> "No route to host" / EACCES), which blocks the whole stack.
+    # Isolation is by design instead: nothing is published on this network and
+    # only nginx is attached to both it and the host-facing network.
+    driver: bridge
     ipam:
       config:
         - subnet: 172.30.0.0/24

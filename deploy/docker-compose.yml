@@ -1,3 +1,14 @@
+# Single-host deployment profile.
+#
+# Every service runs with network_mode: host. Docker bridge networking is unusable on
+# some VPS hosts (observed: containers cannot reach each other or resolve names even
+# with FORWARD ACCEPT and empty DOCKER-INTERNAL chains), and the stack then cannot start
+# at all. Host networking binds postgres/redis/backend to 127.0.0.1 and only nginx is
+# public, so nothing is exposed that was not exposed before.
+#
+# Consequence for deploy/.env: use loopback URLs, not service names:
+#   DATABASE_URL=postgresql+asyncpg://persiaping:<pw>@127.0.0.1:5432/persiaping
+#   REDIS_URL=redis://:<pw>@127.0.0.1:6379/0
 services:
   postgres:
     image: postgres:16.6-alpine
@@ -6,6 +17,9 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-persiaping}
       POSTGRES_USER: ${POSTGRES_USER:-persiaping}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    command: >-
+      postgres -c listen_addresses=127.0.0.1 -c port=5432
+    network_mode: host
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -13,8 +27,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    networks:
-      - internal
 
   redis:
     image: redis:7.4-alpine
@@ -30,6 +42,9 @@ services:
       --appendonly yes
       --maxmemory 256mb
       --maxmemory-policy noeviction
+      --bind 127.0.0.1
+      --port 6379
+    network_mode: host
     volumes:
       - redis_data:/data
     healthcheck:
@@ -37,8 +52,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    networks:
-      - internal
 
   backend:
     build:
@@ -56,8 +69,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    expose:
-      - "8000"
+    network_mode: host
+    command: ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1"]
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/health', timeout=3)\""]
       interval: 15s
@@ -68,9 +81,6 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    networks:
-      - internal
-      - egress
 
   migrate:
     build:
@@ -84,15 +94,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    network_mode: host
     command: ["alembic", "upgrade", "head"]
     security_opt:
       - no-new-privileges:true
     read_only: true
     tmpfs:
       - /tmp
-    networks:
-      - internal
-      - egress
 
   nginx:
     image: nginx:1.27-alpine
@@ -100,9 +108,7 @@ services:
     depends_on:
       backend:
         condition: service_healthy
-    ports:
-      - "80:80"
-      - "443:443"
+    network_mode: host
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
@@ -110,9 +116,6 @@ services:
       - ../backend/admin_web:/usr/share/nginx/admin_web:ro
       - certbot_webroot:/var/www/certbot:ro
       - certbot_conf:/etc/letsencrypt:ro
-    networks:
-      - internal
-      - public
 
   certbot:
     image: certbot/certbot:v3.2.0
@@ -121,30 +124,10 @@ services:
     volumes:
       - certbot_webroot:/var/www/certbot
       - certbot_conf:/etc/letsencrypt
-    networks:
-      - public
+    network_mode: host
 
 volumes:
   pg_data:
   redis_data:
   certbot_webroot:
   certbot_conf:
-
-networks:
-  internal:
-    # NOTE: do not set 'internal: true' here. On some hosts the internal-bridge
-    # iptables rules make containers unable to reach each other at all
-    # (connect() -> "No route to host" / EACCES), which blocks the whole stack.
-    # Isolation is by design instead: nothing is published on this network and
-    # only nginx is attached to both it and the host-facing network.
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.30.0.0/24
-  public:
-    driver: bridge
-  # Outbound-only network: containers here reach the internet (Google token
-  # verification, SMTP, panel + payment APIs) but nothing reaches them from
-  # outside — no ports are published here and nginx is not attached to it.
-  egress:
-    driver: bridge

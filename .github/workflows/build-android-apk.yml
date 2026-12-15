@@ -68,15 +68,6 @@ jobs:
           CAPTURE_VISUAL_QA: '1'
         run: flutter test -r expanded
 
-      - name: Upload Flutter 390x844 visual QA screenshots
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: flutter-visual-qa-screenshots
-          path: flutter_app/build/visual-qa/*.png
-          retention-days: 14
-          if-no-files-found: ignore
-
   build-libbox:
     name: Build official sing-box libbox.aar (v1.11.15)
     if: github.event_name != 'pull_request'
@@ -85,7 +76,7 @@ jobs:
     steps:
       - name: Restore cached libbox.aar
         id: cache-libbox
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: libbox-out/libbox.aar
           key: libbox-${{ env.SINGBOX_VERSION }}-go${{ env.GO_VERSION }}-ndk${{ env.ANDROID_NDK_VERSION }}-gomobile-${{ env.GOMOBILE_VERSION }}
@@ -147,13 +138,6 @@ jobs:
           ls -lh libbox-out/libbox.aar
           sha256sum libbox-out/libbox.aar
 
-      - name: Upload libbox.aar for Android APK job
-        uses: actions/upload-artifact@v5
-        with:
-          name: libbox-aar-${{ env.SINGBOX_VERSION }}
-          path: libbox-out/libbox.aar
-          retention-days: 7
-
   build-android-apk:
     name: Build & Sign Flutter Android APK (flutter_app)
     if: github.event_name != 'pull_request'
@@ -213,12 +197,21 @@ jobs:
           INPUT_BUILD_VARIANT: ${{ inputs.build_variant }}
           EVENT_NAME: ${{ github.event_name }}
 
-      - name: Download built libbox.aar into flutter_app/android/app/libs
+      - name: Restore cached libbox.aar
         if: steps.release_secrets.outputs.ok == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/cache@v6
         with:
-          name: libbox-aar-${{ env.SINGBOX_VERSION }}
-          path: flutter_app/android/app/libs
+          path: libbox-out/libbox.aar
+          key: libbox-${{ env.SINGBOX_VERSION }}-go${{ env.GO_VERSION }}-ndk${{ env.ANDROID_NDK_VERSION }}-gomobile-${{ env.GOMOBILE_VERSION }}
+
+      - name: Copy cached libbox.aar into Android app
+        if: steps.release_secrets.outputs.ok == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s ../libbox-out/libbox.aar
+          mkdir -p android/app/libs
+          cp ../libbox-out/libbox.aar android/app/libs/libbox.aar
 
       - name: Verify bundled libbox.aar exists
         if: steps.release_secrets.outputs.ok == 'true'
@@ -337,11 +330,11 @@ jobs:
 
       - name: Upload signed APK artifact
         if: steps.release_secrets.outputs.ok == 'true'
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: persia-ping-apk-${{ github.run_number }}
           path: flutter_app/dist-apks/*.apk
-          retention-days: 30
+          retention-days: 7
 
       - name: Publish direct-download APK to GitHub Release (manual dispatch or v* tag only)
         if: steps.release_secrets.outputs.ok == 'true' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))

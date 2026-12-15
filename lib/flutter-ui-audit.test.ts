@@ -328,7 +328,7 @@ test('Flutter Liquid Glass UI architecture, code-only motion, and GPL-3.0 credit
   }
 });
 
-test('Phase 4 visual QA suite, CI artifact upload, and docs/ bundle exclusion are configured', () => {
+test('Phase 4 visual QA suite, quota-safe CI, and docs/ bundle exclusion are configured', () => {
   const visualTest = fs.readFileSync(FLUTTER_VISUAL_TEST, 'utf8');
   const apkWorkflow = fs.readFileSync(
     path.join(ROOT, '.github', 'workflows', 'build-android-apk.yml'),
@@ -338,9 +338,10 @@ test('Phase 4 visual QA suite, CI artifact upload, and docs/ bundle exclusion ar
 
   assert.ok(visualTest.includes('Size(390, 844)'), 'Expected 390x844 visual QA viewport');
   assert.ok(visualTest.includes('CAPTURE_VISUAL_QA'), 'Expected CAPTURE_VISUAL_QA opt-in export');
-  assert.ok(
+  assert.equal(
     apkWorkflow.includes('flutter-visual-qa-screenshots'),
-    'Expected CI artifact upload step for Flutter visual QA screenshots',
+    false,
+    'Visual QA screenshots must not consume limited GitHub Actions artifact storage',
   );
   assert.equal(
     pubspec.includes('docs/design-reference'),

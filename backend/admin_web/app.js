@@ -546,15 +546,49 @@
 
   function renderTotpSetup(res) {
     var qrBox = document.getElementById('totpQr');
-    // Server-rendered SVG (segno). It is a static QR of the otpauth URI, so
-    // injecting it directly is safe; fall back to the plain URI if absent.
-    qrBox.innerHTML = (res && res.totp_qr_svg) || '';
+    // Parse the server-generated QR SVG and rebuild only the tiny safe subset
+    // needed by Segno. Never inject markup into the admin page's DOM.
+    qrBox.replaceChildren();
+    var svgMarkup = res && res.totp_qr_svg;
+    if (svgMarkup && typeof DOMParser !== 'undefined') {
+      try {
+        var parsedSvg = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml');
+        var sourceRoot = parsedSvg.documentElement;
+        var svgNamespace = 'http://www.w3.org/2000/svg';
+        var allowedTags = { svg: true, path: true };
+        var allowedAttributes = {
+          xmlns: true, width: true, height: true, viewBox: true,
+          version: true, fill: true, d: true, role: true,
+          'aria-label': true, 'shape-rendering': true,
+        };
+        function copySafeSvgNode(source) {
+          if (source.nodeType !== 1 || source.namespaceURI !== svgNamespace || !allowedTags[source.localName]) {
+            return null;
+          }
+          var safeNode = document.createElementNS(svgNamespace, source.localName);
+          Array.from(source.attributes).forEach(function (attr) {
+            if (allowedAttributes[attr.name]) safeNode.setAttribute(attr.name, attr.value);
+          });
+          Array.from(source.childNodes).forEach(function (child) {
+            var safeChild = copySafeSvgNode(child);
+            if (safeChild) safeNode.appendChild(safeChild);
+          });
+          return safeNode;
+        }
+        if (sourceRoot.localName === 'svg' && sourceRoot.namespaceURI === svgNamespace) {
+          var safeSvg = copySafeSvgNode(sourceRoot);
+          if (safeSvg) qrBox.appendChild(safeSvg);
+        }
+      } catch (_) {
+        // Invalid QR markup is ignored; the text URI remains available below.
+      }
+    }
     var secretLine = document.getElementById('totpSecretLine');
     if (res && res.totp_secret) {
       document.getElementById('totpSecret').textContent = res.totp_secret;
-      secretLine.style.display = '';
+      secretLine.classList.remove('hidden');
     } else {
-      secretLine.style.display = 'none';
+      secretLine.classList.add('hidden');
     }
     document.getElementById('totpUri').textContent = (res && res.totp_uri) || '';
     document.getElementById('totpSetupBox').classList.remove('hidden');

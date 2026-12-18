@@ -1,0 +1,27 @@
+name: Export Docker images
+
+on:
+  workflow_dispatch:
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull images
+        run: |
+          docker pull postgres:16.6-alpine
+          docker pull redis:7.4-alpine
+          docker pull nginx:1.27-alpine
+          docker pull python:3.12-slim
+
+      - name: Save images to tar
+        run: |
+          docker save postgres:16.6-alpine redis:7.4-alpine nginx:1.27-alpine python:3.12-slim -o persia-images.tar
+          ls -lh persia-images.tar
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: persia-images
+          path: persia-images.tar
+          retention-days: 1

@@ -73,7 +73,9 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.ANDROID_NDK_VERSION }}
         run: |
-          export PATH="$(go env GOPATH)/bin:$PATH"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$(go env GOPATH)/bin:$PATH"
+          java -version
           git clone --depth 1 --branch "$SINGBOX_VERSION" https://github.com/SagerNet/sing-box.git /tmp/sing-box
           cd /tmp/sing-box
           go run ./cmd/internal/build_libbox -target android

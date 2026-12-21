@@ -92,7 +92,9 @@ class _FakeApiClient extends ApiClient {
   final SpeedFileDownload? speedDownload;
   final bool tunnelVerified;
   final bool exitChanged;
+  final bool controlPlaneProbeOk;
   int tunnelProbes = 0;
+  int controlPlaneProbeCalls = 0;
 
   _FakeApiClient({
     required this.configToReturn,
@@ -100,6 +102,7 @@ class _FakeApiClient extends ApiClient {
     this.speedDownload,
     this.tunnelVerified = true,
     this.exitChanged = true,
+    this.controlPlaneProbeOk = true,
   }) : super(
           nativeBridge: _FakeNativeBridge(),
           baseUrlOverride: 'https://api.persiaping.test',
@@ -135,8 +138,9 @@ class _FakeApiClient extends ApiClient {
 
   @override
   Future<bool> verifyTunnelConnectivity() async {
+    controlPlaneProbeCalls += 1;
     tunnelProbes += 1;
-    return tunnelVerified;
+    return controlPlaneProbeOk && tunnelVerified;
   }
 
   bool directAddressRemembered = false;
@@ -173,6 +177,7 @@ class _FakeNativeBridge extends NativeBridge {
   VpnConnectResult nextConnectResult;
   int connectCalls = 0;
   int disconnectCalls = 0;
+  int verifiedNotificationCalls = 0;
   String? lastConfigJson;
 
   _FakeNativeBridge({
@@ -197,6 +202,11 @@ class _FakeNativeBridge extends NativeBridge {
   @override
   Future<void> disconnectVpn() async {
     disconnectCalls += 1;
+  }
+
+  @override
+  Future<void> markVpnVerified(String serverName) async {
+    verifiedNotificationCalls += 1;
   }
 
   @override
@@ -557,6 +567,7 @@ void main() {
     expect(controller.vpnPhase, VpnConnectionPhase.degraded);
     expect(controller.connectedSince, isNull);
     expect(controller.errorMessage, isNotNull);
+    expect(fakeNative.verifiedNotificationCalls, 0);
   });
 
   test('AppController tears the tunnel down when the exit address never changes',
@@ -599,8 +610,12 @@ void main() {
         coreVersion: '1.11.15',
       ),
     );
+    final fakeApi = _FakeApiClient(
+      configToReturn: const RemoteAppConfig(),
+      controlPlaneProbeOk: false,
+    );
     final controller = AppController(
-      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      api: fakeApi,
       storage: _FakeStorage(),
       nativeBridge: fakeNative,
     );
@@ -609,6 +624,9 @@ void main() {
     await controller.toggleVpnConnection();
 
     expect(controller.vpnPhase, VpnConnectionPhase.connected);
+    expect(fakeNative.verifiedNotificationCalls, 1);
+    // The first-party API is routed direct, so its probe must not gate VPN status.
+    expect(fakeApi.controlPlaneProbeCalls, 0);
   });
 
   test('Cancelling while verifying disconnects instead of finishing the attempt',

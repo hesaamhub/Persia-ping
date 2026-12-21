@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
@@ -93,6 +94,8 @@ class _FakeApiClient extends ApiClient {
   final bool tunnelVerified;
   final bool exitChanged;
   final bool controlPlaneProbeOk;
+  final Completer<bool>? tunnelVerificationResult;
+  final Completer<void>? tunnelVerificationStarted;
   int tunnelProbes = 0;
   int controlPlaneProbeCalls = 0;
 
@@ -103,6 +106,8 @@ class _FakeApiClient extends ApiClient {
     this.tunnelVerified = true,
     this.exitChanged = true,
     this.controlPlaneProbeOk = true,
+    this.tunnelVerificationResult,
+    this.tunnelVerificationStarted,
   }) : super(
           nativeBridge: _FakeNativeBridge(),
           baseUrlOverride: 'https://api.persiaping.test',
@@ -151,10 +156,21 @@ class _FakeApiClient extends ApiClient {
   @override
   Future<bool> verifyTunnelChangedExit() async {
     tunnelProbes += 1;
-    // A successful independent tunnel echo proves traffic even when the direct
-    // baseline was blocked; if a baseline exists, require the address to change.
-    if (proxiedExit == null) return false;
-    return tunnelVerified && (!directAddressRemembered || exitChanged);
+    tunnelVerificationStarted?.complete();
+    final result = tunnelVerificationResult == null
+        ? tunnelVerified &&
+            proxiedExit != null &&
+            (!directAddressRemembered || exitChanged)
+        : await tunnelVerificationResult!.future;
+
+    // Mirror ApiClient's diagnostic so controller tests exercise the same
+    // user-visible failure hint as the real independent exit-IP probe.
+    lastTunnelVerificationHint = result
+        ? null
+        : tunnelVerified && directAddressRemembered && !exitChanged
+            ? 'EXIT_ADDRESS_UNCHANGED'
+            : 'EXIT_IP_AND_HTTP_PROBES_UNREACHABLE';
+    return result;
   }
 
 
@@ -638,9 +654,12 @@ void main() {
         coreVersion: '1.11.15',
       ),
     );
+    final verificationResult = Completer<bool>();
+    final verificationStarted = Completer<void>();
     final fakeApi = _FakeApiClient(
       configToReturn: const RemoteAppConfig(),
-      tunnelVerified: false,
+      tunnelVerificationResult: verificationResult,
+      tunnelVerificationStarted: verificationStarted,
     );
     final controller = AppController(
       api: fakeApi,
@@ -649,10 +668,12 @@ void main() {
     );
     controller.selectServer(_vlessNode());
 
-    // Start connecting and cancel before the verification loop can finish.
+    // Hold verification open so cancellation is deterministic rather than
+    // depending on how many microtasks the fake network probe takes.
     final connecting = controller.toggleVpnConnection();
-    await Future<void>.delayed(Duration.zero);
+    await verificationStarted.future;
     await controller.toggleVpnConnection();
+    verificationResult.complete(true);
     await connecting;
 
     expect(controller.vpnPhase, VpnConnectionPhase.disconnected);

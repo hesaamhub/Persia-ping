@@ -57,12 +57,6 @@ class SingboxConfigBuilder {
           },
         ],
         // sing-box 1.11 resolves outbound server hostnames through DNS rules;
-        // keep this bootstrap lookup direct to avoid routing it into remote-dns,
-        // which itself depends on the proxy outbound being resolved.
-        'rules': [
-          {'outbound': 'any', 'server': 'bootstrap-dns'},
-        ],
-        // sing-box 1.11 resolves outbound server hostnames through DNS rules;
         // keep bootstrap lookups direct to avoid a proxy DNS dependency loop.
         'rules': [
           {'outbound': 'any', 'server': 'bootstrap-dns'},

@@ -1059,6 +1059,7 @@ async def servers_diagnostics(
     report["upstream"]["stale"] = stale
 
     raw_entries: list[tuple[str, str, dict[str, Any]]] = []
+    subscription_format = "unavailable"
     if panel_acc and panel_acc.encrypted_sub_url:
         encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
         try:
@@ -1066,6 +1067,15 @@ async def servers_diagnostics(
             user_singbox = await panel_client.fetch_singbox_subscription(
                 sub_url, cache_key=f"user_{panel_acc.id}"
             )
+            outbound_items = user_singbox.get("outbounds", []) if isinstance(user_singbox, dict) else []
+            xray_style = any(
+                isinstance(entry, dict)
+                and "protocol" in entry
+                and "settings" in entry
+                and "type" not in entry
+                for entry in outbound_items
+            ) if isinstance(outbound_items, list) else False
+            subscription_format = "xray" if xray_style else "sing-box"
             raw_entries = [
                 (section, str(entry.get("tag", "")), entry)
                 for section, entry in extract_proxy_entries(user_singbox)
@@ -1079,16 +1089,23 @@ async def servers_diagnostics(
     for section, tag, entry in raw_entries:
         ptype = str(entry.get("type", "")).lower().strip()
         type_counts[ptype or "<missing>"] = type_counts.get(ptype or "<missing>", 0) + 1
-        if ptype in {"vless", "shadowsocks", "wireguard"}:
+        if ptype in {"vless", "vmess", "shadowsocks", "wireguard"}:
             supported += 1
         if tag not in tag_to_group:
             unmatched_tags.append(tag)
 
+    report["upstream"]["subscription_format"] = subscription_format
     report["upstream"]["entries"] = len(raw_entries)
     report["upstream"]["types"] = type_counts
     report["upstream"]["supported_entries"] = supported
     report["upstream"]["tags_missing_from_probe_group"] = unmatched_tags[:10]
 
+    if subscription_format == "xray" and supported:
+        report["upstream"]["subscription_format"] = "xray-converted"
+    elif subscription_format == "xray":
+        report["problems"].append(
+            "subscription is Xray JSON but contains no outbound supported by the Xray-to-sing-box converter"
+        )
     if not sub:
         report["problems"].append("no active subscription for this user")
     if not panel_acc:

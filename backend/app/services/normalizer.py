@@ -13,7 +13,7 @@ IRAN_FLAG = "\U0001F1EE\U0001F1F7"
 
 # Non-proxy sing-box types that must never be exported as selectable VPN servers
 _SYSTEM_OUTBOUND_TYPES = frozenset({"direct", "block", "dns", "selector", "urltest"})
-_SUPPORTED_PROTOCOLS = frozenset({"vless", "shadowsocks", "wireguard"})
+_SUPPORTED_PROTOCOLS = frozenset({"vless", "vmess", "shadowsocks", "wireguard"})
 
 # Branded / fun / noisy suffixes to strip from upstream node tags
 _STRIP_BRAND_RE = re.compile(r"(?i)\b(ech\s*vpn|echvpn|echclub|marzban|pasarguard|hiddify)\b")
@@ -226,20 +226,167 @@ def strip_iran_flag(text: str) -> str:
     return text.replace(IRAN_FLAG, "")
 
 
-def extract_proxy_entries(singbox_config: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+def _xray_transport(stream: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Translate Xray streamSettings to the sing-box transport schema we ship."""
+    network = str(stream.get("network", "tcp")).lower().strip()
+    settings = stream.get(f"{network}Settings", {})
+    if not isinstance(settings, dict):
+        settings = {}
+
+    if network in {"tcp", "raw", ""}:
+        header = settings.get("header", {})
+        # Xray HTTP camouflage is not the same as a sing-box HTTP transport.
+        if isinstance(header, dict) and str(header.get("type", "none")).lower() not in {"", "none"}:
+            return None
+        return None
+    if network == "ws":
+        ws_headers = settings.get("headers", {})
+        transport: dict[str, Any] = {"type": "ws"}
+        path = settings.get("path")
+        if isinstance(path, str) and path:
+            transport["path"] = path
+        if isinstance(ws_headers, dict) and ws_headers:
+            transport["headers"] = {str(k): str(v) for k, v in ws_headers.items()}
+        return transport
+    if network == "grpc":
+        service_name = settings.get("serviceName")
+        transport = {"type": "grpc"}
+        if isinstance(service_name, str) and service_name:
+            transport["service_name"] = service_name
+        return transport
+    if network in {"http", "h2"}:
+        hosts = settings.get("host", [])
+        if isinstance(hosts, str):
+            hosts = [hosts]
+        transport = {"type": "http"}
+        if isinstance(hosts, list) and hosts:
+            transport["host"] = [str(host) for host in hosts if str(host)]
+        path = settings.get("path")
+        if isinstance(path, str) and path:
+            transport["path"] = path
+        return transport
+    # Do not silently emit a partially equivalent outbound for unsupported Xray
+    # transports such as mKCP or XHTTP.
+    return None
+
+
+def _xray_outbound_to_singbox(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Convert the supported subset of one Xray JSON outbound to sing-box JSON."""
+    protocol = str(item.get("protocol", "")).lower().strip()
+    if protocol not in {"vless", "vmess"}:
+        return None
+    settings = item.get("settings", {})
+    if not isinstance(settings, dict):
+        return None
+    vnext = settings.get("vnext")
+    if not isinstance(vnext, list) or len(vnext) != 1 or not isinstance(vnext[0], dict):
+        return None
+    peer = vnext[0]
+    users = peer.get("users")
+    if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], dict):
+        return None
+    user = users[0]
+    server = str(peer.get("address", "")).strip()
+    try:
+        server_port = int(peer.get("port"))
+    except (TypeError, ValueError):
+        return None
+    user_id = str(user.get("id", "")).strip()
+    if not server or not user_id or not (1 <= server_port <= 65535):
+        return None
+
+    converted: dict[str, Any] = {
+        "type": protocol,
+        "tag": str(item.get("tag", "")).strip(),
+        "server": server,
+        "server_port": server_port,
+        "uuid": user_id,
+    }
+    if protocol == "vmess":
+        security = str(user.get("security", "auto")).lower().strip()
+        if security not in {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"}:
+            return None
+        converted["security"] = security
+        alter_id = user.get("alterId", 0)
+        try:
+            converted["alter_id"] = int(alter_id)
+        except (TypeError, ValueError):
+            return None
+    else:
+        flow = str(user.get("flow", "")).strip()
+        if flow:
+            converted["flow"] = flow
+
+    stream_value = item.get("streamSettings", {})
+    if not isinstance(stream_value, dict):
+        return None
+    transport = _xray_transport(stream_value)
+    network = str(stream_value.get("network", "tcp")).lower().strip()
+    if network not in {"tcp", "raw", ""} and transport is None:
+        return None
+    if transport is not None:
+        converted["transport"] = transport
+
+    security = str(stream_value.get("security", "none")).lower().strip()
+    if security in {"tls", "reality"}:
+        tls_settings = stream_value.get("tlsSettings", {})
+        reality_settings = stream_value.get("realitySettings", {})
+        if not isinstance(tls_settings, dict):
+            tls_settings = {}
+        if not isinstance(reality_settings, dict):
+            reality_settings = {}
+        tls: dict[str, Any] = {"enabled": True}
+        server_name = str(
+            (reality_settings if security == "reality" else tls_settings).get("serverName", "")
+        ).strip()
+        if server_name:
+            tls["server_name"] = server_name
+        alpn = tls_settings.get("alpn")
+        if isinstance(alpn, list) and alpn:
+            tls["alpn"] = [str(value) for value in alpn if str(value)]
+        fingerprint = str(
+            (reality_settings if security == "reality" else tls_settings).get("fingerprint", "")
+        ).strip()
+        if fingerprint:
+            tls["utls"] = {"enabled": True, "fingerprint": fingerprint}
+        if security == "reality":
+            public_key = str(reality_settings.get("publicKey", "")).strip()
+            short_id = str(reality_settings.get("shortId", "")).strip()
+            if not public_key:
+                return None
+            tls["reality"] = {
+                "enabled": True,
+                "public_key": public_key,
+                "short_id": short_id,
+            }
+        converted["tls"] = tls
+    elif security not in {"", "none"}:
+        return None
+
+    return converted
+
+
+def extract_proxy_entries(config: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """
-    Extract proxy entries from BOTH 'outbounds' and 'endpoints' (sing-box 1.11+ WireGuard).
-    Returns list of (section_name, entry_dict) where section_name is 'outbounds' or 'endpoints'.
+    Extract sing-box outbounds/endpoints, and convert supported Xray VLESS/VMess
+    JSON outbounds into sing-box equivalents. Xray inbounds/routing are intentionally
+    not copied: the Android app owns its TUN and routing policy.
     """
     entries: list[tuple[str, dict[str, Any]]] = []
     for section in ("outbounds", "endpoints"):
-        items = singbox_config.get(section)
+        items = config.get(section)
         if not isinstance(items, list):
             continue
         for item in items:
             if not isinstance(item, dict):
                 continue
             item_type = str(item.get("type", "")).lower().strip()
+            if not item_type and section == "outbounds" and item.get("protocol"):
+                converted = _xray_outbound_to_singbox(item)
+                if converted is None:
+                    continue
+                item_type = str(converted.get("type", "")).lower().strip()
+                item = converted
             if not item_type or item_type in _SYSTEM_OUTBOUND_TYPES:
                 continue
             if item_type not in _SUPPORTED_PROTOCOLS:

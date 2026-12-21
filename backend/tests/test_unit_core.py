@@ -140,12 +140,73 @@ class TestNormalizerAndCategories(unittest.TestCase):
         c2 = normalize_server_catalog(raw, updated_at="2026-12-02T01:00:00Z")
         self.assertEqual(compute_catalog_etag(c1), compute_catalog_etag(c2))
 
+    def test_extract_xray_vless_reality_json_converts_to_singbox(self) -> None:
+        xray = {
+            "outbounds": [
+                {
+                    "tag": "Amsterdam",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "node.example.invalid",
+                            "port": 8080,
+                            "users": [{"id": "placeholder-uuid", "encryption": "none"}],
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "serverName": "sni.example.invalid",
+                            "fingerprint": "firefox",
+                            "publicKey": "placeholder-public-key",
+                            "shortId": "00112233",
+                            "spiderX": "/",
+                        },
+                        "tcpSettings": {"header": {"type": "none"}},
+                    },
+                }
+            ],
+            "routing": {"rules": [{"type": "field", "port": "443", "outboundTag": "BLOCK"}]},
+        }
+
+        entries = extract_proxy_entries(xray)
+        self.assertEqual(len(entries), 1)
+        section, outbound = entries[0]
+        self.assertEqual(section, "outbounds")
+        self.assertEqual(outbound["type"], "vless")
+        self.assertEqual(outbound["server"], "node.example.invalid")
+        self.assertEqual(outbound["server_port"], 8080)
+        self.assertEqual(outbound["uuid"], "placeholder-uuid")
+        self.assertEqual(outbound["tls"]["server_name"], "sni.example.invalid")
+        self.assertEqual(outbound["tls"]["utls"]["fingerprint"], "firefox")
+        self.assertEqual(outbound["tls"]["reality"]["short_id"], "00112233")
+        self.assertNotIn("streamSettings", outbound)
+
+    def test_extract_xray_vmess_and_reject_unsupported_transports(self) -> None:
+        vmess = {
+            "outbounds": [{
+                "tag": "VMess",
+                "protocol": "vmess",
+                "settings": {"vnext": [{"address": "node.example.invalid", "port": 443, "users": [{"id": "placeholder-uuid", "alterId": 0, "security": "auto"}]}]},
+                "streamSettings": {"network": "ws", "security": "tls", "tlsSettings": {"serverName": "sni.example.invalid"}, "wsSettings": {"path": "/ws", "headers": {"Host": "sni.example.invalid"}}},
+            }]
+        }
+        entries = extract_proxy_entries(vmess)
+        self.assertEqual(entries[0][1]["type"], "vmess")
+        self.assertEqual(entries[0][1]["alter_id"], 0)
+        self.assertEqual(entries[0][1]["transport"], {"type": "ws", "path": "/ws", "headers": {"Host": "sni.example.invalid"}})
+
+        unsupported = {"outbounds": [{"tag": "unsupported", "protocol": "vless", "settings": {"vnext": [{"address": "node", "port": 443, "users": [{"id": "placeholder-uuid"}]}]}, "streamSettings": {"network": "kcp"}}]}
+        self.assertEqual(extract_proxy_entries(unsupported), [])
+
     def test_extract_proxy_entries_supports_outbounds_and_endpoints(self) -> None:
         singbox = {
             "outbounds": [
                 {"type": "direct", "tag": "direct"},
                 {"type": "block", "tag": "block"},
                 {"type": "vless", "tag": "🇳🇱 AMS"},
+                {"type": "vmess", "tag": "🇬🇧 LON VMess", "server": "192.0.2.10", "server_port": 443, "uuid": "redacted"},
                 {"type": "shadowsocks", "tag": "🇸🇪 STO"},
             ],
             "endpoints": [
@@ -153,8 +214,13 @@ class TestNormalizerAndCategories(unittest.TestCase):
             ],
         }
         entries = extract_proxy_entries(singbox)
-        self.assertEqual(len(entries), 3)
-        self.assertEqual([s for s, _ in entries], ["outbounds", "outbounds", "endpoints"])
+        self.assertEqual(len(entries), 4)
+        self.assertEqual([s for s, _ in entries], ["outbounds", "outbounds", "outbounds", "endpoints"])
+        vmess = next(entry for _, entry in entries if entry["type"] == "vmess")
+        normalized = normalize_server_catalog(
+            [RawProbeServer(group_id=1, section="outbounds", raw_entry=vmess)]
+        )
+        self.assertEqual(normalized["servers"][0]["outbound"]["type"], "vmess")
 
 
 class TestConnectivityProbe(unittest.TestCase):

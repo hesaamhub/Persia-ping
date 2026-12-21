@@ -85,11 +85,11 @@ test("C5, C6, C7 & C10: order idempotency, indexed revoke retries, checks, and r
   assert.match(entities, /ck_orders_status/);
 
   const mig0005 = read(
-    "backend/alembic/versions/0005_phase9_idempotency_retries_indexes_checks.py"
+    "backend/alembic/versions/0005_phase9_indexes_and_checks.py"
   );
   assert.match(
     mig0005,
-    /revision(?::\s*str)?\s*=\s*"0005_phase9_idempotency_retries_indexes_checks"/
+    /revision(?::\s*str)?\s*=\s*"0005_phase9_indexes_and_checks"/
   );
   assert.match(
     mig0005,

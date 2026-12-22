@@ -237,13 +237,6 @@ class _FakeNativeBridge extends NativeBridge {
       null;
 
   @override
-  Future<NativeByteDownloadResponse?> httpDownloadBytes({
-    required String url,
-    required Map<String, String> headers,
-  }) async =>
-      null;
-
-  @override
   Future<NativeAppVersion> getAppVersion() async =>
       const NativeAppVersion(versionName: '1.0.0', versionCode: 1);
 }

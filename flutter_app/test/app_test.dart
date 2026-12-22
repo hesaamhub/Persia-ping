@@ -88,7 +88,6 @@ class _FakeStorage extends AuthStorage {
 
 class _FakeApiClient extends ApiClient {
   final RemoteAppConfig configToReturn;
-  final bool healthOk;
   final bool tunnelVerified;
   final bool exitChanged;
   final bool controlPlaneProbeOk;
@@ -99,7 +98,6 @@ class _FakeApiClient extends ApiClient {
 
   _FakeApiClient({
     required this.configToReturn,
-    this.healthOk = true,
     this.tunnelVerified = true,
     this.exitChanged = true,
     this.controlPlaneProbeOk = true,
@@ -136,7 +134,7 @@ class _FakeApiClient extends ApiClient {
   }
 
   @override
-  Future<bool> checkHealth() async => healthOk;
+  Future<bool> checkHealth() async => true;
 
   @override
   Future<bool> verifyTunnelConnectivity() async {

@@ -20,7 +20,7 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   │   ├── db/ & models/              # Async SQLAlchemy engine, ORM models, idempotent seeder
   │   ├── services/                  # Circuit breaker, server normalizer, panel client, Tetra98 HMAC, security policy, provisioning
   │   └── api/
-  │       ├── v1/routes.py           # /v1/* client API (explicit /v1/devices/bind, read-only /v1/servers, /v1/speedfile)
+  │       ├── v1/routes.py           # /v1/* client API (explicit /v1/devices/bind, read-only /v1/servers)
   │       └── admin/routes.py        # /admin/api/* with mandatory TOTP 2FA, backup codes & RBAC
   └── tests/
       ├── test_unit_core.py          # Pure Python unittest suite (normalizer, crypto, IP trust, rate limit, integrity)
@@ -39,8 +39,8 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   ├── lib/
   │   ├── core/                      # AppEnv, RTL Persian/English AppStrings, PersiaTheme
   │   ├── data/                      # ApiClient (serialized 401 refresh), NativeBridge, Models, SingboxConfigBuilder
-  │   ├── state/app_controller.dart  # Auth, device bind, maintenance/force-update gates, real /v1/speedfile speed test
-  │   └── ui/                        # Onboarding, Login, Home, Locations, SpeedTest, Account, Settings
+  │   ├── state/app_controller.dart  # Auth, device bind, maintenance/force-update gates
+  │   └── ui/                        # Onboarding, Login, Home, Locations, Account, Settings
   └── test/app_test.dart             # Unit & widget test suite
 /deploy
   ├── docker-compose.yml           # postgres:16, redis:7, backend, one-shot migrate profile, nginx:1.27 (subnet 172.30.0.0/24)

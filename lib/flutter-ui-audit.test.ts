@@ -204,6 +204,9 @@ test('Flutter UI preserves every required legacy and Phase 2 widget test key', (
     'locations_gaming_lock_card',
     'device_limit_paywall_sheet',
     'paywall_manage_devices_btn',
+    'paywall-primary-cta',
+    'paywall-users-1',
+    'paywall-users-2',
     // Account & Delete Account
     'account_membership_card',
     'account_plan_users_1',
@@ -225,13 +228,9 @@ test('Flutter UI preserves every required legacy and Phase 2 widget test key', (
     // Settings, Speed Test, Sheets & About/Licenses
     'settings_killswitch_btn',
     'settings_privacy_btn',
-    'settings_speed_test_btn',
     'settings_about_licenses_tile',
     'kill_switch_guide_sheet',
     'privacy_legal_sheet',
-    'run_speed_test_btn',
-    'speed_test_gauge',
-    'speed_gauge_value',
     'about_singbox_link',
     'about_source_link',
     'about_flutter_licenses_btn',
@@ -267,8 +266,6 @@ test('Flutter UI preserves every required legacy and Phase 2 widget test key', (
     'account_plan_users_2',
     'kill_switch_guide_sheet',
     'privacy_legal_sheet',
-    'speed_test_gauge',
-    'PersiaSpeedGauge.mbpsToFraction',
     'disableAnimations: true',
   ]) {
     assert.ok(
@@ -294,8 +291,6 @@ test('Flutter Liquid Glass UI architecture, code-only motion, and GPL-3.0 credit
     'class TactilePress',
     'class AnimatedRollingNumber',
     'class GlassPageRoute',
-    'class PersiaSpeedGauge',
-    'enum SpeedTestStage',
     'disableAnimationsOf',
     'enum PersiaLogoVariant',
     'GNU GPL-3.0-or-later',
@@ -351,3 +346,34 @@ test('Phase 4 visual QA suite, quota-safe CI, and docs/ bundle exclusion are con
 });
 
 
+
+test('Android onboarding art, login horizon, launcher mark, and live-plan paywall match the preview contract', () => {
+  const pubspec = fs.readFileSync(path.join(ROOT, 'flutter_app', 'pubspec.yaml'), 'utf8');
+  const onboarding = fs.readFileSync(
+    path.join(FLUTTER_LIB, 'ui', 'screens', 'onboarding_screen.dart'),
+    'utf8',
+  );
+  const main = fs.readFileSync(path.join(FLUTTER_LIB, 'main.dart'), 'utf8');
+  const login = fs.readFileSync(path.join(FLUTTER_LIB, 'ui', 'screens', 'login_screen.dart'), 'utf8');
+  const sheets = fs.readFileSync(path.join(FLUTTER_LIB, 'ui', 'widgets', 'app_sheets.dart'), 'utf8');
+  const icon = fs.readFileSync(
+    path.join(ROOT, 'flutter_app', 'android', 'app', 'src', 'main', 'res', 'drawable', 'ic_launcher_foreground.xml'),
+    'utf8',
+  );
+
+  for (const asset of ['onboarding_global_prism.jpg', 'login_earth_horizon.jpg']) {
+    assert.ok(pubspec.includes(`assets/images/${asset}`), `Missing Flutter asset registration: ${asset}`);
+    assert.ok(fs.existsSync(path.join(ROOT, 'flutter_app', 'assets', 'images', asset)), `Missing Flutter image asset: ${asset}`);
+  }
+  assert.ok(onboarding.includes('assets/images/onboarding_global_prism.jpg'));
+  assert.ok(login.includes('assets/images/login_earth_horizon.jpg'));
+  assert.ok(main.includes('child: const _BootSplash()'));
+  assert.ok(main.includes('RotationTransition('));
+  assert.ok(main.includes("Key('boot_splash_logo')"));
+  assert.equal(main.includes('CircularProgressIndicator('), false, 'Boot splash must not show a separate spinner');
+  assert.ok(icon.includes('M14,78'), 'Launcher icon should use the ribbon-P brand path');
+  assert.ok(sheets.includes('class _PaywallComparisonSheetState'));
+  assert.ok(sheets.includes('paywall-primary-cta'));
+  assert.ok(sheets.includes('c.startCheckout(selected)'));
+  assert.ok(sheets.includes('c.requiresVpnDisconnectForCheckout'));
+});

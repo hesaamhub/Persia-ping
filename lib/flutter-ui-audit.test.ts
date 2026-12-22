@@ -360,6 +360,10 @@ test('Android onboarding art, login horizon, launcher mark, and live-plan paywal
     path.join(ROOT, 'flutter_app', 'android', 'app', 'src', 'main', 'res', 'drawable', 'ic_launcher_foreground.xml'),
     'utf8',
   );
+  const nativeSplash = fs.readFileSync(
+    path.join(ROOT, 'flutter_app', 'android', 'app', 'src', 'main', 'res', 'drawable', 'launch_background.xml'),
+    'utf8',
+  );
 
   for (const asset of ['onboarding_global_prism.jpg', 'login_earth_horizon.jpg']) {
     assert.ok(pubspec.includes(`assets/images/${asset}`), `Missing Flutter asset registration: ${asset}`);
@@ -368,10 +372,15 @@ test('Android onboarding art, login horizon, launcher mark, and live-plan paywal
   assert.ok(onboarding.includes('assets/images/onboarding_global_prism.jpg'));
   assert.ok(login.includes('assets/images/login_earth_horizon.jpg'));
   assert.ok(main.includes('child: const _BootSplash()'));
-  assert.ok(main.includes('RotationTransition('));
+  assert.ok(main.includes('variant: PersiaLogoVariant.mark'));
   assert.ok(main.includes("Key('boot_splash_logo')"));
-  assert.equal(main.includes('CircularProgressIndicator('), false, 'Boot splash must not show a separate spinner');
-  assert.ok(icon.includes('M14,78'), 'Launcher icon should use the ribbon-P brand path');
+  assert.ok(main.includes("Key('boot_splash_progress')"));
+  assert.ok(main.includes('LinearProgressIndicator('), 'Boot splash should show a blue progress line');
+  assert.equal(main.includes('RotationTransition('), false, 'Boot logo must remain static');
+  assert.equal(main.includes('CircularProgressIndicator('), false, 'Boot splash must not show a spinner');
+  assert.equal(nativeSplash.includes('ic_launcher_squircle'), false, 'Native splash logo must not be boxed');
+  assert.equal(fs.existsSync(path.join(ROOT, 'flutter_app', 'android', 'app', 'src', 'main', 'res', 'drawable', 'ic_launcher_squircle.xml')), false, 'Legacy boxed splash asset must be removed');
+  assert.ok(icon.includes('M14.04,83.16'), 'Launcher should use the same ribbon-P silhouette as the preview');
   assert.ok(sheets.includes('class _PaywallComparisonSheetState'));
   assert.ok(sheets.includes('paywall-primary-cta'));
   assert.ok(sheets.includes('c.startCheckout(selected)'));

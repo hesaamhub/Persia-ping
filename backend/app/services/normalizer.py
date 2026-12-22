@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlsplit
 
 # Regional Indicator Symbols range (U+1F1E6 .. U+1F1FF)
 _FLAG_RE = re.compile(r"[\U0001F1E6-\U0001F1FF]{2}")
@@ -364,6 +366,144 @@ def _xray_outbound_to_singbox(item: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
 
     return converted
+
+
+def _share_link_to_outbound(line: str) -> Optional[dict[str, Any]]:
+    """Convert common VLESS and VMess share links to sing-box outbounds.
+
+    XHTTP and VLESS encryption extensions are intentionally rejected here: the
+    Android app currently ships official sing-box 1.11.15, which cannot safely
+    consume those fields. Never silently downgrade them to a different transport.
+    """
+    raw = line.strip()
+    if raw.lower().startswith("vmess://"):
+        token = raw[len("vmess://"):].split("#", 1)[0]
+        try:
+            padded = token + "=" * (-len(token) % 4)
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+            data = json.loads(decoded.decode("utf-8"))
+            host = str(data.get("add", "")).strip()
+            port = int(data.get("port", 0))
+            user_id = str(data.get("id", "")).strip()
+            if not host or not user_id or not 1 <= port <= 65535:
+                return None
+            security = str(data.get("scy", "auto")).lower().strip() or "auto"
+            if security not in {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"}:
+                return None
+            outbound: dict[str, Any] = {
+                "type": "vmess", "tag": str(data.get("ps", "VMess")),
+                "server": host, "server_port": port, "uuid": user_id,
+                "alter_id": int(data.get("aid", 0) or 0), "security": security,
+            }
+            if str(data.get("tls", "")).lower() in {"tls", "true", "1"}:
+                tls: dict[str, Any] = {"enabled": True}
+                sni = str(data.get("sni", "") or data.get("host", "")).strip()
+                if sni:
+                    tls["server_name"] = sni
+                fp = str(data.get("fp", "")).strip()
+                if fp:
+                    tls["utls"] = {"enabled": True, "fingerprint": fp}
+                outbound["tls"] = tls
+            net = str(data.get("net", "tcp")).lower().strip()
+            if net in {"ws", "grpc", "http", "h2"}:
+                transport: dict[str, Any] = {"type": "http" if net == "h2" else net}
+                path = str(data.get("path", "")).strip()
+                if path:
+                    transport["path" if net != "grpc" else "service_name"] = path
+                host_header = str(data.get("host", "")).strip()
+                if host_header and net == "ws":
+                    transport["headers"] = {"Host": host_header}
+                elif host_header and net in {"http", "h2"}:
+                    transport["host"] = [host_header]
+                outbound["transport"] = transport
+            elif net not in {"", "tcp", "raw"}:
+                return None
+            return outbound
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+
+    if raw.lower().startswith("vless://"):
+        try:
+            parsed = urlsplit(raw)
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            get = lambda key, default="": query.get(key, [default])[0]
+            host = parsed.hostname or ""
+            port = parsed.port or 0
+            user_id = unquote(parsed.username or "")
+            if not host or not user_id or not 1 <= port <= 65535:
+                return None
+            transport_name = str(get("type", "tcp")).lower().strip() or "tcp"
+            encryption = str(get("encryption", "none")).lower().strip() or "none"
+            if transport_name in {"xhttp", "splithttp"} or encryption != "none":
+                return None
+            outbound = {
+                "type": "vless", "tag": unquote(parsed.fragment) or host,
+                "server": host, "server_port": port, "uuid": user_id,
+            }
+            flow = str(get("flow", "")).strip()
+            if flow:
+                outbound["flow"] = flow
+            security = str(get("security", "none")).lower().strip() or "none"
+            if security in {"tls", "reality"}:
+                tls: dict[str, Any] = {"enabled": True}
+                sni = str(get("sni", "")).strip()
+                if sni:
+                    tls["server_name"] = sni
+                fp = str(get("fp", "")).strip()
+                if fp:
+                    tls["utls"] = {"enabled": True, "fingerprint": fp}
+                if security == "reality":
+                    public_key = str(get("pbk", "")).strip()
+                    short_id = str(get("sid", "")).strip()
+                    if not public_key:
+                        return None
+                    tls["reality"] = {"enabled": True, "public_key": public_key, "short_id": short_id}
+                outbound["tls"] = tls
+            elif security not in {"", "none"}:
+                return None
+            if transport_name in {"ws", "grpc", "http", "h2"}:
+                transport: dict[str, Any] = {"type": "http" if transport_name == "h2" else transport_name}
+                path = str(get("path", "")).strip()
+                if path:
+                    if transport_name == "grpc":
+                        transport["service_name"] = path.lstrip("/")
+                    else:
+                        transport["path"] = path
+                host_header = str(get("host", "")).strip()
+                if host_header:
+                    if transport_name == "ws":
+                        transport["headers"] = {"Host": host_header}
+                    else:
+                        transport["host"] = [host_header]
+                outbound["transport"] = transport
+            elif transport_name not in {"", "tcp", "raw"}:
+                return None
+            return outbound
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def parse_share_subscription(text: str) -> dict[str, Any]:
+    """Parse a plain-text or base64-encoded VLESS/VMess subscription into JSON shape."""
+    payload = text.strip()
+    if not payload:
+        raise ValueError("Empty subscription")
+    candidates = [payload]
+    try:
+        decoded = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)).decode("utf-8")
+        if decoded and decoded != payload:
+            candidates.append(decoded)
+    except (ValueError, UnicodeDecodeError):
+        pass
+    for candidate in candidates:
+        lines = [line.strip() for line in candidate.splitlines() if line.strip()]
+        if not lines or not all(line.lower().startswith(("vless://", "vmess://")) for line in lines):
+            continue
+        outbounds = [outbound for line in lines if (outbound := _share_link_to_outbound(line)) is not None]
+        if outbounds:
+            return {"outbounds": outbounds}
+    raise ValueError("Subscription is not supported sing-box JSON or supported VLESS/VMess links")
 
 
 def extract_proxy_entries(config: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:

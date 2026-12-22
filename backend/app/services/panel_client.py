@@ -11,7 +11,7 @@ import httpx
 
 from app.core.config import Settings
 from app.services.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError
-from app.services.normalizer import RawProbeServer, extract_proxy_entries
+from app.services.normalizer import RawProbeServer, extract_proxy_entries, parse_share_subscription
 
 logger = logging.getLogger(__name__)
 
@@ -437,8 +437,30 @@ class PanelClient:
         singbox_url = f"{base_sub}/sing_box"
 
         resp = await self._request("GET", singbox_url, is_absolute_url=True, authenticated=False)
+        # Existing panels expose sing-box JSON at /sing_box. Some newer panels
+        # expose the subscription itself as plain or base64 VLESS/VMess links.
+        # Keep the old JSON path first, then fall back to the subscription URL.
+        if resp.status_code in (404, 405, 410):
+            resp = await self._request("GET", base_sub, is_absolute_url=True, authenticated=False)
         resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
+        except (ValueError, json.JSONDecodeError):
+            try:
+                data = parse_share_subscription(resp.text)
+            except ValueError:
+                if resp.url.path.rstrip("/") == base_sub.rstrip("/"):
+                    raise
+                fallback = await self._request("GET", base_sub, is_absolute_url=True, authenticated=False)
+                fallback.raise_for_status()
+                try:
+                    data = fallback.json()
+                    if not isinstance(data, dict):
+                        raise ValueError("Expected a JSON object")
+                except (ValueError, json.JSONDecodeError):
+                    data = parse_share_subscription(fallback.text)
 
         if self._redis is not None:
             await self._cache_write("setex", redis_key, ttl, json.dumps(data))

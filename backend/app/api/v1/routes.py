@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import secrets
@@ -9,7 +8,7 @@ from typing import Any, Optional
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import RedirectResponse
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +17,6 @@ from app.api.deps import (
     AuthContext,
     get_client_ip,
     get_current_auth,
-    get_current_admin,
     get_integrity_verifier,
     get_panel_client,
     get_payment_provider,
@@ -49,7 +47,6 @@ from app.models import (
     PanelAccount,
     Plan,
     PromoCode,
-    PromoRedemption,
     RefreshToken,
     Subscription,
     TrialClaim,
@@ -360,15 +357,11 @@ async def auth_google(
     )
 
     try:
-        g_info = await asyncio.wait_for(
-            asyncio.to_thread(verify_google_id_token, body.id_token, settings), timeout=8.0
-        )
-    except asyncio.TimeoutError:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Google verification temporarily unavailable")
+        g_info = verify_google_id_token(body.id_token, settings)
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
 
-    email = normalize_email(g_info["email"])
+    email = g_info["email"]
     if bool(sec_policy.get("block_disposable_emails", True)) and is_disposable_email(email):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email domain is not allowed")
 
@@ -542,9 +535,7 @@ async def auth_refresh(
 ) -> AuthTokenResponse:
     ip = get_client_ip(request)
     try:
-        # Broad fallback ceiling only; the primary limit below is keyed by the
-        # device recorded on the server-side refresh-token row, not caller input.
-        await limiter.hit(f"auth_refresh_ip:{ip}", limit=600, window_seconds=300)
+        await limiter.hit(f"auth_refresh:{ip}", limit=30, window_seconds=300)
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
 
@@ -553,10 +544,6 @@ async def auth_refresh(
     stored = await db.scalar(select(RefreshToken).where(RefreshToken.token_hash == token_hash))
     if not stored:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
-    try:
-        await limiter.hit(f"auth_refresh_device:{stored.device_id}", limit=30, window_seconds=300)
-    except RateLimitExceeded as exc:
-        raise _handle_rate_limit(exc)
 
     # Reuse detection: if already rotated or revoked, revoke the ENTIRE token family immediately!
     if stored.rotated_at is not None or stored.revoked_at is not None:
@@ -752,9 +739,7 @@ async def get_me(
     email_hash = hash_identifier(auth.user.email, settings.HASH_PEPPER)
     prior_claim = await db.scalar(
         select(TrialClaim).where(
-            (TrialClaim.email_hash == email_hash)
-            | (TrialClaim.device_id_hash == auth.device.device_id_hash)
-            | (TrialClaim.user_id == auth.user.id)
+            (TrialClaim.email_hash == email_hash) | (TrialClaim.device_id_hash == auth.device.device_id_hash)
         )
     )
     trial_eligible = (
@@ -1003,15 +988,13 @@ async def get_servers(
 
 @router.get("/servers/diagnostics")
 async def servers_diagnostics(
-    user_id: str = Query(min_length=1, max_length=64),
-    device_id: str = Query(min_length=1, max_length=64),
-    _admin: Any = Depends(get_current_admin),
+    auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     """
-    Operator-facing view of what /v1/servers actually produces for the selected
+    Operator-facing view of what /v1/servers actually produces for the signed-in
     device: how many entries upstream returned, which sing-box types they use and
     why they were dropped. Never returns credentials (addresses are redacted).
     """
@@ -1019,7 +1002,7 @@ async def servers_diagnostics(
     sub = await db.scalar(
         select(Subscription)
         .where(
-            Subscription.user_id == user_id,
+            Subscription.user_id == auth.user.id,
             Subscription.status == "active",
             Subscription.expires_at > now,
         )
@@ -1027,8 +1010,8 @@ async def servers_diagnostics(
     )
     panel_acc = await db.scalar(
         select(PanelAccount).where(
-            PanelAccount.user_id == user_id,
-            PanelAccount.device_id == device_id,
+            PanelAccount.user_id == auth.user.id,
+            PanelAccount.device_id == auth.device.id,
             PanelAccount.status == "active",
         )
     )
@@ -1059,7 +1042,6 @@ async def servers_diagnostics(
     report["upstream"]["stale"] = stale
 
     raw_entries: list[tuple[str, str, dict[str, Any]]] = []
-    subscription_format = "unavailable"
     if panel_acc and panel_acc.encrypted_sub_url:
         encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
         try:
@@ -1067,15 +1049,6 @@ async def servers_diagnostics(
             user_singbox = await panel_client.fetch_singbox_subscription(
                 sub_url, cache_key=f"user_{panel_acc.id}"
             )
-            outbound_items = user_singbox.get("outbounds", []) if isinstance(user_singbox, dict) else []
-            xray_style = any(
-                isinstance(entry, dict)
-                and "protocol" in entry
-                and "settings" in entry
-                and "type" not in entry
-                for entry in outbound_items
-            ) if isinstance(outbound_items, list) else False
-            subscription_format = "xray" if xray_style else "sing-box"
             raw_entries = [
                 (section, str(entry.get("tag", "")), entry)
                 for section, entry in extract_proxy_entries(user_singbox)
@@ -1089,23 +1062,16 @@ async def servers_diagnostics(
     for section, tag, entry in raw_entries:
         ptype = str(entry.get("type", "")).lower().strip()
         type_counts[ptype or "<missing>"] = type_counts.get(ptype or "<missing>", 0) + 1
-        if ptype in {"vless", "vmess", "shadowsocks", "wireguard"}:
+        if ptype in {"vless", "shadowsocks", "wireguard"}:
             supported += 1
         if tag not in tag_to_group:
             unmatched_tags.append(tag)
 
-    report["upstream"]["subscription_format"] = subscription_format
     report["upstream"]["entries"] = len(raw_entries)
     report["upstream"]["types"] = type_counts
     report["upstream"]["supported_entries"] = supported
     report["upstream"]["tags_missing_from_probe_group"] = unmatched_tags[:10]
 
-    if subscription_format == "xray" and supported:
-        report["upstream"]["subscription_format"] = "xray-converted"
-    elif subscription_format == "xray":
-        report["problems"].append(
-            "subscription is Xray JSON but contains no outbound supported by the Xray-to-sing-box converter"
-        )
     if not sub:
         report["problems"].append("no active subscription for this user")
     if not panel_acc:
@@ -1302,18 +1268,19 @@ async def create_order(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive promo code")
         if promo.expires_at is not None and promo.expires_at <= now:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Promo code has expired")
-        already_redeemed = await db.scalar(
-            select(PromoRedemption.id).where(
-                PromoRedemption.promo_code_id == promo.id,
-                PromoRedemption.user_id == auth.user.id,
-            )
-        )
-        if already_redeemed:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Promo code already used by this account")
 
-        # Usage is charged when settlement is verified, not when a checkout is
-        # merely opened; abandoned gateway sessions must not consume coupons.
-        if promo.used_count >= promo.max_uses:
+        # Atomic usage increment prevents oversubscription under concurrent checkouts
+        claim_promo = await db.execute(
+            update(PromoCode)
+            .where(
+                PromoCode.id == promo.id,
+                PromoCode.is_active.is_(True),
+                PromoCode.used_count < PromoCode.max_uses,
+            )
+            .values(used_count=PromoCode.used_count + 1)
+        )
+        if (claim_promo.rowcount or 0) != 1:
+            await db.rollback()
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Promo code usage limit reached")
 
         promo_code_id = promo.id
@@ -1515,12 +1482,7 @@ async def payment_return_callback(
                         order.status = "expired"
                         await db.commit()
                     result_state = gw_status
-            except Exception as exc:
-                # Always return the browser to the app, even when verification or
-                # panel provisioning is temporarily unavailable. A later status poll
-                # or webhook can finish fulfillment idempotently.
-                logger.warning("Payment return deferred for order %s (%s)", order.id, type(exc).__name__)
-                await db.rollback()
+            except PaymentProviderError:
                 result_state = "pending"
 
     query = urlencode({"order_id": order_id_param, "state": result_state})
@@ -1604,40 +1566,6 @@ async def payment_webhook(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     return await _process_tetra98_webhook(request, db, panel_client, settings)
-
-
-# -------------------- Speed Test Endpoint (First-Party Only) --------------------
-
-@router.get("/speedfile")
-async def speed_test_file(
-    size_mb: int = Query(default=2, ge=1, le=5),
-    auth: AuthContext = Depends(get_current_auth),
-    limiter: RateLimiter = Depends(get_rate_limiter),
-) -> StreamingResponse:
-    """First-party downloadable byte stream for in-app speed test (no third-party servers)."""
-    try:
-        await limiter.hit(f"speedfile:{auth.user.id}", limit=3, window_seconds=3600)
-    except RateLimitExceeded as exc:
-        raise _handle_rate_limit(exc)
-
-    total_bytes = size_mb * 1024 * 1024
-    chunk = b"\x00" * 65536
-
-    async def _stream():
-        remaining = total_bytes
-        while remaining > 0:
-            to_send = min(len(chunk), remaining)
-            yield chunk[:to_send]
-            remaining -= to_send
-
-    return StreamingResponse(
-        _stream(),
-        media_type="application/octet-stream",
-        headers={
-            "Content-Length": str(total_bytes),
-            "Cache-Control": "no-store",
-        },
-    )
 
 
 # -------------------- Health --------------------

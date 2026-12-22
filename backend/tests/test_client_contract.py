@@ -45,10 +45,6 @@ def test_flutter_api_client_routes_match_backend_openapi() -> None:
     )
     assert matches, "Expected to find _request() calls in flutter_app/lib/data/api_client.dart"
 
-    # Include direct speedfile download path
-    if "/v1/speedfile" in source:
-        matches.append(("GET", "/v1/speedfile"))
-
     settings = Settings(
         APP_ENV="test",
         API_DOMAIN="api.persiaping.test",

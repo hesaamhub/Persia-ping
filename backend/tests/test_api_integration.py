@@ -1654,7 +1654,7 @@ async def test_promo_percent_bonus_days_and_abandoned_orders_do_not_consume_limi
 
 
 @pytest.mark.asyncio
-async def test_admin_rbac_matrix_and_speedfile_endpoint(test_ctx: dict[str, Any]) -> None:
+async def test_admin_rbac_matrix(test_ctx: dict[str, Any]) -> None:
     client: AsyncClient = test_ctx["client"]
 
     _, _, _ = await _create_and_login_admin(test_ctx, username="rbac_super", role="super_admin")
@@ -1688,19 +1688,6 @@ async def test_admin_rbac_matrix_and_speedfile_endpoint(test_ctx: dict[str, Any]
             },
         )
     ).status_code == 403
-
-    # /v1/speedfile requires auth and streams exact byte count with no-store
-    unauth = await client.get("/v1/speedfile?size_mb=1")
-    assert unauth.status_code in (401, 403)
-
-    tokens = await _login_via_email(test_ctx, "speedtester@gmail.com", "device-spd-0001")
-    spd = await client.get(
-        "/v1/speedfile?size_mb=1",
-        headers={"Authorization": f"Bearer {tokens['access_token']}"},
-    )
-    assert spd.status_code == 200
-    assert spd.headers.get("cache-control") == "no-store"
-    assert len(spd.content) == 1024 * 1024
 
 
 @pytest.mark.asyncio

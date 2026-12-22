@@ -246,7 +246,6 @@ export const API_ENDPOINTS_SPEC = [
   { method: 'GET', path: '/v1/plans', scope: 'Public', summary: 'Active unlimited plans priced in Toman' },
   { method: 'POST / GET', path: '/v1/orders', scope: 'User JWT', summary: 'Create Tetra98 v1 payment (IRR) and poll server-verified status' },
   { method: 'GET / POST', path: '/v1/payments/callback', scope: 'Gateway', summary: 'Verify return via POST /payments/{token}/verify & HMAC-SHA256 webhooks' },
-  { method: 'GET', path: '/v1/speedfile', scope: 'User JWT', summary: 'First-party streaming payload (1–10 MB) for in-app speed test' },
   { method: 'POST', path: '/v1/account/delete', scope: 'User JWT', summary: 'Delete upstream slot users, revoke sessions, purge PII' },
   { method: 'GET', path: '/v1/health', scope: 'Public', summary: 'Database connectivity and upstream circuit breaker state' },
 ];

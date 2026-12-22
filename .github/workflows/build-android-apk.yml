@@ -61,7 +61,19 @@ jobs:
         run: flutter pub get
 
       - name: Run Flutter static analysis (--no-fatal-infos)
-        run: flutter analyze --no-fatal-infos
+        shell: bash
+        run: |
+          set +e
+          flutter analyze --no-fatal-infos 2>&1 | tee "$RUNNER_TEMP/flutter-analyze.log"
+          analyze_status=${PIPESTATUS[0]}
+          if [[ $analyze_status -ne 0 ]]; then
+            while IFS= read -r line; do
+              if [[ "$line" =~ ^[[:space:]]*error[[:space:]]•[[:space:]](.+)[[:space:]]•[[:space:]]([^:]+):([0-9]+):([0-9]+)[[:space:]]•[[:space:]](.+)$ ]]; then
+                echo "::error file=${BASH_REMATCH[2]},line=${BASH_REMATCH[3]},col=${BASH_REMATCH[4]},title=Flutter analysis::${BASH_REMATCH[1]} — ${BASH_REMATCH[5]}"
+              fi
+            done < "$RUNNER_TEMP/flutter-analyze.log"
+          fi
+          exit "$analyze_status"
 
       - name: Run Flutter unit, widget & 390x844 visual QA tests
         env:

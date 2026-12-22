@@ -365,16 +365,38 @@ async def auth_google(
     if bool(sec_policy.get("block_disposable_emails", True)) and is_disposable_email(email):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email domain is not allowed")
 
-    user = await db.scalar(select(User).where(User.email == email))
-    if user is None:
-        user = User(email=email, email_verified=True, google_sub=g_info["sub"], status="active")
+    google_sub = g_info["sub"]
+    # Google subject is the stable identity key. Resolve it before email so an
+    # existing account can still sign in if its verified Google email changed;
+    # otherwise a second user insert can violate users.google_sub's unique index.
+    user = await db.scalar(select(User).where(User.google_sub == google_sub))
+    email_user = await db.scalar(select(User).where(User.email == email))
+
+    if user is not None:
+        if user.status != "active":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is blocked")
+        if email_user is not None and email_user.id != user.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "GOOGLE_ACCOUNT_CONFLICT",
+                    "message": "This Google account conflicts with an existing email account. Contact support.",
+                },
+            )
+        # Google has already verified this address. Keep the unique email index
+        # safe by refusing to overwrite a different account (checked above).
+        user.email = email
+        user.email_verified = True
+    elif email_user is None:
+        user = User(email=email, email_verified=True, google_sub=google_sub, status="active")
         db.add(user)
         await db.flush()
     else:
+        user = email_user
         if user.status != "active":
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is blocked")
         if not user.google_sub:
-            user.google_sub = g_info["sub"]
+            user.google_sub = google_sub
         user.email_verified = True
 
     return await _upsert_device_and_issue_tokens(

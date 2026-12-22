@@ -759,6 +759,45 @@ async def test_admin_launch_ops_endpoints_and_rbac(test_ctx):
 
 
 @pytest.mark.asyncio
+async def test_google_signin_reuses_existing_account_by_google_subject(test_ctx: dict[str, Any], monkeypatch) -> None:
+    from sqlalchemy import select
+
+    from app.models import User
+
+    async with test_ctx["session_factory"]() as db:
+        existing = User(
+            email="old-address@example.test",
+            email_verified=True,
+            google_sub="stable-google-subject",
+            status="active",
+        )
+        db.add(existing)
+        await db.commit()
+        existing_user_id = existing.id
+
+    monkeypatch.setattr(
+        "app.api.v1.routes.verify_google_id_token",
+        lambda _token, _settings: {
+            "email": "new-address@example.test",
+            "sub": "stable-google-subject",
+        },
+    )
+    response = await test_ctx["client"].post(
+        "/v1/auth/google",
+        json={"id_token": "fake-google-id-token-123", "device_id": "device-google-001"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["id"] == existing_user_id
+    assert response.json()["user"]["email"] == "new-address@example.test"
+    async with test_ctx["session_factory"]() as db:
+        users = (await db.execute(select(User).where(User.google_sub == "stable-google-subject"))).scalars().all()
+        assert len(users) == 1
+        assert users[0].id == existing_user_id
+        assert users[0].email == "new-address@example.test"
+
+
+@pytest.mark.asyncio
 async def test_public_app_config_and_email_otp_flag(test_ctx: dict[str, Any]) -> None:
     from urllib.parse import parse_qs, urlparse
     from app.core.security_primitives import compute_totp_code, hash_password

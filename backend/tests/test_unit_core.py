@@ -38,6 +38,7 @@ from app.services.normalizer import (
     compute_catalog_etag,
     extract_proxy_entries,
     normalize_server_catalog,
+    parse_share_subscription,
     stable_server_id,
 )
 from app.services.tetra98_crypto import (
@@ -199,6 +200,32 @@ class TestNormalizerAndCategories(unittest.TestCase):
 
         unsupported = {"outbounds": [{"tag": "unsupported", "protocol": "vless", "settings": {"vnext": [{"address": "node", "port": 443, "users": [{"id": "placeholder-uuid"}]}]}, "streamSettings": {"network": "kcp"}}]}
         self.assertEqual(extract_proxy_entries(unsupported), [])
+
+    def test_parse_plain_and_base64_vmess_vless_subscriptions(self) -> None:
+        import base64
+
+        vmess_data = {
+            "add": "node.example.invalid", "port": "1413", "id": "placeholder-uuid",
+            "aid": "0", "net": "tcp", "scy": "auto", "ps": "VMess test",
+        }
+        vmess = "vmess://" + base64.urlsafe_b64encode(json.dumps(vmess_data).encode()).decode().rstrip("=")
+        vless = "vless://placeholder-uuid@node.example.invalid:443?type=ws&security=tls&sni=example.invalid&path=%2Fassets&host=cdn.example.invalid#VLESS"
+
+        parsed = parse_share_subscription(vmess + "\n" + vless)
+        self.assertEqual([item["type"] for item in parsed["outbounds"]], ["vmess", "vless"])
+        self.assertEqual(parsed["outbounds"][0]["server_port"], 1413)
+        self.assertEqual(parsed["outbounds"][1]["transport"]["type"], "ws")
+        self.assertTrue(parsed["outbounds"][1]["tls"]["enabled"])
+
+        encoded = base64.b64encode(vless.encode()).decode()
+        self.assertEqual(parse_share_subscription(encoded)["outbounds"][0]["type"], "vless")
+
+    def test_share_link_parser_rejects_xhttp_and_custom_vless_encryption(self) -> None:
+        from app.services.normalizer import _share_link_to_outbound
+
+        self.assertIsNone(_share_link_to_outbound(
+            "vless://placeholder-uuid@node.example.invalid:443?type=xhttp&encryption=mlkem768x25519plus.native.0rtt.public-key"
+        ))
 
     def test_extract_proxy_entries_supports_outbounds_and_endpoints(self) -> None:
         singbox = {

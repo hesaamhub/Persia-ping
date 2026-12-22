@@ -303,11 +303,32 @@ jobs:
 
           SOURCE_URL="https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_REF_NAME}/flutter_app"
 
+          # Maven Central occasionally rate-limits GitHub-hosted runners (HTTP 429).
+          # Flutter's single immediate retry is often too soon, so retry the whole
+          # Gradle build with backoff; dependency downloads are cached between attempts.
+          flutter_build_with_retry() {
+            local attempt=1
+            local max_attempts=5
+            while true; do
+              if flutter build apk "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Flutter/Gradle build failed after ${max_attempts} attempts."
+                return 1
+              fi
+              local delay=$((15 * (2 ** (attempt - 1))))
+              echo "Build attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s (often a transient artifact-repository 429)."
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          }
+
           if [ "$VARIANT" = "release" ] || [ "$VARIANT" = "both" ]; then
             API_DOMAIN="${API_DOMAIN}" \
             SPKI_PINS="${SPKI_PINS}" \
             SPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION:-2028-06-01}" \
-            flutter build apk --release \
+            flutter_build_with_retry --release \
               --dart-define="API_BASE_URL=${API_URL}" \
               --dart-define="GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}" \
               --dart-define="APP_SOURCE_URL=${SOURCE_URL}"
@@ -315,7 +336,7 @@ jobs:
           fi
 
           if [ "$VARIANT" = "debug" ] || [ "$VARIANT" = "both" ]; then
-            flutter build apk --debug \
+            flutter_build_with_retry --debug \
               --dart-define="API_BASE_URL=${API_URL}" \
               --dart-define="GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}" \
               --dart-define="APP_SOURCE_URL=${SOURCE_URL}"

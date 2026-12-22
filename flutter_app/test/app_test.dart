@@ -937,6 +937,10 @@ void main() {
     );
 
     expect(find.byKey(const Key('google_signin_btn')), findsOneWidget);
+    expect(find.byKey(const Key('email_otp_input')), findsNothing);
+    expect(find.byKey(const Key('email_signin_btn')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('email_signin_btn')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('email_otp_input')), findsOneWidget);
     expect(find.byKey(const Key('request_otp_btn')), findsOneWidget);
   });

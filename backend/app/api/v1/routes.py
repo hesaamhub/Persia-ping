@@ -47,6 +47,7 @@ from app.models import (
     PanelAccount,
     Plan,
     PromoCode,
+    PromoRedemption,
     RefreshToken,
     Subscription,
     TrialClaim,

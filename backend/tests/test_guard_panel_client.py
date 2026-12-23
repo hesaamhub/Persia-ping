@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from app.core.config import Settings
+from app.services.guard_panel_client import GuardPanelClient
+
+
+class GuardPanelClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guard_create_and_fetch_links_uses_service_mapping_and_api_key(self) -> None:
+        seen: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.path == "/api/subscriptions" and request.method == "POST":
+                body = json.loads(request.content)
+                return httpx.Response(201, json=[{
+                    "username": body[0]["username"],
+                    "services": body[0]["services"],
+                    "enabled": True,
+                    "subscription_link": "not-stored-public-link",
+                }])
+            if request.url.path.endswith("/links"):
+                return httpx.Response(200, json={"links": [{
+                    "label": "Frankfurt 1",
+                    "link_name": "VMess",
+                    "link": "vmess://eyJhZGQiOiJub2RlLmV4YW1wbGUuaW52YWxpZCIsInBvcnQiOiI0NDMiLCJpZCI6InJlZGFjdGVkLXV1aWQiLCJhaWQiOiIwIiwibmV0IjoidGNwIiwic2N5IjoiYXV0byJ9",
+                }]})
+            return httpx.Response(404, json={"message": "not found"})
+
+        settings = Settings(
+            PANEL_PROVIDER="guard", PANEL_BASE_URL="https://guard.example.invalid",
+            PANEL_API_KEY="test-key", GUARD_TRIAL_SERVICE_ID=4, GUARD_PAID_SERVICE_ID=1,
+        )
+        client = GuardPanelClient(settings, transport=httpx.MockTransport(handler))
+        try:
+            expiry = datetime.now(timezone.utc) + timedelta(days=3)
+            result = await client.create_user(
+                username="pp_test", data_limit_bytes=1024**3, expire=expiry,
+                group_ids=[1, 6], reset_daily=True,
+            )
+            self.assertEqual(result["subscription_url"], "guard+links://pp_test")
+            self.assertEqual(result["services"], [4])
+            payload = json.loads(seen[0].content)[0]
+            self.assertEqual(payload["services"], [4])
+            self.assertEqual(payload["limit_usage"], 1024**3)
+            self.assertIsInstance(payload["limit_expire"], int)
+            self.assertEqual(seen[0].headers["X-API-Key"], "test-key")
+
+            config = await client.fetch_singbox_subscription(result["subscription_url"], "user_test")
+            self.assertEqual(config["outbounds"][0]["type"], "vmess")
+            self.assertEqual(config["outbounds"][0]["tag"], "Frankfurt 1")
+            self.assertEqual(client.group_id_for_tag("🇹🇷 Turkey Gaming"), 7)
+            self.assertEqual(client.group_id_for_tag("🇩🇪 Frankfurt"), 1)
+            self.assertTrue(any(urlsplit(str(request.url)).path.endswith("/links") for request in seen))
+        finally:
+            await client.close()
+
+    async def test_paid_update_uses_paid_service_and_bulk_reset_batches(self) -> None:
+        requests: list[tuple[str, str, dict]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content) if request.content else {}
+            requests.append((request.method, request.url.path, body))
+            if request.method == "GET" and request.url.path == "/api/subscriptions":
+                return httpx.Response(200, json={"items": [{
+                    "username": "pp_paid", "enabled": True, "services": [4],
+                }]})
+            if request.method == "PUT":
+                self.assertEqual(body["services"], [1])
+                return httpx.Response(200, json=[{"username": "pp_paid", "services": [1], "enabled": True}])
+            if request.url.path == "/api/subscriptions/reset":
+                return httpx.Response(200, json={"message": "reset"})
+            return httpx.Response(200, json={"items": []})
+
+        settings = Settings(
+            PANEL_PROVIDER="guard", PANEL_BASE_URL="https://guard.example.invalid",
+            PANEL_API_KEY="test-key",
+        )
+        client = GuardPanelClient(settings, transport=httpx.MockTransport(handler))
+        try:
+            await client.modify_user(
+                username="pp_paid", data_limit_bytes=10_000, expire=datetime.now(timezone.utc),
+                group_ids=[1, 6, 7], reset_daily=False,
+            )
+            await client.reset_users_usage([f"pp_{index}" for index in range(21)])
+            reset_batches = [body["usernames"] for method, path, body in requests if path == "/api/subscriptions/reset"]
+            self.assertEqual([len(batch) for batch in reset_batches], [10, 10, 1])
+        finally:
+            await client.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

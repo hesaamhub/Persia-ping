@@ -978,7 +978,12 @@ async def get_servers(
         )
         for section, entry in extract_proxy_entries(user_singbox):
             raw_tag = str(entry.get("tag", ""))
-            mapped_group = tag_to_group.get(raw_tag, 1)
+            group_resolver = getattr(panel_client, "group_id_for_tag", None)
+            mapped_group = (
+                int(group_resolver(raw_tag))
+                if callable(group_resolver)
+                else tag_to_group.get(raw_tag, 1)
+            )
             raw_user_servers.append(RawProbeServer(group_id=mapped_group, section=section, raw_entry=entry))
     except Exception:
         # Fail closed: NEVER fall back to internal probe_servers credentials!

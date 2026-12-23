@@ -1335,6 +1335,30 @@
       ])
     ]);
 
+    var syncPanelRow = el('div', { className: 'modal-section' }, [
+      el('div', { className: 'row-between' }, [
+        el('span', { className: 'modal-section-label', text: 'Guard Panel Provisioning' }),
+        el('button', {
+          type: 'button',
+          className: 'btn-link',
+          text: 'Sync Active Subscription',
+          disabled: !canManage || !sub,
+          onClick: async function () {
+            if (!window.confirm('Create or update this user’s active subscription on the configured Guard panel?')) return;
+            try {
+              var synced = await api('/users/' + encodeURIComponent(user.id) + '/panel/sync', { method: 'POST' });
+              showToast('Synced ' + synced.synced_slots + ' slot(s) to Guard', 'ok');
+              closeModal();
+              renderActiveTab();
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          }
+        })
+      ]),
+      el('div', { className: 'muted-sm', text: 'Use after switching the upstream panel provider; safe to retry.' })
+    ]);
+
     var deleteBtn = null;
     if (isSuper) {
       deleteBtn = el('button', {
@@ -1363,6 +1387,7 @@
     }
 
     var body = el('div', { className: 'stack-lg' }, [
+      syncPanelRow,
       extendRow,
       slotsRow,
       groupsRow,

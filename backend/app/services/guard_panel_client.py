@@ -224,7 +224,17 @@ class GuardPanelClient:
     ) -> dict[str, Any]:
         current = await self.get_user(username, use_cache=False)
         if current is None:
-            raise PanelClientError("Guard subscription does not exist")
+            if status != "active":
+                raise PanelClientError("Guard subscription does not exist; refusing to recreate a disabled account")
+            # A persisted Persia Ping PanelAccount may predate switching providers.
+            # Recreate it on Guard during an explicit admin sync / entitlement update.
+            return await self.create_user(
+                username=username,
+                data_limit_bytes=data_limit_bytes,
+                expire=expire,
+                group_ids=group_ids,
+                reset_daily=reset_daily,
+            )
         enabled = status == "active"
         # For status-only operations preserve the assigned service. For ordinary
         # entitlement updates choose the configured trial or paid service.

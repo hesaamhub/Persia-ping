@@ -72,6 +72,40 @@ class GuardPanelClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_update_recreates_missing_legacy_account_on_guard(self) -> None:
+        requests: list[tuple[str, str]] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append((request.method, request.url.path))
+            if request.method == "GET" and request.url.path == "/api/subscriptions":
+                return httpx.Response(200, json={"items": []})
+            if request.method == "GET" and request.url.path == "/api/services":
+                return httpx.Response(200, json={"items": [{"id": 4, "name": "All Tunnel"}]})
+            if request.method == "POST" and request.url.path == "/api/subscriptions":
+                body = json.loads(request.content)
+                return httpx.Response(201, json=[{
+                    "username": body[0]["username"],
+                    "services": body[0]["services"],
+                    "enabled": True,
+                }])
+            return httpx.Response(404, json={"message": "not found"})
+
+        settings = Settings(
+            PANEL_PROVIDER="guard", PANEL_BASE_URL="https://guard.example.invalid",
+            PANEL_API_KEY="test-key",
+        )
+        client = GuardPanelClient(settings, transport=httpx.MockTransport(handler))
+        try:
+            result = await client.modify_user(
+                username="legacy_slot", data_limit_bytes=1024**3,
+                expire=datetime.now(timezone.utc) + timedelta(days=3),
+                group_ids=[1, 6], status="active", reset_daily=True,
+            )
+            self.assertEqual(result["services"], [4])
+            self.assertIn(("POST", "/api/subscriptions"), requests)
+        finally:
+            await client.close()
+
     async def test_paid_update_uses_paid_service_and_bulk_reset_batches(self) -> None:
         requests: list[tuple[str, str, dict]] = []
 

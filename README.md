@@ -104,11 +104,11 @@ Set these in `deploy/.env` when using Guard instead of PasarGuard:
 PANEL_PROVIDER=guard
 PANEL_BASE_URL=https://your-guard-panel.example
 PANEL_API_KEY=<new-rotated-guard-api-key>
-GUARD_TRIAL_SERVICE_ID=4
-GUARD_PAID_SERVICE_ID=1
+GUARD_TRIAL_SERVICE_NAME=All Tunnel
+GUARD_PAID_SERVICE_NAME=All
 ```
 
-The adapter uses Guard's subscription/service API and `/api/subscriptions/{username}/links`. The current service mapping is trial/free = service 4 (`All Tunnel`) and paid = service 1 (`All`). Trial/free traffic limits are reset by the backend once daily at Tehran midnight using Guard's bulk reset endpoint; keep Redis enabled so the reset runs once across backend instances. Gaming-tagged servers are treated as group 7 and remain hidden from trial/free accounts.
+The adapter uses Guard's subscription/service API and `/api/subscriptions/{username}/links`. It resolves the configured trial and paid service names against Guard's `/api/services` response at provisioning time (defaults: trial/free = `All Tunnel`, paid = `All`), so the numeric IDs do not need to be guessed; each name must match exactly one service. Trial/free traffic limits are reset by the backend once daily at Tehran midnight using Guard's bulk reset endpoint; keep Redis enabled so the reset runs once across backend instances. Gaming-tagged servers are treated as group 7 and remain hidden from trial/free accounts.
 
 **Do not reuse an API key that was pasted into chat. Revoke it in Guard and put the replacement only in `deploy/.env`.** Test the adapter on staging before switching production traffic; the supplied XHTTP VLESS links still need a compatible sing-box core.
 

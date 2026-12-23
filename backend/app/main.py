@@ -4,7 +4,8 @@ import asyncio
 import logging
 import re
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, time as datetime_time
+from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -21,9 +22,10 @@ from app.core.logging import configure_logging, request_id_ctx
 from app.core.rate_limit import RateLimitBackendUnavailable, RateLimiter
 from app.db.seed import seed_initial_data
 from app.db.session import AsyncSessionLocal
-from app.models import Order
+from app.models import Order, PanelAccount, Subscription
 from app.services.auth_service import PlayIntegrityVerifier
 from app.services.panel_client import PanelClient
+from app.services.guard_panel_client import GuardPanelClient
 from app.services.payment_provider import PaymentProvider, Tetra98PaymentProvider
 from app.services.provisioning import fulfill_paid_order_idempotently
 from app.services.tetra98_crypto import validate_tetra98_settlement
@@ -145,6 +147,47 @@ async def _lifecycle_sweep_loop(
         await asyncio.sleep(max(60, interval_seconds))
 
 
+async def _guard_daily_usage_reset_loop(panel_client: Any, redis_client: Optional[Redis]) -> None:
+    """Reset Guard daily quotas once at Tehran midnight for trial/free accounts."""
+    tz = ZoneInfo("Asia/Tehran")
+    while True:
+        now_local = datetime.now(tz)
+        next_midnight = datetime.combine(
+            now_local.date() + timedelta(days=1), datetime_time.min, tzinfo=tz
+        )
+        await asyncio.sleep(max(1, (next_midnight - now_local).total_seconds()))
+        reset_day = datetime.now(tz).date().isoformat()
+        redis_key = f"pp:guard:daily-quota-reset:{reset_day}"
+        if redis_client is not None:
+            try:
+                acquired = await redis_client.set(redis_key, "started", ex=172800, nx=True)
+                if not acquired:
+                    continue
+            except Exception as exc:
+                logger.error("Guard daily reset lock unavailable (%s); skipping to avoid duplicate quota refill", type(exc).__name__)
+                continue
+        try:
+            async with AsyncSessionLocal() as session:
+                usernames = list((await session.scalars(
+                    select(PanelAccount.panel_username)
+                    .join(Subscription, Subscription.id == PanelAccount.subscription_id)
+                    .where(
+                        PanelAccount.status == "active",
+                        Subscription.status == "active",
+                        Subscription.kind.in_(("trial", "free")),
+                        Subscription.expires_at > datetime.now(timezone.utc),
+                    )
+                )).all())
+            reset = getattr(panel_client, "reset_users_usage", None)
+            if usernames and reset is not None:
+                await reset(usernames)
+            logger.info("Guard daily quota reset completed for %d trial/free accounts", len(usernames))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Guard daily quota reset failed (%s); will not retry this day", type(exc).__name__)
+
+
 def create_app(
     *,
     settings_override: Optional[Settings] = None,
@@ -179,13 +222,19 @@ def create_app(
 
         app.state.redis = redis_client
         app.state.rate_limiter = RateLimiter(redis_client=redis_client)
-        app.state.panel_client = panel_client_override or PanelClient(settings=settings, redis_client=redis_client)
+        if panel_client_override is not None:
+            app.state.panel_client = panel_client_override
+        elif settings.PANEL_PROVIDER.strip().lower() == "guard":
+            app.state.panel_client = GuardPanelClient(settings=settings, redis_client=redis_client)
+        else:
+            app.state.panel_client = PanelClient(settings=settings, redis_client=redis_client)
         app.state.payment_provider = payment_provider_override or Tetra98PaymentProvider(settings=settings)
         app.state.integrity_verifier = integrity_verifier_override or PlayIntegrityVerifier(settings=settings)
 
         probe_task: Optional[asyncio.Task] = None
         lifecycle_task: Optional[asyncio.Task] = None
         reconciliation_task: Optional[asyncio.Task] = None
+        daily_quota_task: Optional[asyncio.Task] = None
         if enable_background_tasks:
             try:
                 async with AsyncSessionLocal() as session:
@@ -199,6 +248,10 @@ def create_app(
                 )
             lifecycle_task = asyncio.create_task(_lifecycle_sweep_loop(app.state.panel_client, settings))
             reconciliation_task = asyncio.create_task(_reconcile_paid_orders_loop(app.state.payment_provider, app.state.panel_client, settings))
+            if settings.PANEL_PROVIDER.strip().lower() == "guard":
+                daily_quota_task = asyncio.create_task(
+                    _guard_daily_usage_reset_loop(app.state.panel_client, redis_client)
+                )
 
         try:
             yield
@@ -209,6 +262,8 @@ def create_app(
                 lifecycle_task.cancel()
             if reconciliation_task:
                 reconciliation_task.cancel()
+            if daily_quota_task:
+                daily_quota_task.cancel()
             if panel_client_override is None:
                 await app.state.panel_client.close()
             if payment_provider_override is None and hasattr(app.state.payment_provider, "close"):

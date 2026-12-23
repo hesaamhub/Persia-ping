@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,6 +47,7 @@ from app.models import (
     PanelAccount,
     Plan,
     PromoCode,
+    PromoRedemption,
     RefreshToken,
     Subscription,
     TrialClaim,
@@ -978,7 +979,12 @@ async def get_servers(
         )
         for section, entry in extract_proxy_entries(user_singbox):
             raw_tag = str(entry.get("tag", ""))
-            mapped_group = tag_to_group.get(raw_tag, 1)
+            group_resolver = getattr(panel_client, "group_id_for_tag", None)
+            mapped_group = (
+                int(group_resolver(raw_tag))
+                if callable(group_resolver)
+                else tag_to_group.get(raw_tag, 1)
+            )
             raw_user_servers.append(RawProbeServer(group_id=mapped_group, section=section, raw_entry=entry))
     except Exception:
         # Fail closed: NEVER fall back to internal probe_servers credentials!
@@ -1290,19 +1296,22 @@ async def create_order(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or inactive promo code")
         if promo.expires_at is not None and promo.expires_at <= now:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Promo code has expired")
-
-        # Atomic usage increment prevents oversubscription under concurrent checkouts
-        claim_promo = await db.execute(
-            update(PromoCode)
-            .where(
-                PromoCode.id == promo.id,
-                PromoCode.is_active.is_(True),
-                PromoCode.used_count < PromoCode.max_uses,
+        already_redeemed = await db.scalar(
+            select(PromoRedemption.id).where(
+                PromoRedemption.promo_code_id == promo.id,
+                PromoRedemption.user_id == auth.user.id,
             )
-            .values(used_count=PromoCode.used_count + 1)
         )
-        if (claim_promo.rowcount or 0) != 1:
-            await db.rollback()
+        if already_redeemed:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Promo code already used by this account")
+
+        # `PromoRedemption` is the authoritative paid-settlement ledger. The
+        # denormalized counter is maintained for admin display, but must not block
+        # checkouts if it drifts from the ledger (abandoned orders never redeem).
+        redemption_count = await db.scalar(
+            select(func.count(PromoRedemption.id)).where(PromoRedemption.promo_code_id == promo.id)
+        )
+        if int(redemption_count or 0) >= promo.max_uses:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Promo code usage limit reached")
 
         promo_code_id = promo.id

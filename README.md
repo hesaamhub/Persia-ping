@@ -96,6 +96,22 @@ Key production invariants enforced at startup:
    docker compose up -d --build backend nginx
    ```
 
+### Guard (ErfJab) Panel Adapter
+
+Set these in `deploy/.env` when using Guard instead of PasarGuard:
+
+```dotenv
+PANEL_PROVIDER=guard
+PANEL_BASE_URL=https://your-guard-panel.example
+PANEL_API_KEY=<new-rotated-guard-api-key>
+GUARD_TRIAL_SERVICE_ID=4
+GUARD_PAID_SERVICE_ID=1
+```
+
+The adapter uses Guard's subscription/service API and `/api/subscriptions/{username}/links`. The current service mapping is trial/free = service 4 (`All Tunnel`) and paid = service 1 (`All`). Trial/free traffic limits are reset by the backend once daily at Tehran midnight using Guard's bulk reset endpoint; keep Redis enabled so the reset runs once across backend instances. Gaming-tagged servers are treated as group 7 and remain hidden from trial/free accounts.
+
+**Do not reuse an API key that was pasted into chat. Revoke it in Guard and put the replacement only in `deploy/.env`.** Test the adapter on staging before switching production traffic; the supplied XHTTP VLESS links still need a compatible sing-box core.
+
 4. **Enroll Admin 2FA:**
    Open `https://<ADMIN_DOMAIN>`, enroll mandatory TOTP 2FA on first sign-in, and store the 8 one-time recovery backup codes in an offline password manager.
 

@@ -112,8 +112,11 @@ class Settings(BaseSettings):
     SMTP_USE_TLS: bool = True
 
     # Upstream Panel (strictly backend-only; never leaked to app)
+    PANEL_PROVIDER: str = "pasarguard"  # pasarguard | guard
     PANEL_BASE_URL: str = ""
     PANEL_API_KEY: str = ""
+    GUARD_TRIAL_SERVICE_ID: int = 4
+    GUARD_PAID_SERVICE_ID: int = 1
     PANEL_API_KEY_SECONDARY: str = ""
     # OAuth2 credentials for panels exposing POST /api/admin/token. When set,
     # bearer authentication is preferred over the legacy X-Api-Key mechanism.
@@ -156,6 +159,14 @@ class Settings(BaseSettings):
             return
 
         errors: list[str] = []
+
+        if self.PANEL_PROVIDER.strip().lower() not in {"pasarguard", "guard"}:
+            errors.append("PANEL_PROVIDER must be either 'pasarguard' or 'guard'")
+        if self.PANEL_PROVIDER.strip().lower() == "guard":
+            if not self.PANEL_BASE_URL.strip() or not self.PANEL_API_KEY.strip():
+                errors.append("PANEL_BASE_URL and PANEL_API_KEY are required when PANEL_PROVIDER=guard")
+            if self.GUARD_TRIAL_SERVICE_ID <= 0 or self.GUARD_PAID_SERVICE_ID <= 0:
+                errors.append("Guard service IDs must be positive when PANEL_PROVIDER=guard")
 
         if _is_weak_secret(self.JWT_SECRET_KEY, min_length=32):
             errors.append("JWT_SECRET_KEY must be set to a strong non-placeholder secret (>= 32 chars)")

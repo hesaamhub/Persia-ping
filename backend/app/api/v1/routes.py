@@ -88,7 +88,7 @@ from app.services.normalizer import (
     extract_proxy_entries,
     normalize_server_catalog,
 )
-from app.services.panel_client import PanelClient
+from app.services.panel_client import PanelClient, PanelClientError
 from app.services.payment_provider import PaymentProvider, PaymentProviderError
 from app.services.provisioning import (
     ProvisioningError,
@@ -1170,6 +1170,15 @@ async def claim_trial(
             status_code=exc.status_code,
             detail={"code": exc.code, "message": str(exc)},
         )
+    except PanelClientError as exc:
+        logger.warning("Trial provisioning failed at upstream panel (%s)", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail={
+                "code": "PANEL_PROVISIONING_FAILED",
+                "message": "Trial is recorded but panel provisioning failed; retry from support tools.",
+            },
+        ) from exc
 
     trial_cfg = await get_trial_settings(db, settings)
     return {

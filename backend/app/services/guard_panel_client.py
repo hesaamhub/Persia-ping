@@ -56,7 +56,13 @@ class GuardPanelClient:
             content_type = response.headers.get("content-type", "").lower()
             if response.is_error:
                 self._circuit_state = "open" if response.status_code >= 500 else "closed"
+                logger.warning(
+                    "Guard API rejected method=%s path=%s status=%s",
+                    method, path, response.status_code,
+                )
                 raise PanelClientError(f"Guard API {method} {path} returned HTTP {response.status_code}")
+            if method.upper() in {"POST", "PUT"} and path == "/api/subscriptions":
+                logger.info("Guard subscription write accepted method=%s status=%s", method, response.status_code)
             if "json" not in content_type:
                 raise PanelClientError(f"Guard API {method} {path} returned a non-JSON response")
             self._circuit_state = "closed"

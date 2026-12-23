@@ -23,6 +23,10 @@ class GuardPanelClientTests(unittest.IsolatedAsyncioTestCase):
 
         async def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
+            if request.url.path == "/api/services":
+                return httpx.Response(200, json={"items": [
+                    {"id": 14, "name": "All Tunnel"}, {"id": 11, "name": "All"},
+                ]})
             if request.url.path == "/api/subscriptions" and request.method == "POST":
                 body = json.loads(request.content)
                 return httpx.Response(201, json=[{
@@ -51,9 +55,10 @@ class GuardPanelClientTests(unittest.IsolatedAsyncioTestCase):
                 group_ids=[1, 6], reset_daily=True,
             )
             self.assertEqual(result["subscription_url"], "guard+links://pp_test")
-            self.assertEqual(result["services"], [4])
-            payload = json.loads(seen[0].content)[0]
-            self.assertEqual(payload["services"], [4])
+            self.assertEqual(result["services"], [14])
+            create_request = next(request for request in seen if request.method == "POST" and request.url.path == "/api/subscriptions")
+            payload = json.loads(create_request.content)[0]
+            self.assertEqual(payload["services"], [14])
             self.assertEqual(payload["limit_usage"], 1024**3)
             self.assertIsInstance(payload["limit_expire"], int)
             self.assertEqual(seen[0].headers["X-API-Key"], "test-key")
@@ -73,13 +78,17 @@ class GuardPanelClientTests(unittest.IsolatedAsyncioTestCase):
         async def handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content) if request.content else {}
             requests.append((request.method, request.url.path, body))
+            if request.method == "GET" and request.url.path == "/api/services":
+                return httpx.Response(200, json={"items": [
+                    {"id": 101, "name": "All Tunnel"}, {"id": 202, "name": "All"},
+                ]})
             if request.method == "GET" and request.url.path == "/api/subscriptions":
                 return httpx.Response(200, json={"items": [{
                     "username": "pp_paid", "enabled": True, "services": [4],
                 }]})
             if request.method == "PUT":
-                self.assertEqual(body["services"], [1])
-                return httpx.Response(200, json=[{"username": "pp_paid", "services": [1], "enabled": True}])
+                self.assertEqual(body["services"], [202])
+                return httpx.Response(200, json=[{"username": "pp_paid", "services": [202], "enabled": True}])
             if request.url.path == "/api/subscriptions/reset":
                 return httpx.Response(200, json={"message": "reset"})
             return httpx.Response(200, json={"items": []})

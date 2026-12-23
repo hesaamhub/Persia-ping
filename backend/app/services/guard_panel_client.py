@@ -101,14 +101,32 @@ class GuardPanelClient:
             for item in items if isinstance(item, dict)
         ]
 
-    def _service_id(self, *, reset_daily: bool) -> int:
-        service_id = (
+    async def _service_ids(self, *, reset_daily: bool) -> list[int]:
+        service_name = (
+            self._settings.GUARD_TRIAL_SERVICE_NAME
+            if reset_daily else self._settings.GUARD_PAID_SERVICE_NAME
+        ).strip()
+        fallback_id = (
             self._settings.GUARD_TRIAL_SERVICE_ID
             if reset_daily else self._settings.GUARD_PAID_SERVICE_ID
         )
-        if service_id <= 0:
+        if service_name:
+            data = await self._request("GET", "/api/services", params={"limit": 100})
+            items = data.get("items", []) if isinstance(data, dict) else []
+            matches = [
+                item for item in items
+                if isinstance(item, dict)
+                and str(item.get("name", "")).strip().casefold() == service_name.casefold()
+                and str(item.get("id", "")).isdigit()
+            ]
+            if len(matches) != 1:
+                raise PanelClientError(
+                    f"Guard service name '{service_name}' must match exactly one service"
+                )
+            return [int(matches[0]["id"])]
+        if fallback_id <= 0:
             raise PanelClientError("Guard service IDs must be configured as positive integers")
-        return service_id
+        return [fallback_id]
 
     @staticmethod
     def _expiry_timestamp(expire: datetime) -> int:
@@ -181,7 +199,7 @@ class GuardPanelClient:
             "username": username,
             "limit_usage": 0 if data_limit_bytes is None else int(data_limit_bytes),
             "limit_expire": self._expiry_timestamp(expire),
-            "services": [self._service_id(reset_daily=reset_daily)],
+            "services": await self._service_ids(reset_daily=reset_daily),
             "note": "Persia Ping managed subscription",
         }]
         try:
@@ -210,9 +228,9 @@ class GuardPanelClient:
         enabled = status == "active"
         # For status-only operations preserve the assigned service. For ordinary
         # entitlement updates choose the configured trial or paid service.
-        services = current.get("services") or [self._service_id(reset_daily=reset_daily)]
+        services = current.get("services") or await self._service_ids(reset_daily=reset_daily)
         if enabled:
-            services = [self._service_id(reset_daily=reset_daily)]
+            services = await self._service_ids(reset_daily=reset_daily)
         result = await self._request("PUT", "/api/subscriptions", json={
             "usernames": [username],
             "enabled": enabled,

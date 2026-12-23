@@ -115,6 +115,10 @@ class Settings(BaseSettings):
     PANEL_PROVIDER: str = "pasarguard"  # pasarguard | guard
     PANEL_BASE_URL: str = ""
     PANEL_API_KEY: str = ""
+    # Guard subscriptions are assigned by resolving these names via /api/services.
+    # Numeric IDs remain fallback-compatible with older deployments if names are blank.
+    GUARD_TRIAL_SERVICE_NAME: str = "All Tunnel"
+    GUARD_PAID_SERVICE_NAME: str = "All"
     GUARD_TRIAL_SERVICE_ID: int = 4
     GUARD_PAID_SERVICE_ID: int = 1
     PANEL_API_KEY_SECONDARY: str = ""

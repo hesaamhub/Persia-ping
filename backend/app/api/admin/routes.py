@@ -827,6 +827,77 @@ async def admin_block_user(
     return {"user_id": user.id, "status": user.status}
 
 
+@router.post("/users/{user_id}/panel/sync")
+async def admin_sync_guard_user(
+    user_id: str,
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Idempotently provision active persisted slots on Guard after a provider migration."""
+    _require_roles(admin, "operations", "support")
+    if getattr(panel_client, "provider", "") != "guard":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Panel sync is only available for Guard")
+    user = await db.get(User, user_id)
+    if not user or user.status != "active":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active user not found")
+    now = datetime.now(timezone.utc)
+    sub = await db.scalar(
+        select(Subscription)
+        .where(
+            Subscription.user_id == user.id,
+            Subscription.status == "active",
+            Subscription.expires_at > now,
+        )
+        .order_by(desc(Subscription.expires_at))
+    )
+    if not sub:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="User has no active subscription to sync")
+    accounts = list((await db.scalars(
+        select(PanelAccount)
+        .where(PanelAccount.user_id == user.id, PanelAccount.status == "active")
+        .order_by(PanelAccount.slot_index.asc())
+    )).all())
+    if not accounts:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="User has no active panel slots to sync")
+
+    encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
+    try:
+        for account in accounts:
+            result = await panel_client.create_user(
+                username=account.panel_username,
+                data_limit_bytes=sub.data_limit_bytes,
+                expire=sub.expires_at,
+                group_ids=list(sub.group_ids or []),
+                reset_daily=sub.kind in ("trial", "free"),
+            )
+            sub_url = str(result.get("subscription_url", ""))
+            if not sub_url:
+                raise RuntimeError("Guard did not return an internal subscription reference")
+            account.encrypted_sub_url = encryptor.encrypt(sub_url)
+            account.subscription_id = sub.id
+            account.group_ids = list(sub.group_ids or [])
+            account.data_limit_bytes = sub.data_limit_bytes
+            account.expires_at = sub.expires_at
+        db.add(AuditLog(
+            actor_type="admin",
+            actor_id=admin.id,
+            action="admin.guard_slots_synced",
+            target_type="user",
+            target_id=user.id,
+            metadata_json={"slot_count": len(accounts), "subscription_kind": sub.kind},
+        ))
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Guard provisioning failed while syncing this user's active slots",
+        ) from exc
+    return {"synced_slots": len(accounts), "subscription_kind": sub.kind}
+
+
 @router.patch("/users/{user_id}/subscription")
 async def admin_update_user_subscription(
     user_id: str,

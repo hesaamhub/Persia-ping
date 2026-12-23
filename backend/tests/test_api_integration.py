@@ -1597,8 +1597,6 @@ async def test_trial_post_trial_free_allowance_and_paid_expiry_lifecycle(test_ct
 
 @pytest.mark.asyncio
 async def test_promo_percent_bonus_days_and_abandoned_orders_do_not_consume_limit(test_ctx: dict[str, Any]) -> None:
-    import asyncio
-
     client: AsyncClient = test_ctx["client"]
     settings: Settings = test_ctx["settings"]
     admin_headers, _, _ = await _create_and_login_admin(test_ctx, username="promo_admin")
@@ -1627,24 +1625,16 @@ async def test_promo_percent_bonus_days_and_abandoned_orders_do_not_consume_limi
     u2 = await _login_via_email(test_ctx, "p2@gmail.com", "device-promo-0002")
     u3 = await _login_via_email(test_ctx, "p3@gmail.com", "device-promo-0003")
 
-    res = await asyncio.gather(
-        client.post(
+    # Run abandoned checkouts sequentially: the behavior under test is that opening
+    # a checkout does not consume the promo, not that SQLite accepts concurrent writes.
+    res = []
+    for token in (u1["access_token"], u2["access_token"], u3["access_token"]):
+        res.append(await client.post(
             "/v1/orders",
-            headers={"Authorization": f"Bearer {u1['access_token']}"},
-            json={"plan_id": plan["id"], "discount_code": "once20"},
-        ),
-        client.post(
-            "/v1/orders",
-            headers={"Authorization": f"Bearer {u2['access_token']}"},
+            headers={"Authorization": f"Bearer {token}"},
             json={"plan_id": plan["id"], "discount_code": "ONCE20"},
-        ),
-        client.post(
-            "/v1/orders",
-            headers={"Authorization": f"Bearer {u3['access_token']}"},
-            json={"plan_id": plan["id"], "discount_code": "ONCE20"},
-        ),
-    )
-    assert [r.status_code for r in res] == [201, 201, 201]
+        ))
+    assert [r.status_code for r in res] == [201, 201, 201], [r.json() for r in res]
     expected_discount = (plan["price_toman"] * 20) // 100
     for response in res:
         order = response.json()

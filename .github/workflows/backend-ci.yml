@@ -176,7 +176,12 @@ jobs:
         run: |
           set -euo pipefail
           cert_dir="$(mktemp -d)"
-          trap 'rm -rf "$cert_dir"' EXIT
+          conf_dir="$(mktemp -d)"
+          trap 'rm -rf "$cert_dir" "$conf_dir"' EXIT
+          cp deploy/nginx/conf.d/*.conf "$conf_dir/"
+          # Nginx resolves proxy hosts during config parsing in this isolated
+          # container; substitute loopback solely for the syntax smoke test.
+          sed -i 's@http://backend:8000@http://127.0.0.1:8000@g' "$conf_dir"/*.conf
           for host in api.example.com admin.example.com; do
             prefix="${host%%.*}"
             openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
@@ -184,8 +189,8 @@ jobs:
               -keyout "${cert_dir}/${prefix}.privkey.pem" \
               -out "${cert_dir}/${prefix}.fullchain.pem" >/dev/null 2>&1
           done
-          docker run --rm --add-host backend:127.0.0.1 \
+          docker run --rm \
             -v "$PWD/deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
-            -v "$PWD/deploy/nginx/conf.d:/etc/nginx/conf.d:ro" \
+            -v "$conf_dir:/etc/nginx/conf.d:ro" \
             -v "$cert_dir:/etc/nginx/certs:ro" \
             nginx:1.27-alpine nginx -t

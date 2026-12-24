@@ -266,17 +266,6 @@ class SettingsScreen extends StatelessWidget {
                         child: Column(
                           children: [
                             _SettingsRow(
-                              icon: Icons.bolt_rounded,
-                              tone: SquircleTone.blue,
-                              title: s.autoReconnect,
-                              subtitle: s.autoReconnectSub,
-                              trailing: LiquidSwitch(
-                                value: c.autoReconnect,
-                                onChanged: c.setAutoReconnect,
-                              ),
-                            ),
-                            Divider(height: 1, color: dividerColor),
-                            _SettingsRow(
                               key: const Key('settings_killswitch_btn'),
                               icon: Icons.lock_rounded,
                               tone: SquircleTone.emerald,

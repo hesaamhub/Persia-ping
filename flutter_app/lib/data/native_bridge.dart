@@ -81,6 +81,11 @@ class NativeBridge {
         body: (raw['body'] ?? '').toString(),
       );
     } on MissingPluginException {
+      // Android release networking must never silently fall back to Dart's
+      // unpinned HTTP client when the native OkHttp/SPKI bridge is unavailable.
+      if (_isAndroidNative && !kDebugMode) {
+        throw StateError('Native pinned HTTP bridge is unavailable');
+      }
       return null;
     }
   }
@@ -110,6 +115,11 @@ class NativeBridge {
         reason: e.toString(),
       );
     }
+  }
+
+  Future<void> setPauseNotifications(bool paused) async {
+    if (!_isAndroidNative) return;
+    await _channel.invokeMethod<void>('setPauseNotifications', {'paused': paused});
   }
 
   Future<Map<String, bool>> getRiskSignals() async {

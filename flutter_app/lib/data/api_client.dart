@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../core/config/app_env.dart';
 import 'models.dart';
 import 'native_bridge.dart';
@@ -236,12 +237,51 @@ class ApiClient {
     return decoded;
   }
 
+  static const _remoteConfigCacheKey = 'pp_remote_config_cache_v1';
+  static const _remoteConfigCacheMaxAge = Duration(hours: 24);
+
   Future<RemoteAppConfig> fetchRemoteConfig() async {
     try {
       final data = await _request('GET', '/v1/config', retryOnAuthError: false);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_remoteConfigCacheKey, jsonEncode({
+          'saved_at': DateTime.now().toUtc().toIso8601String(),
+          'config': data,
+        }));
+      } catch (_) {
+        // Fresh server policy remains authoritative even if local cache storage fails.
+      }
       return RemoteAppConfig.fromJson(data);
     } catch (_) {
-      return const RemoteAppConfig(emailOtpEnabled: false);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final raw = prefs.getString(_remoteConfigCacheKey);
+        if (raw != null) {
+          final cached = jsonDecode(raw) as Map<String, dynamic>;
+          final savedAt = DateTime.tryParse(cached['saved_at']?.toString() ?? '');
+          final config = cached['config'];
+          final cacheAge = savedAt == null
+              ? null
+              : DateTime.now().toUtc().difference(savedAt.toUtc());
+          if (cacheAge != null &&
+              cacheAge >= Duration.zero &&
+              cacheAge <= _remoteConfigCacheMaxAge &&
+              config is Map<String, dynamic>) {
+            return RemoteAppConfig.fromJson(config);
+          }
+        }
+      } catch (_) {
+        // Corrupt/unavailable cache must not be treated as trusted config.
+      }
+      // No fresh server response or recent cache: fail closed for maintenance
+      // and force-update gates instead of silently disabling them.
+      return const RemoteAppConfig(
+        emailOtpEnabled: false,
+        forceUpdate: true,
+        maintenanceMode: true,
+        maintenanceMessage: 'Unable to verify current app policy. Please retry.',
+      );
     }
   }
 
@@ -317,18 +357,17 @@ class ApiClient {
         lastTunnelVerificationHint = direct == null || direct.isEmpty
             ? 'TUNNEL_HTTP_PROBE_OK_BASELINE_UNAVAILABLE'
             : 'TUNNEL_HTTP_PROBE_OK_EXIT_IP_ECHO_BLOCKED';
-        return true;
+        return direct != null && direct.isNotEmpty;
       }
       lastTunnelVerificationHint = 'EXIT_IP_AND_HTTP_PROBES_UNREACHABLE';
       return false;
     }
-    // A direct baseline may be unavailable on filtered mobile networks. A
-    // successful independent echo through the established TUN still proves that
-    // traffic is flowing; don't fail closed solely because the control baseline
-    // service was blocked.
+    // Without a direct-path baseline, a reachable IP echo proves connectivity but
+    // cannot prove that traffic exited through the VPN. Keep that distinction
+    // explicit rather than reporting the tunnel as verified.
     if (direct == null || direct.isEmpty) {
       lastTunnelVerificationHint = 'DIRECT_BASELINE_UNAVAILABLE_TUNNEL_PROBE_OK';
-      return true;
+      return false;
     }
     if (proxied == direct) {
       lastTunnelVerificationHint = 'EXIT_ADDRESS_UNCHANGED';
@@ -633,6 +672,7 @@ class ApiClient {
   Future<OrderInfo> createOrder({
     required String accessToken,
     required String planId,
+    required String clientOrderId,
     String? discountCode,
   }) async {
     final trimmedCode = discountCode?.trim();
@@ -642,6 +682,7 @@ class ApiClient {
       accessToken: accessToken,
       body: {
         'plan_id': planId,
+        'client_order_id': clientOrderId,
         if (trimmedCode != null && trimmedCode.isNotEmpty)
           'discount_code': trimmedCode,
       },

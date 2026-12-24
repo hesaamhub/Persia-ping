@@ -28,24 +28,46 @@ class PersiaPingApp extends StatefulWidget {
 class _PersiaPingAppState extends State<PersiaPingApp> {
   late final AppController _controller;
   StreamSubscription<Uri>? _linkSub;
+  Uri? _queuedPaymentLink;
+  String? _lastPaymentLink;
 
   @override
   void initState() {
     super.initState();
     _controller = widget.controller ?? AppController();
-    _controller.bootstrap();
+    unawaited(_controller.bootstrap().then((_) {
+      final queued = _queuedPaymentLink;
+      _queuedPaymentLink = null;
+      if (queued != null) unawaited(_controller.handlePaymentReturn(queued));
+    }));
     _initDeepLinks();
   }
 
   void _initDeepLinks() {
+    final appLinks = AppLinks();
+    unawaited(_loadInitialPaymentLink(appLinks));
+    _linkSub = appLinks.uriLinkStream.listen(_handlePaymentLink);
+  }
+
+  Future<void> _loadInitialPaymentLink(AppLinks appLinks) async {
     try {
-      final appLinks = AppLinks();
-      _linkSub = appLinks.uriLinkStream.listen((uri) {
-        if (uri.scheme == 'persiaping' && uri.host == 'payment') {
-          _controller.handlePaymentReturn(uri);
-        }
-      });
-    } catch (_) {}
+      final uri = await appLinks.getInitialLink();
+      if (uri != null) _handlePaymentLink(uri);
+    } catch (_) {
+      // A missing initial-link plugin must not prevent app startup.
+    }
+  }
+
+  void _handlePaymentLink(Uri uri) {
+    if (uri.scheme != 'persiaping' || uri.host != 'payment') return;
+    final canonical = uri.toString();
+    if (_lastPaymentLink == canonical) return;
+    _lastPaymentLink = canonical;
+    if (!_controller.initialized) {
+      _queuedPaymentLink = uri;
+      return;
+    }
+    unawaited(_controller.handlePaymentReturn(uri));
   }
 
   @override
@@ -95,6 +117,18 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
   }
 
   Widget _buildRoot() {
+    if (_controller.initialized && _controller.errorMessage != null) {
+      final s = AppStrings(_controller.isPersian);
+      return _GateScreen(
+        key: const Key('startup_error_gate_screen'),
+        icon: Icons.error_outline_rounded,
+        title: _controller.isPersian ? 'راه‌اندازی ناموفق بود' : 'Startup failed',
+        body: _controller.errorMessage!,
+        actionLabel: s.retryBtn,
+        busy: _controller.busy,
+        onAction: _controller.retryBootstrap,
+      );
+    }
     if (!_controller.initialized) {
       return Theme(
         data: PersiaTheme.buildTheme(

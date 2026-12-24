@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart' show protected;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -20,6 +21,8 @@ class AuthStorage {
   static const _kOnboardingGoal = 'pp_onboarding_goal';
   static const _kOnboardingNetwork = 'pp_onboarding_network';
   static const _kPauseNotifications = 'pp_pause_notifications';
+  static const _kPendingOrder = 'pp_pending_order';
+  static const _kPendingClientOrder = 'pp_pending_client_order';
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
@@ -209,5 +212,45 @@ class AuthStorage {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_kPauseNotifications, pause);
     } catch (_) {}
+  }
+
+  Future<String> getOrCreateClientOrderId(String planId) async {
+    final saved = await readSecure(_kPendingClientOrder);
+    if (saved != null && saved.startsWith('$planId:')) {
+      return saved.substring(planId.length + 1);
+    }
+    final bytes = List<int>.generate(16, (_) => Random.secure().nextInt(256));
+    final id = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    await writeSecure(_kPendingClientOrder, '$planId:$id');
+    return id;
+  }
+
+  Future<void> savePendingOrder({required String orderId, String? paymentUrl}) async {
+    await writeSecure(_kPendingOrder, jsonEncode({
+      'order_id': orderId,
+      if (paymentUrl != null) 'payment_url': paymentUrl,
+    }));
+  }
+
+  Future<Map<String, String>?> readPendingOrder() async {
+    final raw = await readSecure(_kPendingOrder);
+    if (raw == null) return null;
+    try {
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final orderId = decoded['order_id']?.toString();
+      if (orderId == null || orderId.isEmpty) return null;
+      return {
+        'order_id': orderId,
+        if (decoded['payment_url'] is String)
+          'payment_url': decoded['payment_url'] as String,
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> clearPendingOrder() async {
+    await _secure.delete(key: _kPendingOrder);
+    await _secure.delete(key: _kPendingClientOrder);
   }
 }

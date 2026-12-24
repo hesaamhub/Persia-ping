@@ -56,6 +56,11 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         const val ACTION_CONNECT = "com.persiaping.app.VPN_CONNECT"
         const val ACTION_DISCONNECT = "com.persiaping.app.VPN_DISCONNECT"
         const val ACTION_MARK_VERIFIED = "com.persiaping.app.VPN_MARK_VERIFIED"
+        const val ACTION_SET_NOTIFICATIONS_PAUSED = "com.persiaping.app.VPN_SET_NOTIFICATIONS_PAUSED"
+        const val EXTRA_NOTIFICATIONS_PAUSED = "notifications_paused"
+        @Volatile
+        var notificationsPaused: Boolean = false
+            private set
         const val EXTRA_SERVER_NAME = "server_name"
         const val EXTRA_CONFIG_JSON = "config_json"
 
@@ -146,6 +151,11 @@ class PersiaVpnService : VpnService(), PlatformInterface {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_SET_NOTIFICATIONS_PAUSED -> {
+                notificationsPaused = intent.getBooleanExtra(EXTRA_NOTIFICATIONS_PAUSED, false)
+                if (isRunning) updateNotification(notificationStatusText())
+                return START_NOT_STICKY
+            }
             ACTION_MARK_VERIFIED -> {
                 if (isRunning && currentState == "connected") {
                     val serverName = intent?.getStringExtra(EXTRA_SERVER_NAME)
@@ -199,7 +209,7 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             return
         }
         try {
-            stopTunnel(emitDisconnected = false)
+            stopTunnel(emitDisconnected = false, keepForeground = true)
             lastErrorCode = null
             lastErrorMessage = null
             lastCoreLogLine = null
@@ -389,7 +399,7 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         stopSelf()
     }
 
-    private fun stopTunnel(emitDisconnected: Boolean) {
+    private fun stopTunnel(emitDisconnected: Boolean, keepForeground: Boolean = false) {
         isRunning = false
         connectedSinceMs = 0L
 
@@ -408,15 +418,17 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         }
 
         currentServerName = ""
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        if (!keepForeground) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            // Explicitly clear the status-bar entry as well; some Android skins can
+            // retain an ongoing notification briefly after stopForeground(REMOVE).
+            getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
         }
-        // Explicitly clear the status-bar entry as well; some Android skins can
-        // retain an ongoing notification briefly after stopForeground(REMOVE).
-        getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
 
         if (emitDisconnected) {
             lastErrorCode = null
@@ -440,7 +452,8 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             "connectedSinceMs" to connectedSinceMs,
             "coreVersion" to getCoreVersion(),
             "errorCode" to errorCode,
-            "errorMessage" to errorMessage
+            "errorMessage" to errorMessage,
+            "coreLogHint" to lastCoreLogLine
         )
         for (listener in stateListeners) {
             runCatching { listener.invoke(payload) }
@@ -790,6 +803,10 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         }
     }
 
+    private fun notificationStatusText(): String =
+        if (currentState == "connected") "متصل به $currentServerName"
+        else "در حال اتصال به $currentServerName..."
+
     private fun buildNotification(statusText: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -800,6 +817,13 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setSilent(notificationsPaused)
+        } else if (notificationsPaused) {
+            @Suppress("DEPRECATION")
+            builder.setDefaults(0).setSound(null).setVibrate(null)
         }
 
         return builder

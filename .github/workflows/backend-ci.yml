@@ -165,7 +165,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Validate Docker Compose configuration
-        run: docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config --quiet
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp deploy/.env.example deploy/.env
+          trap 'rm -f deploy/.env' EXIT
+          docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config --quiet
       - name: Validate Nginx TLS configuration with ephemeral test certificates
         shell: bash
         run: |

@@ -36,6 +36,8 @@ class _FakeStorage extends AuthStorage {
   String _goal = 'social';
   String _network = 'mci';
   bool _pauseNotifications = false;
+  String? _pendingOrderId;
+  String? _pendingClientOrderId;
   final String _deviceId = 'test-device-001';
 
   set session(AuthSession? value) => _session = value;
@@ -84,6 +86,21 @@ class _FakeStorage extends AuthStorage {
   @override
   Future<void> savePauseNotifications(bool pause) async =>
       _pauseNotifications = pause;
+  @override
+  Future<String> getOrCreateClientOrderId(String planId) async =>
+      _pendingClientOrderId ??= 'client-$planId-001';
+  @override
+  Future<void> savePendingOrder({required String orderId, String? paymentUrl}) async =>
+      _pendingOrderId = orderId;
+  @override
+  Future<Map<String, String>?> readPendingOrder() async => _pendingOrderId == null
+      ? null
+      : {'order_id': _pendingOrderId!};
+  @override
+  Future<void> clearPendingOrder() async {
+    _pendingOrderId = null;
+    _pendingClientOrderId = null;
+  }
 }
 
 class _FakeApiClient extends ApiClient {

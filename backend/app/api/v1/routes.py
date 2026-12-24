@@ -441,6 +441,9 @@ async def auth_email_request(
     try:
         # Enforce resend cooldown (1 / 60s per email) + composite IP+email / per-device limits (CGNAT-safe)
         await limiter.hit(f"otp_cd:{email_hash}", limit=1, window_seconds=60)
+        # Keep a per-IP ceiling independent of user/device identifiers, which an
+        # attacker can rotate to otherwise bypass the more granular quotas.
+        await limiter.hit(f"otp_ip:{ip_hash}", limit=20, window_seconds=3600)
         await limiter.hit(f"otp_email:{email_hash}", limit=5, window_seconds=3600)
         await limiter.hit(f"otp_ip_dev:{ip_hash}:{device_hash}", limit=10, window_seconds=3600)
         await limiter.hit(f"otp_dev:{device_hash}", limit=8, window_seconds=3600)
@@ -1621,7 +1624,9 @@ async def health_check(
     except Exception:
         db_ok = False
 
-    return {
-        "status": "ok" if db_ok else "degraded",
-        "database": "ok" if db_ok else "error",
-    }
+    if not db_ok:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"status": "degraded", "database": "error"},
+        )
+    return {"status": "ok", "database": "ok"}

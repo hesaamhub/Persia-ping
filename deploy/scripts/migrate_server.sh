@@ -265,6 +265,14 @@ fi
 # ---------------------------------------------------------------- 5. verify
 step "5/5  Verification"
 
+# Load deployment-specific database credentials/domains for every verification
+# query; never assume the stock Compose database identity.
+# shellcheck source=deploy/scripts/_env_gpg.sh
+source "${SCRIPT_DIR}/_env_gpg.sh"
+env_load_file "${ENV_FILE}"
+POSTGRES_USER="${POSTGRES_USER:-persiaping}"
+POSTGRES_DB="${POSTGRES_DB:-persiaping}"
+
 if [[ ${DRY_RUN} -eq 1 ]]; then
   info "would verify /v1/health, alembic_version, TLS and the admin console"
   printf '\n%sDry run complete — nothing was changed.%s\n' "${C_BOLD}" "${C_RESET}"
@@ -282,15 +290,13 @@ done
 [[ ${HEALTHY} -eq 1 ]] || die "backend /v1/health never became reachable"
 ok "backend /v1/health responds"
 
-ALEMBIC_VERSION="$(docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" \
-  exec -T postgres psql -U persiaping -d persiaping -tAc "select version_num from alembic_version;" \
-  2>/dev/null | tr -d '[:space:]')"
+if ! ALEMBIC_VERSION="$(docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" \
+  exec -T postgres psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" \
+  -tAc "select version_num from alembic_version;" 2>/dev/null | tr -d '[:space:]')"; then
+  die "could not verify Alembic schema revision in ${POSTGRES_DB}"
+fi
 info "alembic_version = ${ALEMBIC_VERSION:-<empty>}"
-[[ -n "${ALEMBIC_VERSION}" ]] || warn "alembic_version is empty — restore may have skipped data"
-
-# shellcheck source=deploy/scripts/_env_gpg.sh
-source "${SCRIPT_DIR}/_env_gpg.sh"
-env_load_file "${ENV_FILE}"
+[[ -n "${ALEMBIC_VERSION}" ]] || die "alembic_version is empty — refusing to report server ready"
 
 for d in "${API_DOMAIN:-}" "${ADMIN_DOMAIN:-}"; do
   [[ -n "$d" ]] || continue

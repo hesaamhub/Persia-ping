@@ -5,14 +5,15 @@ set -euo pipefail
 # Persia Ping — Hardened Android Release Build Script
 # ==============================================================================
 # Required environment variables:
-#   API_DOMAIN                         e.g. api.persiaping.example
+#   API_BASE_URL                       e.g. https://api.persiaping.example
+#   GOOGLE_WEB_CLIENT_ID               Google OAuth web client ID
 #   SPKI_PINS                          comma-separated base64 SHA-256 SPKI pins (>= 2)
 #   PP_KEYSTORE_PATH                   absolute path to upload/release .jks
 #   PP_KEYSTORE_PASSWORD               keystore password
 #   PP_KEY_ALIAS                       signing key alias
 #   PP_KEY_PASSWORD                    key password
 # Optional:
-#   SPKI_PIN_EXPIRATION                ISO date YYYY-MM-DD (default: 2027-12-31)
+#   SPKI_PIN_EXPIRATION                ISO date YYYY-MM-DD (default: 2028-06-01)
 #   PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER  Google Cloud project number (int)
 #   SHOW_NO_LOGS_CLAIM                   true|false (default: true)
 # ==============================================================================
@@ -26,7 +27,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for var in API_DOMAIN SPKI_PINS PP_KEYSTORE_PATH PP_KEYSTORE_PASSWORD PP_KEY_ALIAS PP_KEY_PASSWORD; do
+for var in API_BASE_URL GOOGLE_WEB_CLIENT_ID SPKI_PINS PP_KEYSTORE_PATH PP_KEYSTORE_PASSWORD PP_KEY_ALIAS PP_KEY_PASSWORD; do
   if [[ -z "${!var:-}" ]]; then
     echo "ERROR: Required environment variable ${var} is not set." >&2
     exit 1
@@ -38,9 +39,14 @@ if [[ ! -f "${PP_KEYSTORE_PATH}" ]]; then
   exit 1
 fi
 
-echo "[1/6] Validating API_DOMAIN and SPKI_PINS..."
-if [[ "${API_DOMAIN}" == *"example"* || "${API_DOMAIN}" == *"localhost"* ]]; then
-  echo "ERROR: API_DOMAIN must be a real production hostname, got '${API_DOMAIN}'." >&2
+echo "[1/6] Validating API_BASE_URL, GOOGLE_WEB_CLIENT_ID and SPKI_PINS..."
+API_DOMAIN="$(python3 -c 'import sys, urllib.parse; u=urllib.parse.urlparse(sys.argv[1]); print(u.hostname or "")' "${API_BASE_URL}")"
+if [[ "${API_BASE_URL}" != https://* || -z "${API_DOMAIN}" || "${API_DOMAIN}" == *"example"* || "${API_DOMAIN}" == *"localhost"* ]]; then
+  echo "ERROR: API_BASE_URL must be a production HTTPS URL." >&2
+  exit 1
+fi
+if [[ "${GOOGLE_WEB_CLIENT_ID}" != *.apps.googleusercontent.com ]]; then
+  echo "ERROR: GOOGLE_WEB_CLIENT_ID does not look like a Google OAuth web client ID." >&2
   exit 1
 fi
 
@@ -48,6 +54,7 @@ IFS=',' read -r -a PIN_ARRAY <<< "${SPKI_PINS}"
 VALID_PINS=0
 for raw_pin in "${PIN_ARRAY[@]}"; do
   pin="$(echo "${raw_pin}" | tr -d '[:space:]')"
+  pin="${pin#sha256/}"
   if [[ -z "${pin}" ]]; then
     continue
   fi
@@ -94,9 +101,10 @@ keyPassword=${PP_KEY_PASSWORD}
 EOF
 chmod 600 "${KEY_PROPS}"
 
-SPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION:-2027-12-31}"
+SPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION:-2028-06-01}"
 DART_DEFINES=(
-  "--dart-define=API_DOMAIN=${API_DOMAIN}"
+  "--dart-define=API_BASE_URL=${API_BASE_URL%/}"
+  "--dart-define=GOOGLE_WEB_CLIENT_ID=${GOOGLE_WEB_CLIENT_ID}"
   "--dart-define=SPKI_PINS=${SPKI_PINS}"
   "--dart-define=SPKI_PIN_EXPIRATION=${SPKI_PIN_EXPIRATION}"
   "--dart-define=SHOW_NO_LOGS_CLAIM=${SHOW_NO_LOGS_CLAIM:-true}"

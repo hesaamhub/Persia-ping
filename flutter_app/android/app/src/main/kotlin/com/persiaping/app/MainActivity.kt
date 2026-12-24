@@ -141,6 +141,16 @@ class MainActivity : FlutterActivity() {
         return addresses
     }
 
+    private fun isPinningActive(): Boolean {
+        if (BuildConfig.DEBUG) return false
+        val expiry = runCatching {
+            java.time.LocalDate.parse(BuildConfig.SPKI_PIN_EXPIRATION)
+        }.getOrElse {
+            throw IllegalStateException("Invalid SPKI pin expiration in release build", it)
+        }
+        return java.time.LocalDate.now(java.time.ZoneOffset.UTC).isBefore(expiry)
+    }
+
     private val httpClient: OkHttpClient by lazy {
         val builder = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -151,7 +161,7 @@ class MainActivity : FlutterActivity() {
         // Pinning is scoped to the API host only. The exit-IP echoes (ipify, icanhazip,
         // ifconfig.me) go through this same client and are fronted by different CAs,
         // so a global pin set would fail them and make a healthy tunnel look degraded.
-        if (!BuildConfig.DEBUG) {
+        if (isPinningActive()) {
             val apiDomain = BuildConfig.API_DOMAIN.trim()
             val pins = BuildConfig.SPKI_PINS
                 .split(",")
@@ -159,18 +169,14 @@ class MainActivity : FlutterActivity() {
                 .filter { it.isNotEmpty() }
                 .map { if (it.startsWith("sha256/")) it else "sha256/$it" }
 
-            if (apiDomain.isEmpty() || pins.size < 2) {
-                // A pinning misconfiguration must never take the whole client down:
-                // the app can still work over TLS with normal certificate validation,
-                // and BuildConfig values are verified at build time by Gradle.
-                android.util.Log.e("PersiaPing", "Pinning skipped: API_DOMAIN or SPKI_PINS missing")
-            } else {
-                val pinnerBuilder = CertificatePinner.Builder()
-                for (pin in pins) {
-                    pinnerBuilder.add(apiDomain, pin)
-                }
-                builder.certificatePinner(pinnerBuilder.build())
+            check(apiDomain.isNotEmpty() && pins.size >= 2) {
+                "Release networking requires an API host and at least two SPKI pins"
             }
+            val pinnerBuilder = CertificatePinner.Builder()
+            for (pin in pins) {
+                pinnerBuilder.add(apiDomain, pin)
+            }
+            builder.certificatePinner(pinnerBuilder.build())
         }
         builder.build()
     }
@@ -205,6 +211,17 @@ class MainActivity : FlutterActivity() {
                         val nonce = call.argument<String>("nonce") ?: ""
                         requestIntegrityToken(nonce, result)
                     }
+                    "setPauseNotifications" -> {
+                        val intent = Intent(this, PersiaVpnService::class.java).apply {
+                            action = PersiaVpnService.ACTION_SET_NOTIFICATIONS_PAUSED
+                            putExtra(
+                                PersiaVpnService.EXTRA_NOTIFICATIONS_PAUSED,
+                                call.argument<Boolean>("paused") ?: false
+                            )
+                        }
+                        startService(intent)
+                        result.success(null)
+                    }
                     "getRiskSignals" -> result.success(collectRiskSignals())
                     "getHardwareDeviceId" -> result.success(hardwareDeviceId())
                     "getAppVersion" -> result.success(
@@ -212,7 +229,7 @@ class MainActivity : FlutterActivity() {
                             "versionName" to BuildConfig.VERSION_NAME,
                             "versionCode" to BuildConfig.VERSION_CODE,
                             "isDebug" to BuildConfig.DEBUG,
-                            "pinningEnabled" to !BuildConfig.DEBUG,
+                            "pinningEnabled" to isPinningActive(),
                             "coreEngine" to "sing-box",
                             "coreVersion" to PersiaVpnService.getCoreVersion()
                         )

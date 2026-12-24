@@ -36,7 +36,6 @@ class AppController extends ChangeNotifier {
   bool onboardingSeen = false;
   bool isPersian = true;
   bool isDark = false;
-  bool autoReconnect = true;
   bool killSwitch = true;
   bool pauseNotifications = false;
   bool autoMode = true;
@@ -143,54 +142,52 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> bootstrap() async {
-    isPersian = await storage.readIsPersian();
-    isDark = await storage.readIsDark();
-    onboardingSeen = await storage.hasSeenOnboarding();
-    favoriteServerIds = (await storage.readFavoriteServers()).toSet();
-    recentServerIds = await storage.readRecentServers();
-    onboardingGoal = await storage.readOnboardingGoal();
-    onboardingNetwork = await storage.readOnboardingNetwork();
-    pauseNotifications = await storage.readPauseNotifications();
-    appVersion = await nativeBridge.getAppVersion();
-    session = await storage.readSession();
-    remoteConfig = await api.fetchRemoteConfig();
-
-    _vpnEventSub?.cancel();
-    _vpnEventSub = nativeBridge.vpnEvents().listen(_handleNativeVpnEvent);
-
-    final initialVpn = await nativeBridge.getVpnStatus();
-    _handleNativeVpnEvent(initialVpn, notify: false);
-
-    if (!isMaintenanceBlocked && !isUpdateRequired) {
-      if (session != null) {
-        await refreshUserData();
-      } else {
-        await refreshPublicData();
-      }
-    }
-
-    initialized = true;
-    notifyListeners();
-  }
-
-  Future<void> retryBootstrap() async {
+    initialized = false;
     busy = true;
     errorMessage = null;
     notifyListeners();
     try {
+      isPersian = await storage.readIsPersian();
+      isDark = await storage.readIsDark();
+      onboardingSeen = await storage.hasSeenOnboarding();
+      favoriteServerIds = (await storage.readFavoriteServers()).toSet();
+      recentServerIds = await storage.readRecentServers();
+      onboardingGoal = await storage.readOnboardingGoal();
+      onboardingNetwork = await storage.readOnboardingNetwork();
+      pauseNotifications = await storage.readPauseNotifications();
+      await nativeBridge.setPauseNotifications(pauseNotifications);
+      appVersion = await nativeBridge.getAppVersion();
+      session = await storage.readSession();
+      final savedOrder = await storage.readPendingOrder();
+      pendingOrderId = savedOrder?['order_id'];
       remoteConfig = await api.fetchRemoteConfig();
+
+      _vpnEventSub?.cancel();
+      _vpnEventSub = nativeBridge.vpnEvents().listen(_handleNativeVpnEvent);
+
+      final initialVpn = await nativeBridge.getVpnStatus();
+      _handleNativeVpnEvent(initialVpn, notify: false);
+
       if (!isMaintenanceBlocked && !isUpdateRequired) {
         if (session != null) {
           await refreshUserData();
+          await _resumePendingPayment();
         } else {
           await refreshPublicData();
         }
       }
+    } catch (_) {
+      errorMessage = isPersian
+          ? 'راه‌اندازی برنامه ناموفق بود. دوباره تلاش کنید.'
+          : 'App startup failed. Please try again.';
     } finally {
       busy = false;
+      initialized = true;
       notifyListeners();
     }
   }
+
+  Future<void> retryBootstrap() => bootstrap();
 
   @override
   void dispose() {
@@ -277,11 +274,6 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setAutoReconnect(bool value) {
-    autoReconnect = value;
-    notifyListeners();
-  }
-
   void setKillSwitch(bool value) {
     killSwitch = value;
     notifyListeners();
@@ -290,6 +282,13 @@ class AppController extends ChangeNotifier {
   Future<void> setPauseNotifications(bool value) async {
     pauseNotifications = value;
     await storage.savePauseNotifications(value);
+    try {
+      await nativeBridge.setPauseNotifications(value);
+    } catch (_) {
+      errorMessage = isPersian
+          ? 'تنظیم اعلان سرویس VPN اعمال نشد.'
+          : 'VPN notification preference could not be applied.';
+    }
     notifyListeners();
   }
 
@@ -554,6 +553,7 @@ class AppController extends ChangeNotifier {
       await storage.saveSession(newSession);
       deviceSlotsFull = false;
       await refreshUserData();
+      await _resumePendingPayment();
     } catch (e) {
       _recordSignInError(e);
     } finally {
@@ -599,6 +599,7 @@ class AppController extends ChangeNotifier {
       deviceSlotsFull = false;
       await storage.saveSession(newSession);
       await refreshUserData();
+      await _resumePendingPayment();
     } catch (e) {
       _recordSignInError(e);
     } finally {
@@ -926,12 +927,15 @@ class AppController extends ChangeNotifier {
     errorMessage = null;
     notifyListeners();
     try {
+      final clientOrderId = await storage.getOrCreateClientOrderId(plan.id);
       final order = await api.createOrder(
         accessToken: activeSession.accessToken,
         planId: plan.id,
+        clientOrderId: clientOrderId,
         discountCode: discountCode,
       );
       pendingOrderId = order.id;
+      await storage.savePendingOrder(orderId: order.id, paymentUrl: order.paymentUrl);
       final url = order.paymentUrl;
       if (url != null && url.isNotEmpty) {
         final uri = Uri.parse(url);
@@ -945,21 +949,40 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> _resumePendingPayment() async {
+    final saved = await storage.readPendingOrder();
+    final orderId = pendingOrderId ?? saved?['order_id'];
+    if (orderId == null || orderId.isEmpty) return;
+    await handlePaymentReturn(Uri(
+      scheme: 'persiaping',
+      host: 'payment',
+      queryParameters: {'order_id': orderId},
+    ));
+  }
+
   Future<void> handlePaymentReturn(Uri uri) async {
+    final linkOrderId = uri.queryParameters['order_id'];
+    if (linkOrderId != null && linkOrderId.isNotEmpty) {
+      pendingOrderId = linkOrderId;
+      await storage.savePendingOrder(orderId: linkOrderId);
+    }
     final activeSession = session;
     if (activeSession == null) return;
-    final orderId = uri.queryParameters['order_id'] ?? pendingOrderId;
+    final orderId = linkOrderId ?? pendingOrderId;
     final s = AppStrings(isPersian);
 
     if (orderId != null && orderId.isNotEmpty) {
+      OrderInfo? latestStatus;
       for (int attempt = 0; attempt < 4; attempt++) {
         try {
           final status = await api.getOrderStatus(
             accessToken: session?.accessToken ?? activeSession.accessToken,
             orderId: orderId,
           );
+          latestStatus = status;
           if (status.isPaid) {
             pendingOrderId = null;
+            await storage.clearPendingOrder();
             infoMessage = s.paymentConfirmed;
             await refreshUserData();
             return;
@@ -969,7 +992,13 @@ class AppController extends ChangeNotifier {
         }
         await Future.delayed(const Duration(seconds: 2));
       }
-      infoMessage = s.paymentPending;
+      if (latestStatus?.status.toLowerCase() == 'expired' ||
+          latestStatus?.status.toLowerCase() == 'cancelled') {
+        pendingOrderId = null;
+        await storage.clearPendingOrder();
+      } else {
+        infoMessage = s.paymentPending;
+      }
     }
     await refreshUserData();
   }

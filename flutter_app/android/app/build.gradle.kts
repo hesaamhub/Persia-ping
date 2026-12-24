@@ -44,6 +44,9 @@ abstract class GenerateNetworkSecurityConfigTask : DefaultTask() {
                     "(or SPKI_PIN_PRIMARY + SPKI_PIN_BACKUP) to allow safe rotation."
             )
         }
+        if (pins.any { !it.removePrefix("sha256/").matches(Regex("^[A-Za-z0-9+/]{43}=$")) }) {
+            throw GradleException("Every SPKI pin must be a base64-encoded SHA-256 digest (optionally prefixed sha256/).")
+        }
 
         val xmlDir = outputDir.get().asFile.resolve("xml")
         xmlDir.mkdirs()
@@ -122,6 +125,9 @@ val resolvedSpkiPins: List<String> = run {
 }
 
 val resolvedPinExpiration: String = resolveBuildParam("SPKI_PIN_EXPIRATION").ifEmpty { "2028-06-01" }
+require(runCatching { java.time.LocalDate.parse(resolvedPinExpiration) }.isSuccess) {
+    "SPKI_PIN_EXPIRATION must be a valid ISO date (YYYY-MM-DD)"
+}
 
 fun escapeBuildConfigString(value: String): String =
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
@@ -152,6 +158,11 @@ extensions.configure<ApplicationExtension> {
             "SPKI_PINS",
             escapeBuildConfigString(resolvedSpkiPins.joinToString(","))
         )
+        buildConfigField(
+            "String",
+            "SPKI_PIN_EXPIRATION",
+            escapeBuildConfigString(resolvedPinExpiration)
+        )
     }
 
     signingConfigs {
@@ -177,10 +188,8 @@ extensions.configure<ApplicationExtension> {
             isShrinkResources = false
         }
         getByName("release") {
-            signingConfig = if (hasCustomKeystore) {
-                signingConfigs.getByName("persiaKeystore")
-            } else {
-                signingConfigs.getByName("debug")
+            if (hasCustomKeystore) {
+                signingConfig = signingConfigs.getByName("persiaKeystore")
             }
             isMinifyEnabled = true
             isShrinkResources = true
@@ -239,6 +248,17 @@ androidComponents {
 
 tasks.named("preBuild") {
     dependsOn(verifyLibboxAar)
+}
+
+tasks.configureEach {
+    if (name == "packageRelease" || name == "bundleRelease") {
+        doFirst {
+            check(hasCustomKeystore) {
+                "Release builds require a configured release keystore; refusing to produce an unsigned or debug-signed artifact. " +
+                    "Provide key.properties (or the documented release signing properties)."
+            }
+        }
+    }
 }
 
 dependencies {

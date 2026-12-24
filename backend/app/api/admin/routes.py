@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import secrets
 from typing import Any, Optional
@@ -91,6 +92,7 @@ from app.services.security_policy import (
 )
 
 router = APIRouter(prefix="/admin/api", tags=["admin"])
+_DUMMY_ADMIN_PASSWORD_HASH: str | None = None
 
 DEFAULT_REMOTE_CONFIG: dict[str, Any] = {
     "email_otp_enabled": False,
@@ -237,14 +239,22 @@ async def admin_login(
     admin = await db.scalar(
         select(AdminUser).where(AdminUser.username == username, AdminUser.is_active.is_(True))
     )
-    if not admin or not verify_password(body.password, admin.password_hash):
+    # Avoid PBKDF2 on the async event loop and equalize the unknown-user path.
+    global _DUMMY_ADMIN_PASSWORD_HASH
+    if _DUMMY_ADMIN_PASSWORD_HASH is None:
+        _DUMMY_ADMIN_PASSWORD_HASH = await asyncio.to_thread(
+            hash_password, secrets.token_urlsafe(32)
+        )
+    candidate_hash = admin.password_hash if admin else _DUMMY_ADMIN_PASSWORD_HASH
+    password_ok = await asyncio.to_thread(verify_password, body.password, candidate_hash)
+    if not admin or not password_ok:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
     try:
         stored_iterations = int(admin.password_hash.split("$", 2)[1])
     except (IndexError, ValueError):
         stored_iterations = 0
     if stored_iterations < 600_000:
-        admin.password_hash = hash_password(body.password)
+        admin.password_hash = await asyncio.to_thread(hash_password, body.password)
         await db.commit()
 
     encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)

@@ -154,7 +154,7 @@ Configure these secrets under **Settings → Secrets and variables → Actions**
 | `GOOGLE_WEB_CLIENT_ID` | Yes | Google OAuth 2.0 Web Client ID for Android Google Sign-In. |
 | `API_BASE_URL` | Yes* | Production HTTPS base URL without trailing slash (e.g. `https://api.yourdomain.com`). Gradle derives `API_DOMAIN` automatically from `API_BASE_URL`. (*Can also be supplied as a `workflow_dispatch` input.) |
 | `SPKI_PINS` | Yes | **Single secret** containing comma-separated CA SPKI hashes: `sha256/<PRIMARY_CA_PIN>,sha256/<BACKUP_CA_PIN>`. Minimum **2** pins, **no spaces or newlines**, and **never pin leaf certificates** (pin intermediate/root CAs only). |
-| `SPKI_PIN_EXPIRATION` | Optional | ISO date (`YYYY-MM-DD`, defaults to `2027-12-31`) embedded in Android `network_security_config.xml`. |
+| `SPKI_PIN_EXPIRATION` | Optional | ISO date (`YYYY-MM-DD`, defaults to `2028-06-01`); the generated Android network-security config and OkHttp SPKI pinning use the same expiry. |
 
 ### Mandatory Physical-Device Post-Build Verification Drill
 

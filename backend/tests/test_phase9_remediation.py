@@ -502,3 +502,18 @@ async def test_c9_api_contract_hardening(test_ctx: dict[str, Any]) -> None:
     assert srv_plan_empty.status_code == 200
     assert srv_plan_empty.json()["servers"] == []
     assert srv_plan_empty.json()["reason"] == "NO_SERVERS_FOR_PLAN"
+
+
+@pytest.mark.asyncio
+async def test_public_health_returns_503_when_database_is_unavailable():
+    from fastapi import HTTPException
+    from app.api.v1.routes import health_check
+
+    class BrokenDatabase:
+        async def execute(self, _statement):
+            raise RuntimeError("database unavailable")
+
+    with pytest.raises(HTTPException) as exc:
+        await health_check(BrokenDatabase())
+    assert exc.value.status_code == 503
+    assert exc.value.detail == {"status": "degraded", "database": "error"}

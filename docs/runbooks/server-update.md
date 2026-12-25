@@ -99,14 +99,15 @@ grep -n '^PLAY_INTEGRITY_ENFORCE=' .env || echo 'PLAY_INTEGRITY_ENFORCE=false' >
 grep -nE '^(TRUSTED_PROXY_CIDRS|REQUIRE_REDIS_IN_PRODUCTION)=' .env
 ```
 
-- `TRUSTED_PROXY_CIDRS` باید شامل `172.30.0.0/24` باشد؛ وگرنه همهٔ کاربران یک IP دیده می‌شوند و rate limit اشتباه کار می‌کند.
+- `TRUSTED_PROXY_CIDRS` باید شامل subnet پروکسی میزبان باشد؛ برای پروفایل پیش‌فرض host networking (`DEPLOYMENT_NETWORK_MODE=host`) مقادیر loopback (`127.0.0.1/32,::1/128`) کافی‌اند؛ برای bridge networking باید `DEPLOYMENT_NETWORK_MODE=bridge` و subnet شبکه‌ای (مانند `172.30.0.0/24`) در CIDRs ثبت شود؛ وگرنه همهٔ کاربران یک IP دیده می‌شوند و rate limit اشتباه کار می‌کند.
 - `REQUIRE_REDIS_IN_PRODUCTION=true` باید موجود باشد.
 
 اگر نبودند:
 
 ```bash
 printf '%s\n' \
-  'TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.30.0.0/24' \
+  'TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128' \
+  'DEPLOYMENT_NETWORK_MODE=host' \
   'REQUIRE_REDIS_IN_PRODUCTION=true' >> .env
 ```
 

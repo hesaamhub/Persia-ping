@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import secrets
@@ -16,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import (
     AuthContext,
     get_client_ip,
+    get_current_admin,
     get_current_auth,
     get_integrity_verifier,
     get_panel_client,
@@ -38,6 +40,7 @@ from app.core.security_primitives import (
 )
 from app.db.session import get_db
 from app.models import (
+    AdminUser,
     AppSetting,
     AuditLog,
     CategoryRule,
@@ -104,6 +107,10 @@ from app.services.provisioning import (
     transition_trial_to_free_allowance,
 )
 from app.services.security_policy import get_security_policy
+
+# Google ID-token verification performs blocking network I/O (certificate fetch)
+# and CPU-bound signature verification. It must never run on the event loop.
+_GOOGLE_VERIFY_TIMEOUT_SECONDS = 10.0
 from app.services.tetra98_crypto import (
     validate_tetra98_settlement,
     verify_tetra98_webhook_signature,
@@ -358,9 +365,15 @@ async def auth_google(
     )
 
     try:
-        g_info = verify_google_id_token(body.id_token, settings)
+        g_info = await asyncio.wait_for(
+            asyncio.to_thread(verify_google_id_token, body.id_token, settings),
+            timeout=_GOOGLE_VERIFY_TIMEOUT_SECONDS,
+        )
     except AuthError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
+    except asyncio.TimeoutError as exc:
+        logger.warning("Google ID token verification timed out for a login attempt")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Google Sign-In verification timed out") from exc
 
     email = g_info["email"]
     if bool(sec_policy.get("block_disposable_emails", True)) and is_disposable_email(email):
@@ -1019,39 +1032,51 @@ async def get_servers(
 
 @router.get("/servers/diagnostics")
 async def servers_diagnostics(
-    auth: AuthContext = Depends(get_current_auth),
+    admin: AdminUser = Depends(get_current_admin),
+    user_id: str = Query(..., min_length=1, max_length=36, description="Target user id to diagnose."),
+    device_id: Optional[str] = Query(default=None, max_length=255, description="Limit to a bound device (optional)."),
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     """
-    Operator-facing view of what /v1/servers actually produces for the signed-in
-    device: how many entries upstream returned, which sing-box types they use and
-    why they were dropped. Never returns credentials (addresses are redacted).
+    Operator-facing view of what /v1/servers produces for a target user.
+
+    Admin-only: this endpoint is never reachable with a regular device token.
+    Output is intentionally limited to counts, kind/metadata-safe fields and
+    reason codes — raw upstream tags, group ids, addresses and credentials are
+    never exposed, even to an admin caller.
     """
     now = datetime.now(timezone.utc)
+    target = await db.scalar(select(User).where(User.id == user_id))
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
     sub = await db.scalar(
         select(Subscription)
         .where(
-            Subscription.user_id == auth.user.id,
+            Subscription.user_id == target.id,
             Subscription.status == "active",
             Subscription.expires_at > now,
         )
         .order_by(Subscription.expires_at.desc())
     )
-    panel_acc = await db.scalar(
-        select(PanelAccount).where(
-            PanelAccount.user_id == auth.user.id,
-            PanelAccount.device_id == auth.device.id,
-            PanelAccount.status == "active",
-        )
+    panel_query = select(PanelAccount).where(
+        PanelAccount.user_id == target.id,
+        PanelAccount.status == "active",
     )
+    if device_id:
+        panel_query = panel_query.where(PanelAccount.device_id == device_id)
+    panel_acc = await db.scalar(panel_query)
+
+    group_ids: list[int] = list(getattr(sub, "group_ids", []) or [])
 
     report: dict[str, Any] = {
+        "user_id": target.id,
         "subscription": {
             "present": sub is not None,
             "kind": getattr(sub, "kind", None),
-            "group_ids": list(getattr(sub, "group_ids", []) or []),
+            "group_count": len(group_ids),
         },
         "panel_account": {
             "present": panel_acc is not None,
@@ -1069,8 +1094,6 @@ async def servers_diagnostics(
         report["problems"].append(f"probe catalog failed: {type(exc).__name__}")
 
     tag_to_group = {str(p.raw_entry.get("tag", "")): p.group_id for p in probe_servers}
-    report["upstream"]["probe_tags"] = len(tag_to_group)
-    report["upstream"]["stale"] = stale
 
     raw_entries: list[tuple[str, str, dict[str, Any]]] = []
     if panel_acc and panel_acc.encrypted_sub_url:
@@ -1088,7 +1111,7 @@ async def servers_diagnostics(
             report["problems"].append(f"subscription fetch failed: {type(exc).__name__}")
 
     type_counts: dict[str, int] = {}
-    unmatched_tags: list[str] = []
+    unmatched_tag_count = 0
     supported = 0
     for section, tag, entry in raw_entries:
         ptype = str(entry.get("type", "")).lower().strip()
@@ -1096,12 +1119,21 @@ async def servers_diagnostics(
         if ptype in {"vless", "shadowsocks", "wireguard"}:
             supported += 1
         if tag not in tag_to_group:
-            unmatched_tags.append(tag)
+            unmatched_tag_count += 1
 
-    report["upstream"]["entries"] = len(raw_entries)
-    report["upstream"]["types"] = type_counts
-    report["upstream"]["supported_entries"] = supported
-    report["upstream"]["tags_missing_from_probe_group"] = unmatched_tags[:10]
+    report["upstream"] = {
+        "probe_tags_seen": len(tag_to_group),
+        "stale": stale,
+        "entries": len(raw_entries),
+        "supported_entries": supported,
+        "unmatched_tag_count": unmatched_tag_count,
+        "types": type_counts,
+    }
+    report["catalog"] = {
+        "total_entries": len(raw_entries),
+        "supported_entries": supported,
+        "unsupported_entries": len(raw_entries) - supported,
+    }
 
     if not sub:
         report["problems"].append("no active subscription for this user")
@@ -1112,9 +1144,9 @@ async def servers_diagnostics(
             f"none of the {len(raw_entries)} subscription entries use a supported proxy type "
             f"(got {sorted(type_counts)})"
         )
-    if unmatched_tags:
+    if unmatched_tag_count:
         report["problems"].append(
-            f"{len(unmatched_tags)} tag(s) are absent from the probe catalog, so they map to group 1"
+            f"{unmatched_tag_count} tag(s) are absent from the probe catalog, so they map to group 1"
         )
 
     return report

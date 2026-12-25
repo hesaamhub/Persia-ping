@@ -2060,3 +2060,47 @@ async def test_stale_device_is_displaced_at_login_but_live_devices_are_not(test_
     )
     assert r_ver.status_code == 409
     assert r_ver.json()["detail"]["code"] == "DEVICE_LIMIT_REACHED"
+
+
+@pytest.mark.asyncio
+async def test_servers_diagnostics_requires_admin_and_normalizes_output(test_ctx: dict[str, Any]) -> None:
+    """ /v1/servers/diagnostics is an admin-facing operator tool with normalized,
+    admin-only output (counts and reason codes, never raw tags or group ids)."""
+    client: AsyncClient = test_ctx["client"]
+    headers, _, _ = await _create_and_login_admin(test_ctx, username="diag_admin")
+    user = await _login_via_email(test_ctx, "diag_user@gmail.com", "device-diag-0001")
+    user_id = user["user"]["id"]
+
+    # A regular (device) token must be rejected — admin-only endpoint.
+    r = await client.get(
+        f"/v1/servers/diagnostics?user_id={user_id}",
+        headers={"Authorization": f"Bearer {user['access_token']}"},
+    )
+    assert r.status_code == 401
+
+    # Admin call without user_id is rejected by validation.
+    r = await client.get("/v1/servers/diagnostics", headers=headers)
+    assert r.status_code == 422
+
+    # Admin call for a missing user returns 404.
+    r = await client.get(
+        "/v1/servers/diagnostics?user_id=00000000-0000-0000-0000-000000000000",
+        headers=headers,
+    )
+    assert r.status_code == 404
+
+    # Admin call for a real user returns normalized counts, never raw lists.
+    r = await client.get(
+        f"/v1/servers/diagnostics?user_id={user_id}",
+        headers=headers,
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["user_id"] == user_id
+    assert "probe_tags" not in body["upstream"]
+    assert "group_ids" not in body["subscription"]
+    assert "tags_missing_from_probe_group" not in body["upstream"]
+    assert "stale" in body["upstream"]
+    assert "entries" in body["upstream"]
+    assert "group_count" in body["subscription"]
+    assert "problems" in body

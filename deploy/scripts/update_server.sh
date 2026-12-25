@@ -167,6 +167,7 @@ fi
 
 MISSING=()
 grep -qE '^TRUSTED_PROXY_CIDRS=' "${ENV_FILE}" || MISSING+=("TRUSTED_PROXY_CIDRS")
+grep -qE '^DEPLOYMENT_NETWORK_MODE=' "${ENV_FILE}" || MISSING+=("DEPLOYMENT_NETWORK_MODE")
 grep -qE '^REQUIRE_REDIS_IN_PRODUCTION=' "${ENV_FILE}" || MISSING+=("REQUIRE_REDIS_IN_PRODUCTION")
 
 if [[ ${#MISSING[@]} -gt 0 ]]; then
@@ -177,7 +178,8 @@ if [[ ${#MISSING[@]} -gt 0 ]]; then
     [[ -n "${ENV_BACKUP}" ]] || { ENV_BACKUP="${ENV_FILE}.bak.$(date -u +%Y%m%dT%H%M%SZ)"; cp -p "${ENV_FILE}" "${ENV_BACKUP}"; }
     for key in "${MISSING[@]}"; do
       case "${key}" in
-        TRUSTED_PROXY_CIDRS) printf 'TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.30.0.0/24\n' >> "${ENV_FILE}" ;;
+        TRUSTED_PROXY_CIDRS) printf 'TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128\n' >> "${ENV_FILE}" ;;
+        DEPLOYMENT_NETWORK_MODE) printf 'DEPLOYMENT_NETWORK_MODE=host\n' >> "${ENV_FILE}" ;;
         REQUIRE_REDIS_IN_PRODUCTION) printf 'REQUIRE_REDIS_IN_PRODUCTION=true\n' >> "${ENV_FILE}" ;;
       esac
     done

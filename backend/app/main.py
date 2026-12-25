@@ -22,7 +22,7 @@ from app.core.logging import configure_logging, request_id_ctx
 from app.core.rate_limit import RateLimitBackendUnavailable, RateLimiter
 from app.db.seed import seed_initial_data
 from app.db.session import AsyncSessionLocal
-from app.models import Order, PanelAccount, Subscription
+from app.models import AuditLog, Order, PanelAccount, Subscription
 from app.services.auth_service import PlayIntegrityVerifier
 from app.services.panel_client import PanelClient
 from app.services.guard_panel_client import GuardPanelClient
@@ -37,6 +37,14 @@ from app.services.provisioning import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Reconciliation policy: expired/pending orders are re-checked against the gateway
+# on a bounded schedule. After the final failure the order is marked terminal and
+# is never scanned again, so abandoned rows cannot starve later webhooks or
+# burn gateway-call budget on stale orders.
+_RECONCILE_MAX_ATTEMPTS = 6
+_RECONCILE_BACKOFF_MINUTES = (5, 15, 30, 60, 120, 240)
+
 _REQUEST_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]{4,64}$")
 
 
@@ -51,6 +59,25 @@ async def _probe_refresh_loop(panel_client: PanelClient, interval_seconds: int) 
         await asyncio.sleep(max(60, interval_seconds))
 
 
+def _schedule_or_terminate_reconcile(order: Order) -> bool:
+    """Count one failed reconciliation attempt and either schedule the next one
+    (backoff) or mark the order terminal so it is never scanned again.
+
+    Returns True when the order was marked terminal, False when it was merely
+    rescheduled. Callers are responsible for emitting the audit entry.
+    """
+    order.reconcile_attempts = int(order.reconcile_attempts or 0) + 1
+    if order.reconcile_attempts >= _RECONCILE_MAX_ATTEMPTS:
+        order.reconcile_terminal = True
+        order.reconcile_next_at = None
+        return True
+    backoff_index = min(order.reconcile_attempts - 1, len(_RECONCILE_BACKOFF_MINUTES) - 1)
+    backoff_minutes = _RECONCILE_BACKOFF_MINUTES[backoff_index]
+    order.reconcile_next_at = datetime.now(timezone.utc) + timedelta(minutes=backoff_minutes)
+    return False
+
+
+
 async def _reconcile_paid_orders_loop(
     payment_provider: PaymentProvider,
     panel_client: PanelClient,
@@ -61,14 +88,22 @@ async def _reconcile_paid_orders_loop(
     while True:
         try:
             async with AsyncSessionLocal() as session:
+                now = datetime.now(timezone.utc)
                 orders = list((await session.scalars(
                     select(Order)
-                    .where(or_(
-                        ((Order.status == "expired") & Order.gateway_token.is_not(None)),
-                        ((Order.status == "pending") & Order.gateway_token.is_not(None)
-                         & (Order.created_at <= datetime.now(timezone.utc) - timedelta(minutes=5))),
-                        ((Order.status == "paid") & (Order.provisioning_status == "pending")),
-                    ))
+                    .where(
+                        Order.reconcile_terminal.is_(False),
+                        or_(
+                            Order.reconcile_next_at.is_(None),
+                            Order.reconcile_next_at <= now,
+                        ),
+                        or_(
+                            ((Order.status == "expired") & Order.gateway_token.is_not(None)),
+                            ((Order.status == "pending") & Order.gateway_token.is_not(None)
+                             & (Order.created_at <= now - timedelta(minutes=5))),
+                            ((Order.status == "paid") & (Order.provisioning_status == "pending")),
+                        ),
+                    )
                     .order_by(Order.updated_at.asc())
                     .limit(25)
                 )).all())
@@ -80,32 +115,66 @@ async def _reconcile_paid_orders_loop(
                                 db=session, order_id=order_id,
                                 panel_client=panel_client, settings=settings,
                             )
-                        else:
-                            payload = await payment_provider.verify_payment(str(order.gateway_token))
-                            valid, _reason = validate_tetra98_settlement(
-                                payload=payload,
-                                expected_order_code=order_code,
-                                expected_amount_rial=order.amount_rial,
-                                allow_sandbox=settings.TETRA98_SANDBOX,
-                            )
-                            if valid:
-                                await fulfill_paid_order_idempotently(
-                                    db=session, order=order, gateway_ref=str(order.gateway_token),
-                                    gateway_payload=payload, webhook_event_id=None,
-                                    panel_client=panel_client, settings=settings,
-                                )
-                        # Move checked orders to the back of the bounded scan so
-                        # abandoned old orders cannot starve later paid webhooks.
+                            # Provisioning retry is bounded by the lifecycle sweep; it is
+                            # not part of this gateway reconciliation budget.
+                            checked = await session.get(Order, order_id)
+                            if checked is not None:
+                                checked.updated_at = datetime.now(timezone.utc)
+                                await session.commit()
+                            continue
+
+                        payload = await payment_provider.verify_payment(str(order.gateway_token))
+                        valid, _reason = validate_tetra98_settlement(
+                            payload=payload,
+                            expected_order_code=order_code,
+                            expected_amount_rial=order.amount_rial,
+                            allow_sandbox=settings.TETRA98_SANDBOX,
+                        )
                         checked = await session.get(Order, order_id)
-                        if checked is not None:
-                            checked.updated_at = datetime.now(timezone.utc)
-                            await session.commit()
+                        if checked is None:
+                            continue
+                        if valid:
+                            # Settled: reset the budget and fulfil.
+                            checked.reconcile_attempts = 0
+                            checked.reconcile_next_at = None
+                            checked.reconcile_terminal = False
+                            await fulfill_paid_order_idempotently(
+                                db=session, order=checked, gateway_ref=str(checked.gateway_token),
+                                gateway_payload=payload, webhook_event_id=None,
+                                panel_client=panel_client, settings=settings,
+                            )
+                        else:
+                            terminal = _schedule_or_terminate_reconcile(checked)
+                            if terminal:
+                                session.add(AuditLog(
+                                    actor_type="system",
+                                    actor_id="reconcile_paid_orders",
+                                    action="order.reconcile_terminal",
+                                    target_type="order",
+                                    target_id=checked.id,
+                                    metadata_json={"order_code": checked.order_code, "reason": "invalid_settlement", "attempts": checked.reconcile_attempts},
+                                ))
+                                logger.warning("Order reconciliation marked order=%s terminal", order_code)
+                            else:
+                                logger.info("Order reconciliation kept order=%s pending validation", order_code)
+                        checked.updated_at = datetime.now(timezone.utc)
+                        await session.commit()
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
                         await session.rollback()
                         checked = await session.get(Order, order_id)
                         if checked is not None:
+                            terminal = _schedule_or_terminate_reconcile(checked)
+                            if terminal:
+                                session.add(AuditLog(
+                                    actor_type="system",
+                                    actor_id="reconcile_paid_orders",
+                                    action="order.reconcile_terminal",
+                                    target_type="order",
+                                    target_id=checked.id,
+                                    metadata_json={"order_code": checked.order_code, "reason": type(exc).__name__, "attempts": checked.reconcile_attempts},
+                                ))
                             checked.updated_at = datetime.now(timezone.utc)
                             await session.commit()
                         logger.warning("Order reconciliation deferred for order=%s (%s)", order_code, type(exc).__name__)

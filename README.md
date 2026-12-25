@@ -32,7 +32,7 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   ├── scripts/build_libbox.sh        # Compiles official SagerNet/sing-box v1.11.15 libbox.aar
   ├── android/app/
   │   ├── build.gradle.kts           # AGP 9 new DSL, keystore signing, build-time API_DOMAIN & SPKI_PINS injection
-  │   ├── proguard-rules.pro         # R8 keep rules + release log stripping
+  │   ├── proguard-rules.pro         # R8 keep rules + release log stripping (-assumenosideeffects on android.util.Log)
   │   └── src/main/kotlin/com/persiaping/app/
   │       ├── MainActivity.kt        # Pinned OkHttp bridge (httpRequest/downloadBytes), Play Integrity, risk signals
   │       └── PersiaVpnService.kt    # Fail-closed sing-box libbox VpnService
@@ -43,7 +43,7 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   │   └── ui/                        # Onboarding, Login, Home, Locations, Account, Settings
   └── test/app_test.dart             # Unit & widget test suite
 /deploy
-  ├── docker-compose.yml           # postgres:16, redis:7, backend, one-shot migrate profile, nginx:1.27 (subnet 172.30.0.0/24)
+  ├── docker-compose.yml           # postgres:16, redis:7, backend, one-shot migrate profile, nginx:1.27 (host networking, 127.0.0.1 loopback)
   ├── .env.example                   # Single source of truth for all backend & deployment environment variables
   ├── nginx/                         # TLS 1.2+, privacy-minimal logs, CGNAT-safe auth & admin rate limits
   └── scripts/
@@ -68,7 +68,7 @@ All backend and deployment variables are documented in **`deploy/.env.example`**
 Key production invariants enforced at startup:
 - `JWT_SECRET_KEY` and `ADMIN_JWT_SECRET_KEY` must be strong (>= 32 chars) and distinct.
 - `FIELD_ENCRYPTION_KEY` must be a valid Fernet key (`python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`).
-- `TRUSTED_PROXY_CIDRS` must include your reverse proxy subnet (default Docker Compose internal subnet: `127.0.0.1/32,::1/128,172.30.0.0/24`). Loopback-only CIDRs fail closed in production.
+- `TRUSTED_PROXY_CIDRS` must include your reverse proxy subnet. For the default single-host profile (`DEPLOYMENT_NETWORK_MODE=host`), loopback-only CIDRs (`127.0.0.1/32,::1/128`) are correct; for Docker bridge networking set `DEPLOYMENT_NETWORK_MODE=bridge` and add the bridge subnet (e.g. `172.30.0.0/24`). Loopback-only CIDRs fail closed in production under bridge networking.
 - `REQUIRE_REDIS_IN_PRODUCTION=true` fails closed if Redis is unreachable at startup in production.
 
 ---
@@ -138,6 +138,8 @@ PP_KEY_PASSWORD="..." \
 
 In GitHub Actions (`.github/workflows/build-android-apk.yml`):
 - Pull requests run `flutter analyze --no-fatal-infos` and `flutter test` via the `flutter-check` job (deduplicating the repeated `flutter test` step inside `build-android-apk` is tracked in [`docs/handoff/DEVICE_UX_V2.md`](docs/handoff/DEVICE_UX_V2.md)).
+- Pull requests also run `android-debug-build`: it restores the cached `libbox.aar`, assembles a debug APK (`flutter build apk --debug`) and compiles the instrumentation tests (`assembleDebugAndroidTest`), so a broken Android build fails the PR instead of surfacing at release time. The CI release APK build is unchanged.
+- `backend-ci.yml` additionally validates the nginx deployment config (`nginx -t` in the shipped `nginx:1.27-alpine` image with self-signed certs) on every push and PR.
 - On regular branch pushes when release secrets are not configured, `build-android-apk` emits a warning and skips signed APK packaging cleanly (keeping CI green).
 - On manual `workflow_dispatch` or `v*` version tags, missing or malformed release secrets fail the workflow closed.
 - GitHub Releases are published **only** on manual `workflow_dispatch` or `v*` version tags (never automatically on push to `main`).
@@ -155,6 +157,7 @@ Configure these secrets under **Settings → Secrets and variables → Actions**
 | `API_BASE_URL` | Yes* | Production HTTPS base URL without trailing slash (e.g. `https://api.yourdomain.com`). Gradle derives `API_DOMAIN` automatically from `API_BASE_URL`. (*Can also be supplied as a `workflow_dispatch` input.) |
 | `SPKI_PINS` | Yes | **Single secret** containing comma-separated CA SPKI hashes: `sha256/<PRIMARY_CA_PIN>,sha256/<BACKUP_CA_PIN>`. Minimum **2** pins, **no spaces or newlines**, and **never pin leaf certificates** (pin intermediate/root CAs only). |
 | `SPKI_PIN_EXPIRATION` | Optional | ISO date (`YYYY-MM-DD`, defaults to `2028-06-01`); the generated Android network-security config and OkHttp SPKI pinning use the same expiry. |
+| `ANDROID_KEY_FINGERPRINT_SHA256` | Recommended | Base64-encoded SHA-256 certificate fingerprint of the release keystore key (from `apksigner verify --print-certs`). When set, the release workflow aborts if the built APK's signing fingerprint does not match. |
 
 ### Mandatory Physical-Device Post-Build Verification Drill
 

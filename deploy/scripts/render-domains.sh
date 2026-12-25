@@ -131,3 +131,29 @@ update_conf() {
 
 update_conf "${DEPLOY_DIR}/nginx/conf.d/api.conf" "${API_DOMAIN_VAL}"
 update_conf "${DEPLOY_DIR}/nginx/conf.d/admin.conf" "${ADMIN_DOMAIN_VAL}"
+
+# Every vhost must serve its OWN certificate (never a shared one): api.conf
+# references deploy/certs/api.*, admin.conf references admin.*. A stale or
+# hand-edited cert path must not silently serve the wrong domain over TLS.
+check_cert_path() {
+  local conf_path="$1"
+  local expected="$2"
+  local actual
+  actual="$(grep -E '^[[:space:]]*ssl_certificate[[:space:]]+' "${conf_path}" 2>/dev/null | grep -oE '/etc/nginx/certs/[^;[:space:]]+' | head -1)"
+  if [[ "/etc/nginx/certs/${expected}" != "${actual}" ]]; then
+    echo "ERROR: ${conf_path} references unexpected certificate: ${actual:-<none>} (expected /etc/nginx/certs/${expected})" >&2
+    return 1
+  fi
+}
+
+fail=0
+check_cert_path "${DEPLOY_DIR}/nginx/conf.d/api.conf" "api.fullchain.pem" || fail=1
+check_cert_path "${DEPLOY_DIR}/nginx/conf.d/admin.conf" "admin.fullchain.pem" || fail=1
+# Check the fullchain/privkey pair is at least present inside the file.
+if [[ "${fail}" -eq 0 ]]; then
+  for pair in api admin; do
+    grep -qE "ssl_certificate /etc/nginx/certs/${pair}\.fullchain\.pem;" "${DEPLOY_DIR}/nginx/conf.d/${pair}.conf" || { echo "ERROR: ${pair}.conf is missing its fullchain reference" >&2; fail=1; }
+    grep -qE "ssl_certificate_key /etc/nginx/certs/${pair}\.privkey\.pem;" "${DEPLOY_DIR}/nginx/conf.d/${pair}.conf" || { echo "ERROR: ${pair}.conf is missing its privkey reference" >&2; fail=1; }
+  done
+fi
+[[ "${fail}" -eq 0 ]] || exit 1

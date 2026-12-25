@@ -75,25 +75,12 @@ class MainActivity : FlutterActivity() {
             }
             // Some filtered carrier resolvers return synthetic RFC1918 answers instead
             // of NXDOMAIN. Treat those as poisoned for public proxy hostnames and retry DoH.
-            if (systemAnswers.isNotEmpty() && systemAnswers.all { isPrivateOrSynthetic(it) }) {
+            if (systemAnswers.isNotEmpty() && systemAnswers.all { DohPolicy.isPrivateOrSynthetic(it) }) {
                 val viaDoh = lookupViaDoh(hostname)
                 if (viaDoh.isNotEmpty()) return viaDoh
             }
             return systemAnswers
         }
-    }
-
-    private fun isPrivateOrSynthetic(address: InetAddress): Boolean {
-        if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress) return true
-        val bytes = address.address
-        if (bytes.size == 4) {
-            val a = bytes[0].toInt() and 0xff
-            val b = bytes[1].toInt() and 0xff
-            return a == 10 || a == 127 || (a == 169 && b == 254) ||
-                (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
-                (a == 100 && b in 64..127)
-        }
-        return false
     }
 
     private fun lookupViaDoh(hostname: String): List<InetAddress> {
@@ -114,7 +101,7 @@ class MainActivity : FlutterActivity() {
                     .build()
                 dohClient.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return@use
-                    val addresses = parseDohAddresses(response.body?.string().orEmpty())
+                    val addresses = DohPolicy.parseDohAddresses(response.body?.string().orEmpty())
                     if (addresses.isNotEmpty()) return addresses
                 }
             } catch (_: Exception) {
@@ -124,22 +111,6 @@ class MainActivity : FlutterActivity() {
         return emptyList()
     }
 
-    private fun parseDohAddresses(payload: String): List<InetAddress> {
-        // Google, Cloudflare and Quad9 JSON replies share one shape:
-        // {"Status":0,"Answer":[{"name":"...","type":1,"TTL":60,"data":"1.2.3.4"}]}
-        if (!payload.contains("\"type\"")) return emptyList()
-        val addresses = mutableListOf<InetAddress>()
-        for (match in Regex("\"data\"\\s*:\\s*\"([0-9a-fA-F.:]+)\"").findAll(payload)) {
-            val literal = match.groupValues[1]
-            if (!literal.contains('.') && !literal.contains(':')) continue
-            try {
-                addresses.add(InetAddress.getByName(literal))
-            } catch (_: UnknownHostException) {
-                // ignore malformed answer
-            }
-        }
-        return addresses
-    }
 
     private fun isPinningActive(): Boolean {
         if (BuildConfig.DEBUG) return false

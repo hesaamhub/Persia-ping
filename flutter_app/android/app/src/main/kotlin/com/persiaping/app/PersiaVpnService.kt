@@ -177,6 +177,20 @@ class PersiaVpnService : VpnService(), PlatformInterface {
                     return START_NOT_STICKY
                 }
 
+                // Validate synchronously BEFORE showing the foreground notification so
+                // an invalid config never leaves the user staring at a permanent
+                // "connecting" notification. The background startTunnel re-checks the
+                // permission path and owns the foreground bring-up.
+                try {
+                    validateOutboundPresence(configJson)
+                } catch (e: VpnStartupException) {
+                    failClosed(code = e.errorCode, message = e.message ?: e.errorCode)
+                    return START_NOT_STICKY
+                } catch (e: Throwable) {
+                    failClosed(code = "INVALID_SINGBOX_CONFIG", message = e.message ?: "Tunnel configuration is invalid.")
+                    return START_NOT_STICKY
+                }
+
                 createNotificationChannel()
                 startForeground(NOTIFICATION_ID, buildNotification("در حال اتصال به $serverName..."))
                 serviceScope.launch {

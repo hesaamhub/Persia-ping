@@ -170,50 +170,67 @@ class _HomeScreenState extends State<HomeScreen> {
           _ => s.handshakeStep3Title,
         };
 
-        final cardHeadline = isConnected
-            ? activeServer != null
-                ? '${activeServer.localizedCity(c.isPersian)}, ${activeServer.localizedCountry(c.isPersian)}'
-                : s.statusProtected
-            : isDegraded
-                ? (c.isPersian ? 'ترافیک عبور نمی‌کند' : 'Traffic is not flowing')
-                : isConnecting
-                    ? handshakeHeadline
-                    : isExhausted
-                        ? s.limitReachedTitle
-                        : s.statusUnprotected;
+        final isReconnecting = c.isReconnecting;
+        String cardHeadline;
+        if (isConnected) {
+          cardHeadline = activeServer != null
+              ? '${activeServer.localizedCity(c.isPersian)}, ${activeServer.localizedCountry(c.isPersian)}'
+              : s.statusProtected;
+        } else if (isReconnecting) {
+          cardHeadline = s.autoReconnectStatusPending;
+        } else if (isDegraded) {
+          cardHeadline = c.isPersian
+              ? 'ترافیک عبور نمی‌کند'
+              : 'Traffic is not flowing';
+        } else if (isConnecting) {
+          cardHeadline = handshakeHeadline;
+        } else if (isExhausted) {
+          cardHeadline = s.limitReachedTitle;
+        } else {
+          cardHeadline = s.statusUnprotected;
+        }
 
-        final cardSubtitle = isConnected
-            ? activeServer != null
-                ? (activeServer.latencyMs > 0
-                    ? '${s.encryptedTunnelActive} · ${activeServer.latencyMs} ms'
-                    : '${s.encryptedTunnelActive} · ${activeServer.protocolLabel}')
-                : s.encryptedTunnelActive
-            : isDegraded
-                ? (c.errorMessage ??
-                    (c.isPersian
-                        ? 'سرور دیگری انتخاب کنید یا دوباره تلاش کنید.'
-                        : 'Pick another server or try again.'))
-                : isConnecting
-                    ? s.statusConnecting
-                    : isExhausted
-                        ? s.limitReachedSub
-                        : activeServer != null
-                            ? (c.autoMode
-                                ? s.readyForQuickConnect
-                                : '${activeServer.localizedCountry(c.isPersian)} · ${activeServer.localizedLabel(c.isPersian)}')
-                            : s.noServersAvailable;
+        String cardSubtitle;
+        if (isConnected) {
+          cardSubtitle = activeServer != null
+              ? (activeServer.latencyMs > 0
+                  ? '${s.encryptedTunnelActive} · ${activeServer.latencyMs} ms'
+                  : '${s.encryptedTunnelActive} · ${activeServer.protocolLabel}')
+              : s.encryptedTunnelActive;
+        } else if (isReconnecting) {
+          cardSubtitle = c.isPersian
+              ? 'اتصال مجدد خودکار در حال انجام است — برای لغو، همین جا ضربه بزنید.'
+              : 'Automatic reconnection in progress — tap Connect to cancel and start manually.';
+        } else if (isDegraded) {
+          cardSubtitle = c.errorMessage ??
+              (c.isPersian
+                  ? 'سرور دیگری انتخاب کنید یا دوباره تلاش کنید.'
+                  : 'Pick another server or try again.');
+        } else if (isConnecting) {
+          cardSubtitle = s.statusConnecting;
+        } else if (isExhausted) {
+          cardSubtitle = s.limitReachedSub;
+        } else if (activeServer != null) {
+          cardSubtitle = c.autoMode
+              ? s.readyForQuickConnect
+              : '${activeServer.localizedCountry(c.isPersian)} · ${activeServer.localizedLabel(c.isPersian)}';
+        } else {
+          cardSubtitle = s.noServersAvailable;
+        }
 
         final ctaLabel = isExhausted
             ? s.choosePlanCta
             : (!ent.canConnect && ent.trialEligible)
                 ? s.claimTrial
-                : isConnected
-                    ? s.disconnect
-                    : isDegraded
-                        ? (c.isPersian ? 'تلاش دوباره' : 'Retry')
-                        : isConnecting
-                        ? s.cancelConnect
-                        : s.quickConnect;
+                : isReconnecting
+                    ? s.reconnectingCta
+                    : isConnected
+                        ? s.disconnect
+                        : isDegraded
+                            ? (c.isPersian ? 'تلاش دوباره' : 'Retry')
+                            : isConnecting
+                                ? s.cancelConnect
+                                : s.quickConnect;
 
         return Stack(
           fit: StackFit.expand,

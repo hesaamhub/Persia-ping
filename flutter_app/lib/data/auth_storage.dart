@@ -22,6 +22,8 @@ class AuthStorage {
   static const _kOnboardingNetwork = 'pp_onboarding_network';
   static const _kPauseNotifications = 'pp_pause_notifications';
   static const _kPendingOrder = 'pp_pending_order';
+  static const _kAutoReconnect = 'pp_auto_reconnect';
+  static const _kKillSwitch = 'pp_kill_switch';
   static const _kPendingClientOrder = 'pp_pending_client_order';
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage(
@@ -211,6 +213,40 @@ class AuthStorage {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_kPauseNotifications, pause);
+    } catch (_) {}
+  }
+
+  Future<bool> readAutoReconnect() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      // Auto-reconnect defaults to ON: only an explicit "off" in settings disables it.
+      return prefs.getBool(_kAutoReconnect) ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> saveAutoReconnect(bool enabled) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_kAutoReconnect, enabled);
+    } catch (_) {}
+  }
+
+  Future<bool> readKillSwitch() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      // Kill switch defaults to ON: only an explicit "off" disables strict_route.
+      return prefs.getBool(_kKillSwitch) ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> saveKillSwitch(bool enabled) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_kKillSwitch, enabled);
     } catch (_) {}
   }
 

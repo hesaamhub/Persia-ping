@@ -9,6 +9,7 @@ import '../data/auth_storage.dart';
 import '../data/models.dart';
 import '../data/native_bridge.dart';
 import '../data/singbox_config_builder.dart';
+import 'reconnect_policy.dart';
 
 class AppController extends ChangeNotifier {
   final ApiClient api;
@@ -38,6 +39,7 @@ class AppController extends ChangeNotifier {
   bool isDark = false;
   bool killSwitch = true;
   bool pauseNotifications = false;
+  bool autoReconnect = true;
   bool autoMode = true;
   String onboardingGoal = 'social';
   String onboardingNetwork = 'mci';
@@ -48,6 +50,12 @@ class AppController extends ChangeNotifier {
   bool busy = false;
   String? errorMessage;
   String? infoMessage;
+
+  /// Bounded auto-reconnect machinery (see reconnect_policy.dart).
+  final ReconnectMachine _reconnectMachine = ReconnectMachine();
+  Timer? _reconnectTimer;
+  bool _reconnecting = false;
+  bool get isReconnecting => _reconnecting;
 
   RemoteAppConfig remoteConfig = const RemoteAppConfig();
   NativeAppVersion appVersion = const NativeAppVersion();
@@ -155,6 +163,8 @@ class AppController extends ChangeNotifier {
       onboardingGoal = await storage.readOnboardingGoal();
       onboardingNetwork = await storage.readOnboardingNetwork();
       pauseNotifications = await storage.readPauseNotifications();
+      autoReconnect = await storage.readAutoReconnect();
+      killSwitch = await storage.readKillSwitch();
       await nativeBridge.setPauseNotifications(pauseNotifications);
       appVersion = await nativeBridge.getAppVersion();
       session = await storage.readSession();
@@ -166,7 +176,7 @@ class AppController extends ChangeNotifier {
       _vpnEventSub = nativeBridge.vpnEvents().listen(_handleNativeVpnEvent);
 
       final initialVpn = await nativeBridge.getVpnStatus();
-      _handleNativeVpnEvent(initialVpn, notify: false);
+      _handleNativeVpnEvent(initialVpn, notify: false, allowReconnect: false);
 
       if (!isMaintenanceBlocked && !isUpdateRequired) {
         if (session != null) {
@@ -192,10 +202,21 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _vpnEventSub?.cancel();
+    _reconnectTimer?.cancel();
     super.dispose();
   }
 
-  void _handleNativeVpnEvent(VpnConnectResult event, {bool notify = true}) {
+  @visibleForTesting
+  void handleNativeVpnEventForTest(
+    VpnConnectResult event, {
+    bool allowReconnect = true,
+  }) =>
+      _handleNativeVpnEvent(event, notify: false, allowReconnect: allowReconnect);
+
+  @visibleForTesting
+  void setCancelRequestedForTest(bool value) => _cancelRequested = value;
+
+  void _handleNativeVpnEvent(VpnConnectResult event, {bool notify = true, bool allowReconnect = true}) {
     if (event.coreVersion != null && event.coreVersion!.isNotEmpty) {
       lastConnectedCoreVersion = event.coreVersion;
     }
@@ -211,16 +232,28 @@ class AppController extends ChangeNotifier {
     } else if (event.state == 'connecting') {
       vpnPhase = VpnConnectionPhase.connecting;
     } else if (event.state == 'error') {
+      final hadEstablished =
+          vpnPhase == VpnConnectionPhase.connected ||
+          vpnPhase == VpnConnectionPhase.verifying;
       vpnPhase = VpnConnectionPhase.disconnected;
       _nativeConnectedServerName = null;
       connectedServer = null;
       connectedSince = null;
       errorMessage = event.displayError;
+      if (hadEstablished && allowReconnect && !vpnFailedClosed && !_cancelRequested) {
+        _scheduleReconnect();
+      }
     } else {
+      final hadEstablished =
+          vpnPhase == VpnConnectionPhase.connected ||
+          vpnPhase == VpnConnectionPhase.verifying;
       vpnPhase = VpnConnectionPhase.disconnected;
       _nativeConnectedServerName = null;
       connectedServer = null;
       connectedSince = null;
+      if (hadEstablished && allowReconnect && !vpnFailedClosed && !_cancelRequested) {
+        _scheduleReconnect();
+      }
     }
     if (notify) {
       notifyListeners();
@@ -274,9 +307,53 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void setKillSwitch(bool value) {
+  Future<void> setKillSwitch(bool value) async {
     killSwitch = value;
+    await storage.saveKillSwitch(value);
     notifyListeners();
+  }
+
+  /// Auto-reconnect preference: when the tunnel drops without a user action
+  /// (process kill, hard network loss), the controller retries within a bounded
+  /// backoff budget instead of leaving the user stranded in a stale state.
+  Future<void> setAutoReconnect(bool value) async {
+    autoReconnect = value;
+    await storage.saveAutoReconnect(value);
+    if (!value) {
+      _cancelReconnect();
+    }
+    notifyListeners();
+  }
+
+  void _cancelReconnect() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnecting = false;
+  }
+
+  /// Schedule a bounded auto-reconnect after an unexpected tunnel drop.
+  /// Returns true when a retry was scheduled.
+  bool _scheduleReconnect() {
+    if (!autoReconnect) return false;
+    if (_reconnectMachine.isExhausted) return false;
+    final delay = _reconnectMachine.nextDelay;
+    if (delay == null) return false;
+
+    _reconnecting = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(delay, () {
+      // The tunnel must still be disconnected; a user-driven attempt cancels this.
+      if (vpnPhase != VpnConnectionPhase.disconnected || _cancelRequested) {
+        _cancelReconnect();
+        return;
+      }
+      _reconnectMachine.fire();
+      _reconnecting = false;
+      // Deliberately go through the full connect flow (config build, native
+      // start, traffic verification) instead of reusing a stale tunnel.
+      unawaited(toggleVpnConnection());
+    });
+    return true;
   }
 
   Future<void> setPauseNotifications(bool value) async {
@@ -690,6 +767,8 @@ class AppController extends ChangeNotifier {
 
 
   Future<void> toggleVpnConnection() async {
+    // A user-driven attempt always takes over: cancel a pending auto-reconnect.
+    _cancelReconnect();
     ++_switchGeneration;
     // A failed attempt is over: the CTA says "Retry" there, so tapping it must
     // start a new attempt, not "cancel" something that no longer exists.
@@ -798,6 +877,10 @@ class AppController extends ChangeNotifier {
         return;
       }
       if (exitChanged) {
+        // Successful connectivity check: the tunnel was established, so reset
+        // the auto-reconnect budget — the next drop starts from a fresh sequence.
+        _reconnectMachine.reset();
+        _cancelReconnect();
         connectedServer = target;
         _nativeConnectedServerName = serverDisplayName;
         vpnPhase = VpnConnectionPhase.connected;

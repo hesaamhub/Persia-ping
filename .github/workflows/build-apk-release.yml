@@ -25,13 +25,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Java 17 (sing-box build)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Java 21 (Flutter build)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'

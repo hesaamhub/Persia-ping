@@ -526,6 +526,11 @@ class VpnConnectResult {
 
   /// Last line sing-box logged that looked like an error (start or runtime).
   final String? coreLogHint;
+  /// Discriminates a live event from the initial snapshot sent on listen.
+  /// "snapshot" on the first payload, "state_changed" on a live transition.
+  final String? event;
+  /// Wall-clock time the native side emitted this event (ms since epoch).
+  final int? timestampMs;
 
   const VpnConnectResult({
     required this.connected,
@@ -536,6 +541,8 @@ class VpnConnectResult {
     this.serverName,
     this.connectedSinceMs,
     this.coreLogHint,
+    this.event,
+    this.timestampMs,
   });
 
   factory VpnConnectResult.fromMap(Map<String, dynamic> map) {
@@ -550,6 +557,8 @@ class VpnConnectResult {
       serverName: map['serverName']?.toString(),
       connectedSinceMs: (map['connectedSinceMs'] as num?)?.toInt(),
       coreLogHint: map['coreLogHint']?.toString(),
+      event: map['event']?.toString(),
+      timestampMs: (map['timestampMs'] as num?)?.toInt(),
     );
   }
 

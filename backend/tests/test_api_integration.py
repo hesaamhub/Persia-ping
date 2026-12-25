@@ -2104,3 +2104,57 @@ async def test_servers_diagnostics_requires_admin_and_normalizes_output(test_ctx
     assert "entries" in body["upstream"]
     assert "group_count" in body["subscription"]
     assert "problems" in body
+
+
+@pytest.mark.asyncio
+async def test_maintenance_mode_gates_v1_endpoints_but_not_config_or_health(test_ctx: dict[str, Any]) -> None:
+    """API-side maintenance enforcement: when remote_config has maintenance_mode=true,
+    /v1/* is gated with 503 while /v1/health and /v1/config stay reachable."""
+    from app.models import AppSetting
+
+    client: AsyncClient = test_ctx["client"]
+    session_factory = test_ctx["session_factory"]
+
+    # Toggle maintenance on via AppSetting (upsert, mirroring _enable_email_otp)
+    async with session_factory() as db:
+        row = await db.get(AppSetting, "remote_config")
+        if row and isinstance(row.value_json, dict):
+            updated = dict(row.value_json)
+            updated["maintenance_mode"] = True
+            updated["maintenance_message"] = "DB upgrade"
+            row.value_json = updated
+        else:
+            db.add(AppSetting(
+                key="remote_config",
+                value_json={"maintenance_mode": True, "maintenance_message": "DB upgrade"},
+            ))
+        await db.commit()
+
+    # Non-bypass /v1 endpoint is gated
+    r_health = await client.get("/v1/health")
+    r_config = await client.get("/v1/config")
+    r_plans = await client.get("/v1/plans")
+    r_config_subject_email = await client.post(
+        "/v1/auth/email/request", json={"email": "gate@gmail.com", "device_id": "device-gate-001"},
+    )
+
+    # Health and config must stay reachable (the app needs them to render the gate)
+    assert r_health.status_code == 200, r_health.text
+    assert r_config.status_code == 200, r_config.text
+    # Everything else under /v1/* must be gated
+    assert r_plans.status_code == 503
+    assert r_plans.json()["maintenance_mode"] is True
+    assert "maintenance" in r_plans.json()["detail"].lower()
+    assert r_config_subject_email.status_code == 503
+
+    # Flip maintenance off — the same endpoints must work again
+    async with session_factory() as db:
+        row = await db.get(AppSetting, "remote_config")
+        if row and isinstance(row.value_json, dict):
+            updated = dict(row.value_json)
+            updated["maintenance_mode"] = False
+            row.value_json = updated
+        await db.commit()
+
+    r_plans_after = await client.get("/v1/plans")
+    assert r_plans_after.status_code == 200

@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import or_, select
@@ -21,8 +21,9 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, request_id_ctx
 from app.core.rate_limit import RateLimitBackendUnavailable, RateLimiter
 from app.db.seed import seed_initial_data
-from app.db.session import AsyncSessionLocal
-from app.models import AuditLog, Order, PanelAccount, Subscription
+from app.db.session import AsyncSessionLocal, get_db
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.models import AppSetting, AuditLog, Order, PanelAccount, Subscription
 from app.services.auth_service import PlayIntegrityVerifier
 from app.services.panel_client import PanelClient
 from app.services.guard_panel_client import GuardPanelClient
@@ -257,6 +258,42 @@ async def _guard_daily_usage_reset_loop(panel_client: Any, redis_client: Optiona
             logger.error("Guard daily quota reset failed (%s); will not retry this day", type(exc).__name__)
 
 
+async def enforce_maintenance_mode(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Refuse /v1/* requests when maintenance mode is enabled.
+
+    /v1/health and /v1/config bypass this gate so the app can read the flag and
+    render the maintenance screen. Admin endpoints remain open so the operator
+    can turn maintenance off.
+
+    If the flag is unreadable (row missing / DB unreachable), the request is
+    allowed through — the endpoints themselves fail naturally in that case,
+    so treating a transient failure as maintenance-on would make the app look
+    stuck on the maintenance gate when maintenance is not actually enabled.
+    """
+    path = request.url.path
+    if path in ("/v1/health", "/v1/config"):
+        return
+    try:
+        row = await db.get(AppSetting, "remote_config")
+        if row is None or not isinstance(row.value_json, dict):
+            return
+        if not bool(row.value_json.get("maintenance_mode", False)):
+            return
+    except Exception:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "detail": "Service is in maintenance mode",
+            "maintenance_mode": True,
+        },
+        headers={"Retry-After": "30", "X-Maintenance-Mode": "true"},
+    )
+
+
 def create_app(
     *,
     settings_override: Optional[Settings] = None,
@@ -402,7 +439,10 @@ def create_app(
     if settings_override is not None:
         app.dependency_overrides[get_settings] = lambda: settings
 
-    app.include_router(v1_router)
+    app.include_router(
+        v1_router,
+        dependencies=[Depends(enforce_maintenance_mode)],
+    )
     app.include_router(admin_router)
     return app
 

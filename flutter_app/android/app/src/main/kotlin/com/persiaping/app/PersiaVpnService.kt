@@ -118,6 +118,7 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         }
 
         fun currentSnapshot(): Map<String, Any?> = mapOf(
+            "event" to "snapshot",
             "state" to currentState,
             "connected" to (currentState == "connected" && isRunning),
             "serverName" to currentServerName,
@@ -125,7 +126,8 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             "coreVersion" to getCoreVersion(),
             "errorCode" to lastErrorCode,
             "errorMessage" to lastErrorMessage,
-            "coreLogHint" to lastCoreLogLine
+            "coreLogHint" to lastCoreLogLine,
+            "timestampMs" to System.currentTimeMillis()
         )
     }
 
@@ -459,7 +461,11 @@ class PersiaVpnService : VpnService(), PlatformInterface {
 
     private fun emitState(state: String, errorCode: String?, errorMessage: String?) {
         currentState = state
+        // Distinct event name lets listeners (Flutter) distinguish a live
+        // transition — connecting/connected/error/disconnected — from the
+        // initial snapshot they receive on listen.
         val payload = mapOf(
+            "event" to "state_changed",
             "state" to state,
             "connected" to (state == "connected" && isRunning),
             "serverName" to currentServerName,
@@ -467,7 +473,8 @@ class PersiaVpnService : VpnService(), PlatformInterface {
             "coreVersion" to getCoreVersion(),
             "errorCode" to errorCode,
             "errorMessage" to errorMessage,
-            "coreLogHint" to lastCoreLogLine
+            "coreLogHint" to lastCoreLogLine,
+            "timestampMs" to System.currentTimeMillis()
         )
         for (listener in stateListeners) {
             runCatching { listener.invoke(payload) }

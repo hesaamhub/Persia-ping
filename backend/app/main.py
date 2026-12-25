@@ -103,6 +103,10 @@ async def _reconcile_paid_orders_loop(
                             ((Order.status == "pending") & Order.gateway_token.is_not(None)
                              & (Order.created_at <= now - timedelta(minutes=5))),
                             ((Order.status == "paid") & (Order.provisioning_status == "pending")),
+                            # Durable intent that never reached the gateway: once its
+                            # provisional expiry passes it is stale — expire it.
+                            ((Order.status == "pending") & Order.gateway_token.is_(None)
+                             & (Order.expires_at <= now)),
                         ),
                     )
                     .order_by(Order.updated_at.asc())
@@ -111,6 +115,13 @@ async def _reconcile_paid_orders_loop(
                 for order in orders:
                     order_id, order_code, order_status = order.id, order.order_code, order.status
                     try:
+                        if not order.gateway_token:
+                            # Expire the stale intent; no gateway payment exists to verify.
+                            order.status = "expired"
+                            order.updated_at = datetime.now(timezone.utc)
+                            await session.commit()
+                            logger.info("Expired stale durable intent order=%s", order_code)
+                            continue
                         if order_status == "paid":
                             await retry_paid_order_provisioning(
                                 db=session, order_id=order_id,

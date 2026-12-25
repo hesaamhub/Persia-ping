@@ -115,6 +115,27 @@ gpg_decrypt "$BACKUP_FILE" \
   | docker compose -f "$COMPOSE_FILE" exec -T postgres \
       psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 
-echo "Restore completed. Checking Alembic migration revision:"
-docker compose -f "$COMPOSE_FILE" --profile migrate run --rm migrate alembic current \
-  || echo "WARNING: 'alembic current' failed — run it manually after the stack is up (see docs/runbooks/server-update.md)"
+echo "Restore completed. Verifying the restored database:"
+# Verify the restore actually loaded the schema. Without this, a psql/gunzip
+# failure or a broken backup would leave the operator with an empty-but-empty
+# database and a green-looking restore log.
+RESTORED_TABLES="$(
+  docker compose -f "$COMPOSE_FILE" exec -T postgres \
+    psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc \
+    "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public';" \
+    | tr -d '[:space:]'
+)"
+if [[ ! "${RESTORED_TABLES}" =~ ^[0-9]+$ ]] || [[ "${RESTORED_TABLES}" -lt 1 ]]; then
+  echo "ERROR: Restore produced an empty/invalid database (table count: '${RESTORED_TABLES}')." >&2
+  echo "Do NOT trust this restore. Inspect the backup and re-run manually." >&2
+  exit 1
+fi
+
+# Best-effort Alembic verification: a bad migration should be visible, but a
+# failed 'alembic current' must not silently pass. Fail loudly so the operator
+# investigates instead of trusting the restored stack.
+if ! docker compose -f "$COMPOSE_FILE" --profile migrate run --rm migrate alembic current; then
+  echo "ERROR: 'alembic current' failed after restore." >&2
+  echo "The stack may be inconsistent (missing migration). Investigate before restarting the backend." >&2
+  exit 1
+fi

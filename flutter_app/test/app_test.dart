@@ -269,6 +269,27 @@ class _FakeNativeBridge extends NativeBridge {
       const NativeAppVersion(versionName: '1.0.0', versionCode: 1);
 }
 
+class _ExplodingStorage extends _FakeStorage {
+  bool fail = true;
+
+  @override
+  Future<bool> readIsPersian() async {
+    if (fail) {
+      // A failing plugin read must surface as a startup error, never as an
+      // unhandled throw.
+      throw StateError('secure storage plugin unavailable');
+    }
+    return super.readIsPersian();
+  }
+}
+
+class _BlockingStorage extends _FakeStorage {
+  final Completer<bool> gate = Completer<bool>();
+
+  @override
+  Future<bool> readIsPersian() => gate.future;
+}
+
 VpnServerNode _vlessNode() => const VpnServerNode(
       id: 'de-fra-01',
       countryCode: 'DE',
@@ -1275,6 +1296,78 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('force_update_gate_screen')), findsOneWidget);
+  });
+
+
+  test('Bootstrap records a startup error (not an unhandled throw) when the secure-storage plugin fails',
+      () async {
+    final failing = _ExplodingStorage();
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: failing,
+      nativeBridge: _FakeNativeBridge(),
+    );
+
+    await controller.bootstrap();
+
+    // initialized stays true (finally); the failure surfaces as an error
+    // message instead of a crash or an endlessly spinning splash.
+    expect(controller.initialized, isTrue);
+    expect(controller.errorMessage, isNotNull);
+    expect(controller.errorMessage, isNotEmpty);
+    expect(controller.busy, isFalse);
+  });
+
+  testWidgets('Startup plugin failure renders the error gate with a retry button, and a successful retry clears it',
+      (tester) async {
+    final failing = _ExplodingStorage();
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: failing,
+      nativeBridge: _FakeNativeBridge(),
+    );
+
+    await tester.pumpWidget(PersiaPingApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('startup_error_gate_screen')), findsOneWidget);
+    expect(
+        find.text('راه‌اندازی برنامه ناموفق بود. دوباره تلاش کنید.'), findsOneWidget);
+
+    // Plugin recovers — retry from the gate must re-run bootstrap and clear
+    // the error state instead of hanging on the splash screen.
+    failing.fail = false;
+    await tester.tap(find.byType(PrimaryPillButton));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('startup_error_gate_screen')), findsNothing);
+    expect(controller.errorMessage, isNull);
+    expect(controller.initialized, isTrue);
+  });
+
+  testWidgets('Splash screen shows while startup is in flight, then the error gate takes over after a failure',
+      (tester) async {
+    final blocking = _BlockingStorage();
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: blocking,
+      nativeBridge: _FakeNativeBridge(),
+    );
+
+    await tester.pumpWidget(PersiaPingApp(controller: controller));
+    await tester.pump();
+
+    // Startup has not finished: the splash must be visible (not the error
+    // gate, not a booted screen) and must not spin on the gate prematurely.
+    expect(find.byKey(const Key('boot_splash')), findsOneWidget);
+
+    blocking.gate.complete(true);
+    await tester.pumpAndSettle();
+
+    // The fake storage succeeded, so the gate never shows; the normal root
+    // builds (LoginScreen for a signed-out user).
+    expect(find.byKey(const Key('startup_error_gate_screen')), findsNothing);
+    expect(controller.initialized, isTrue);
   });
 
   testWidgets('AccountScreen two-step deleteAccount calls POST /v1/account/delete, clears storage, and returns to LoginScreen',

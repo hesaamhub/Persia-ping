@@ -1274,6 +1274,11 @@ async def create_order(
     except RateLimitExceeded as exc:
         raise _handle_rate_limit(exc)
 
+    # Capture the identity immediately — ORM attributes can expire during the
+    # commit/rollback paths below, which would break synchronous attribute access.
+    auth_user_id = str(auth.user.id)
+    auth_user_email = auth.user.email
+
     raw_idem_key = (idempotency_key_header or body.client_order_id or "").strip() or None
     if raw_idem_key is not None and len(raw_idem_key) > 128:
         raise HTTPException(
@@ -1289,11 +1294,15 @@ async def create_order(
 
     now = datetime.now(timezone.utc)
 
-    # Idempotent replay for the same (user, idempotency_key) within 30 minutes (or already paid)
+    # Idempotent replay: the same (user, idempotency key) always resolves to the
+    # ORIGINAL durable intent — it never creates a second order. Recovery from a
+    # failed/lost gateway call is NOT done by retrying create_payment here (the
+    # gateway may already hold the payment); the intent row is finalized by the
+    # signed webhook (see _process_tetra98_webhook) instead.
     if raw_idem_key is not None:
         existing_idem = await db.scalar(
             select(Order).where(
-                Order.user_id == auth.user.id,
+                Order.user_id == auth_user_id,
                 Order.idempotency_key == raw_idem_key,
             )
         )
@@ -1305,11 +1314,14 @@ async def create_order(
             ):
                 return _serialize_order(existing_idem)
 
-    # Refuse duplicate concurrent unexpired pending order for the same (user, plan)
+    # Refuse a duplicate concurrent unexpired pending order for the same (user, plan).
+    # - Provisioned (gateway already created the payment): 409 + order id, as before.
+    # - Pending but never provisioned (gateway call failed / response lost): resume on
+    #   the same row — never a second gateway payment. The webhook finalizes it.
     existing_pending = await db.scalar(
         select(Order)
         .where(
-            Order.user_id == auth.user.id,
+            Order.user_id == auth_user_id,
             Order.plan_id == plan.id,
             Order.status == "pending",
             Order.expires_at > now,
@@ -1317,17 +1329,18 @@ async def create_order(
         .order_by(Order.created_at.desc())
     )
     if existing_pending is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "PENDING_ORDER_EXISTS",
-                "message": "An active pending order already exists for this plan. Complete or wait for it to expire.",
-                "order_id": existing_pending.id,
-                "order_code": existing_pending.order_code,
-            },
-        )
+        if existing_pending.gateway_token:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "PENDING_ORDER_EXISTS",
+                    "message": "An active pending order already exists for this plan. Complete or wait for it to expire.",
+                    "order_id": existing_pending.id,
+                    "order_code": existing_pending.order_code,
+                },
+            )
+        return _serialize_order(existing_pending)
 
-    order_code = generate_order_code()
     base_amount_toman = int(plan.price_toman)
     discount_toman = 0
     bonus_days = 0
@@ -1343,7 +1356,7 @@ async def create_order(
         already_redeemed = await db.scalar(
             select(PromoRedemption.id).where(
                 PromoRedemption.promo_code_id == promo.id,
-                PromoRedemption.user_id == auth.user.id,
+                PromoRedemption.user_id == auth_user_id,
             )
         )
         if already_redeemed:
@@ -1368,43 +1381,12 @@ async def create_order(
     amount_toman = max(1000, base_amount_toman - discount_toman)
     amount_rial = amount_toman * 10  # Tetra98 v1 requires IRR (Rials)
 
-    # PAYMENT_BASE_URL exists because Tetra98 only accepts a callback/webhook host
-    # that matches the gateway's registered website (422 INVALID_CALLBACK).
-    callback_url = f"{settings.payment_public_base_url}/v1/payments/callback"
-    webhook_url = f"{settings.payment_public_base_url}/v1/payments/webhook"
-
-    try:
-        gw = await payment_provider.create_payment(
-            order_code=order_code,
-            amount_rial=amount_rial,
-            callback_url=callback_url,
-            webhook_url=webhook_url,
-            description=f"Persia Ping — {plan.name_en}",
-            customer_email=auth.user.email,
-        )
-    except PaymentProviderError as exc:
-        await db.rollback()
-        # The client only needs a stable code; the operator needs the gateway's
-        # own message (bad key, sandbox/production mix-up, rejected amount ...).
-        # The log filter redacts anything shaped like `key=value`, so build the
-        # message as plain prose instead of using %-style logging arguments.
-        safe_detail = str(exc).replace("=", " ")[:200]
-        logger.warning(
-            f"Payment gateway rejected order {order_code}"
-            f" (gateway code {exc.code}, status {exc.status_code}): {safe_detail}"
-        )
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Gateway error: {exc.code}")
-
-    expires_at = now + timedelta(minutes=30)
-    if gw.expires_at:
-        try:
-            expires_at = datetime.fromisoformat(gw.expires_at.replace("Z", "+00:00"))
-        except ValueError:
-            pass
-
+    # Durable intent: commit the pending row BEFORE the gateway call. A crash,
+    # timeout or lost response leaves this row behind so a retry resumes on the
+    # same row instead of creating a duplicate order / payment.
     order = Order(
-        order_code=order_code,
-        user_id=auth.user.id,
+        order_code=generate_order_code(),
+        user_id=auth_user_id,
         plan_id=plan.id,
         idempotency_key=raw_idem_key,
         amount_toman=amount_toman,
@@ -1415,19 +1397,21 @@ async def create_order(
         currency="IRR",
         status="pending",
         gateway_provider="tetra98",
-        gateway_token=gw.token,
-        payment_url=gw.payment_url,
-        expires_at=expires_at,
+        gateway_token=None,
+        payment_url=None,
+        expires_at=now + timedelta(minutes=30),
     )
     db.add(order)
     try:
         await db.commit()
     except IntegrityError:
         await db.rollback()
+        # A concurrent request won the unique (user_id, idempotency_key) insert;
+        # resume on its row instead of creating a duplicate intent.
         if raw_idem_key is not None:
             raced = await db.scalar(
                 select(Order).where(
-                    Order.user_id == auth.user.id,
+                    Order.user_id == auth_user_id,
                     Order.idempotency_key == raw_idem_key,
                 )
             )
@@ -1437,8 +1421,98 @@ async def create_order(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "ORDER_CONFLICT", "message": "Duplicate order request detected. Please retry."},
         )
-    await db.refresh(order)
 
+    return await _provision_intent(
+        db=db,
+        order_id=str(order.id),
+        plan=plan,
+        auth_user_email=auth_user_email,
+        payment_provider=payment_provider,
+        settings=settings,
+    )
+
+
+async def _provision_intent(
+    *,
+    db: AsyncSession,
+    order_id: str,
+    plan: Plan,
+    auth_user_email: str,
+    payment_provider: PaymentProvider,
+    settings: Settings,
+) -> OrderResponse:
+    """
+    Attempt the gateway payment for a committed pending Order (durable intent).
+
+    Concurrency: the row is locked FOR UPDATE so two concurrent requests cannot
+    both create gateway payments for the same order; the loser re-reads the row
+    after the winner commits and returns the already-provisioned order.
+    On failure the Order row stays pending with gateway_token=None — the caller
+    (replay / webhook) resumes it; the intent is never destroyed.
+    """
+    locked = await db.scalar(select(Order).where(Order.id == order_id).with_for_update())
+    if locked is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+    order = locked
+    if order.gateway_token:
+        return _serialize_order(order)
+
+    now = datetime.now(timezone.utc)
+    # PAYMENT_BASE_URL exists because Tetra98 only accepts a callback/webhook host
+    # that matches the gateway's registered website (422 INVALID_CALLBACK).
+    callback_url = f"{settings.payment_public_base_url}/v1/payments/callback"
+    webhook_url = f"{settings.payment_public_base_url}/v1/payments/webhook"
+    try:
+        gw = await payment_provider.create_payment(
+            order_code=order.order_code,
+            amount_rial=order.amount_rial,
+            callback_url=callback_url,
+            webhook_url=webhook_url,
+            description=f"Persia Ping — {plan.name_en}",
+            customer_email=auth_user_email,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # The client only needs a stable code; the operator needs the gateway's
+        # own message (bad key, sandbox/production mix-up, rejected amount ...).
+        # The log filter redacts anything shaped like `key=value`, so build the
+        # message as plain prose instead of using %-style logging arguments.
+        code = str(getattr(exc, "code", "GATEWAY_UNAVAILABLE") or "GATEWAY_UNAVAILABLE")
+        safe_detail = str(exc).replace("=", " ")[:200]
+        logger.warning(
+            f"Payment gateway failed for order {order.order_code}"
+            f" (gateway code {code}, status {getattr(exc, 'status_code', 502)}): {safe_detail}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Gateway error: {code}",
+        )
+
+    expires_at = now + timedelta(minutes=30)
+    if gw.expires_at:
+        try:
+            expires_at = datetime.fromisoformat(gw.expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            pass
+
+    order.gateway_token = gw.token
+    order.payment_url = gw.payment_url
+    order.expires_at = expires_at
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        # A concurrent writer committed a different token for the same intent;
+        # the canonical row wins.
+        raced = await db.scalar(select(Order).where(Order.id == order_id))
+        if raced is not None:
+            return _serialize_order(raced)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "ORDER_CONFLICT", "message": "Duplicate order request detected. Please retry."},
+        )
+    await db.refresh(order)
     return _serialize_order(order)
 
 
@@ -1598,6 +1672,22 @@ async def _process_tetra98_webhook(
     order = await db.scalar(
         select(Order).where(Order.order_code == order_code, Order.gateway_token == token)
     )
+    if not order:
+        # Lost-response recovery: the gateway created the payment but the create
+        # response was lost before the durable intent was backfilled with the
+        # token. The signed webhook still carries (order_id, token), so match the
+        # pending, never-provisioned intent by order_code and backfill the token.
+        # Settlement validation + idempotent fulfillment then do the rest.
+        unprovisioned = await db.scalar(
+            select(Order).where(
+                Order.order_code == order_code,
+                Order.gateway_token.is_(None),
+            )
+        )
+        if unprovisioned is not None:
+            unprovisioned.gateway_token = token
+            await db.commit()
+            order = unprovisioned
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 

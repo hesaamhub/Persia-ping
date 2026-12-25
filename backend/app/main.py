@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import or_, select
@@ -21,7 +21,8 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, request_id_ctx
 from app.core.rate_limit import RateLimitBackendUnavailable, RateLimiter
 from app.db.seed import seed_initial_data
-from app.db.session import AsyncSessionLocal
+from app.db.session import AsyncSessionLocal, get_db
+from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import AppSetting, AuditLog, Order, PanelAccount, Subscription
 from app.services.auth_service import PlayIntegrityVerifier
 from app.services.panel_client import PanelClient
@@ -257,33 +258,40 @@ async def _guard_daily_usage_reset_loop(panel_client: Any, redis_client: Optiona
             logger.error("Guard daily quota reset failed (%s); will not retry this day", type(exc).__name__)
 
 
-# Paths that must stay reachable during maintenance so the app can read the
-# remote config (to render the maintenance gate) and the operator can confirm
-# the service is up. Everything else under /v1/* is gated.
-_MAINTENANCE_BYPASS_PATHS = ("/v1/health", "/v1/config")
+async def enforce_maintenance_mode(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Refuse /v1/* requests when maintenance mode is enabled.
 
+    /v1/health and /v1/config bypass this gate so the app can read the flag and
+    render the maintenance screen. Admin endpoints remain open so the operator
+    can turn maintenance off.
 
-async def _maintenance_mode_enabled() -> bool:
-    """Read the maintenance flag from the remote-config settings.
-
-    - If the flag is TRUE: maintenance mode is on, the middleware gates the request.
-    - If the flag is FALSE (row readable) or the read fails entirely (row missing,
-      database unreachable): maintenance is not in force. The endpoints themselves
-      fail naturally with their own errors in the DB-outage case, so treating a
-      transient failure as "maintenance on" would only make the app look stuck on
-      the maintenance gate when maintenance is not actually enabled.
-
-    The app itself gates on force-update/maintenance locally; this middleware is
-    the API-side backstop that refuses requests during maintenance mode.
+    If the flag is unreadable (row missing / DB unreachable), the request is
+    allowed through — the endpoints themselves fail naturally in that case,
+    so treating a transient failure as maintenance-on would make the app look
+    stuck on the maintenance gate when maintenance is not actually enabled.
     """
+    path = request.url.path
+    if path in ("/v1/health", "/v1/config"):
+        return
     try:
-        async with AsyncSessionLocal() as session:
-            row = await session.get(AppSetting, "remote_config")
-            if row is None or not isinstance(row.value_json, dict):
-                return False
-            return bool(row.value_json.get("maintenance_mode", False))
+        row = await db.get(AppSetting, "remote_config")
+        if row is None or not isinstance(row.value_json, dict):
+            return
+        if not bool(row.value_json.get("maintenance_mode", False)):
+            return
     except Exception:
-        return False
+        return
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "detail": "Service is in maintenance mode",
+            "maintenance_mode": True,
+        },
+        headers={"Retry-After": "30", "X-Maintenance-Mode": "true"},
+    )
 
 
 def create_app(
@@ -411,23 +419,6 @@ def create_app(
         response.headers.setdefault("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
         return response
 
-    @app.middleware("http")
-    async def maintenance_mode_middleware(request: Request, call_next) -> Response:
-        # The admin console and health/config probes must stay reachable; the
-        # request path is public. Everything else under /v1/* is gated.
-        path = request.url.path
-        is_v1_non_bypass = path.startswith("/v1/") and path not in _MAINTENANCE_BYPASS_PATHS
-        if is_v1_non_bypass and await _maintenance_mode_enabled():
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "detail": "Service is in maintenance mode",
-                    "maintenance_mode": True,
-                },
-                headers={"Retry-After": "30", "X-Maintenance-Mode": "true"},
-            )
-        return await call_next(request)
-
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         req_id = getattr(request.state, "request_id", None) or request_id_ctx.get()
@@ -448,7 +439,10 @@ def create_app(
     if settings_override is not None:
         app.dependency_overrides[get_settings] = lambda: settings
 
-    app.include_router(v1_router)
+    app.include_router(
+        v1_router,
+        dependencies=[Depends(enforce_maintenance_mode)],
+    )
     app.include_router(admin_router)
     return app
 

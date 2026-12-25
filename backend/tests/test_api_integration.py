@@ -2143,8 +2143,8 @@ async def test_maintenance_mode_gates_v1_endpoints_but_not_config_or_health(test
     assert r_config.status_code == 200, r_config.text
     # Everything else under /v1/* must be gated
     assert r_plans.status_code == 503
-    assert r_plans.json()["maintenance_mode"] is True
-    assert "maintenance" in r_plans.json()["detail"].lower()
+    assert r_plans.json()["detail"]["maintenance_mode"] is True
+    assert "maintenance" in r_plans.json()["detail"]["detail"].lower()
     assert r_config_subject_email.status_code == 503
 
     # Flip maintenance off — the same endpoints must work again

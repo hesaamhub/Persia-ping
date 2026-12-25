@@ -288,6 +288,14 @@ if [[ ${DRY_RUN} -eq 0 ]]; then
       -tAc "select version_num from alembic_version;" 2>/dev/null | tr -d '[:space:]')"
   info "alembic_version = ${ALEMBIC_VERSION:-<empty>}"
   [[ -n "${ALEMBIC_VERSION}" ]] || die "could not read alembic_version after migrations"
+
+  # Schema preflight: the live schema must match the migration the backend was
+  # built from. If alembic applied fewer migrations than the checked-out code
+  # expects (e.g. a half-applied 0007), the rebuild would fail at runtime.
+  EXPECTED_VERSION="$(cd "${REPO_DIR}" && ls backend/alembic/versions/*.py | sort | tail -1 | sed -E 's/.*\/([0-9]+_[^.]+)\.py/\1/')"
+  if [[ -n "${EXPECTED_VERSION}" && "${ALEMBIC_VERSION}" != "${EXPECTED_VERSION}" ]]; then
+    die "alembic_version (${ALEMBIC_VERSION}) does not match the latest backend migration (${EXPECTED_VERSION}) — refusing to rebuild on a schema mismatch"
+  fi
   ok "migrations applied"
 fi
 

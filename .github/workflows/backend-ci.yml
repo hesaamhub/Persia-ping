@@ -117,37 +117,42 @@ jobs:
           from cryptography.fernet import Fernet
           from app.core.config import Settings
 
-          # Must reject missing/placeholder secrets in production
-          try:
-              Settings(APP_ENV="production").validate_startup_secrets()
-              raise SystemExit("FAIL: production started with empty secrets")
-          except RuntimeError as exc:
-              print("OK: empty production secrets rejected ->", exc)
-
-          # Must reject loopback-only TRUSTED_PROXY_CIDRS in production
-          try:
-              Settings(
+          def prod(**overrides):
+              base = dict(
                   APP_ENV="production",
                   JWT_SECRET_KEY=secrets.token_urlsafe(48),
                   ADMIN_JWT_SECRET_KEY=secrets.token_urlsafe(48),
                   HASH_PEPPER=secrets.token_urlsafe(32),
                   FIELD_ENCRYPTION_KEY=Fernet.generate_key().decode(),
-                  TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128",
-              ).validate_startup_secrets()
-              raise SystemExit("FAIL: production started with loopback-only TRUSTED_PROXY_CIDRS")
-          except RuntimeError as exc:
-              print("OK: loopback-only TRUSTED_PROXY_CIDRS rejected ->", exc)
+              )
+              base.update(overrides)
+              return Settings(**base)
 
-          # Must succeed when all required production secrets & proxy subnet are valid
-          Settings(
-              APP_ENV="production",
-              JWT_SECRET_KEY=secrets.token_urlsafe(48),
-              ADMIN_JWT_SECRET_KEY=secrets.token_urlsafe(48),
-              HASH_PEPPER=secrets.token_urlsafe(32),
-              FIELD_ENCRYPTION_KEY=Fernet.generate_key().decode(),
-              TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128,172.30.0.0/24",
-          ).validate_startup_secrets()
-          print("OK: valid production secrets and TRUSTED_PROXY_CIDRS accepted")
+          # Must reject missing/placeholder secrets in production
+          try:
+              prod(APP_ENV="production", JWT_SECRET_KEY="", ADMIN_JWT_SECRET_KEY="", HASH_PEPPER="", FIELD_ENCRYPTION_KEY="").validate_startup_secrets()
+              raise SystemExit("FAIL: production started with empty secrets")
+          except RuntimeError as exc:
+              print("OK: empty production secrets rejected ->", exc)
+
+          # Bridge deployment: loopback-only CIDRs must fail closed
+          try:
+              prod(DEPLOYMENT_NETWORK_MODE="bridge", TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128").validate_startup_secrets()
+              raise SystemExit("FAIL: bridge deployment started with loopback-only TRUSTED_PROXY_CIDRS")
+          except RuntimeError as exc:
+              print("OK: bridge deployment rejected loopback-only TRUSTED_PROXY_CIDRS ->", exc)
+
+          # Bridge deployment with the proxy subnet must be accepted
+          prod(DEPLOYMENT_NETWORK_MODE="bridge", TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128,172.30.0.0/24").validate_startup_secrets()
+          print("OK: bridge deployment with explicit proxy subnet accepted")
+
+          # Default host-network single-host profile: loopback-only CIDRs are correct
+          prod(DEPLOYMENT_NETWORK_MODE="host", TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128").validate_startup_secrets()
+          print("OK: host-network deployment with loopback-only CIDRs accepted")
+
+          # And the default mode must be host (matches deploy/docker-compose.yml)
+          assert Settings(APP_ENV="production").DEPLOYMENT_NETWORK_MODE == "host", "DEPLOYMENT_NETWORK_MODE default drifted"
+          print("OK: DEPLOYMENT_NETWORK_MODE defaults to host")
           PY
 
       - name: Audit runtime dependencies (pip-audit)
@@ -160,10 +165,11 @@ jobs:
         run: bash scripts/check-env-parity.sh
 
   deployment-config:
-    name: Deployment Compose Config Smoke Test
+    name: Deployment Smoke Tests (Compose & Nginx)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
       - name: Validate Docker Compose configuration
         shell: bash
         run: |
@@ -171,3 +177,29 @@ jobs:
           cp deploy/.env.example deploy/.env
           trap 'rm -f deploy/.env' EXIT
           docker compose --env-file deploy/.env.example -f deploy/docker-compose.yml config --quiet
+
+      - name: Validate nginx configuration (nginx -t)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "${TMP}"' EXIT
+
+          # Freshly generated self-signed certs: the committed deploy/certs is empty by
+          # design (secrets/certs must never live in the repo). nginx -t still needs the
+          # files at the exact paths the vhosts reference.
+          for prefix in api admin; do
+            openssl req -x509 -nodes -newkey rsa:2048 -days 1 \
+              -subj "/CN=${prefix}.localhost" \
+              -keyout "${TMP}/${prefix}.privkey.pem" \
+              -out "${TMP}/${prefix}.fullchain.pem"
+          done
+
+          # Mirror the docker-compose mounts exactly (read-only) and run nginx -t in the
+          # same image the stack ships with.
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v "${GITHUB_WORKSPACE}/deploy/nginx/conf.d:/etc/nginx/conf.d:ro" \
+            -v "${TMP}:/etc/nginx/certs:ro" \
+            -v "${GITHUB_WORKSPACE}/backend/admin_web:/usr/share/nginx/admin_web:ro" \
+            nginx:1.27-alpine nginx -t

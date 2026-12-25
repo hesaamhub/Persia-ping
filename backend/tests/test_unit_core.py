@@ -557,7 +557,7 @@ class TestClientIpAndStartupSecrets(unittest.TestCase):
         self.assertIn("TETRA98_WEBHOOK_SECRET", msg)
         self.assertIn("ADMIN_BOOTSTRAP_PASSWORD", msg)
 
-        # Loopback-only TRUSTED_PROXY_CIDRS in production must fail closed
+        # Loopback-only TRUSTED_PROXY_CIDRS under bridge networking must fail closed
         with self.assertRaises(RuntimeError) as ctx_proxy:
             Settings(
                 APP_ENV="production",
@@ -568,11 +568,12 @@ class TestClientIpAndStartupSecrets(unittest.TestCase):
                 TETRA98_API_KEY="live_key_123",
                 TETRA98_WEBHOOK_SECRET="whsec_" + secrets.token_urlsafe(32),
                 ADMIN_BOOTSTRAP_PASSWORD="UltraStrongAdminPass!2026",
+                DEPLOYMENT_NETWORK_MODE="bridge",
                 TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128",
             ).validate_startup_secrets()
         self.assertIn("TRUSTED_PROXY_CIDRS", str(ctx_proxy.exception))
 
-        # Strong distinct secrets + valid Fernet key + proxy CIDR must pass
+        # The default single-host host-network profile accepts loopback-only CIDRs
         Settings(
             APP_ENV="production",
             JWT_SECRET_KEY=secrets.token_urlsafe(48),
@@ -582,6 +583,21 @@ class TestClientIpAndStartupSecrets(unittest.TestCase):
             TETRA98_API_KEY="live_key_123",
             TETRA98_WEBHOOK_SECRET="whsec_" + secrets.token_urlsafe(32),
             ADMIN_BOOTSTRAP_PASSWORD="UltraStrongAdminPass!2026",
+            DEPLOYMENT_NETWORK_MODE="host",
+            TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128",
+        ).validate_startup_secrets()
+
+        # Strong distinct secrets + valid Fernet key + explicit proxy subnet must pass
+        Settings(
+            APP_ENV="production",
+            JWT_SECRET_KEY=secrets.token_urlsafe(48),
+            ADMIN_JWT_SECRET_KEY=secrets.token_urlsafe(48),
+            HASH_PEPPER=secrets.token_urlsafe(32),
+            FIELD_ENCRYPTION_KEY=Fernet.generate_key().decode(),
+            TETRA98_API_KEY="live_key_123",
+            TETRA98_WEBHOOK_SECRET="whsec_" + secrets.token_urlsafe(32),
+            ADMIN_BOOTSTRAP_PASSWORD="UltraStrongAdminPass!2026",
+            DEPLOYMENT_NETWORK_MODE="bridge",
             TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128,172.30.0.0/24",
         ).validate_startup_secrets()
 
@@ -820,3 +836,45 @@ class TestGoogleCertsCacheFallback(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+class TestOrderReconcileLifecycle(unittest.TestCase):
+    """The bounded reconciliation budget: reschedule on failure, terminate at the cap."""
+
+    def _make_order(self, attempts: int = 0):
+        from app.main import _RECONCILE_MAX_ATTEMPTS
+        from app.models import Order
+        from datetime import timezone
+
+        order = Order(
+            id="order-1",
+            order_code="pp_test_1",
+            user_id="user-1",
+            plan_id="plan-1",
+            amount_toman=1000,
+            amount_rial=10000,
+            reconcile_attempts=attempts,
+            reconcile_next_at=None,
+            reconcile_terminal=False,
+        )
+        return order
+
+    def test_failure_reschedules_with_backoff(self) -> None:
+        from app.main import _schedule_or_terminate_reconcile
+
+        order = self._make_order(attempts=1)
+        terminal = _schedule_or_terminate_reconcile(order)
+        self.assertFalse(terminal)
+        self.assertEqual(order.reconcile_attempts, 2)
+        self.assertFalse(order.reconcile_terminal)
+        self.assertIsNotNone(order.reconcile_next_at)
+
+    def test_max_attempts_mark_terminal_and_stop(self) -> None:
+        from app.main import _RECONCILE_MAX_ATTEMPTS, _schedule_or_terminate_reconcile
+
+        order = self._make_order(attempts=_RECONCILE_MAX_ATTEMPTS - 1)
+        terminal = _schedule_or_terminate_reconcile(order)
+        self.assertTrue(terminal)
+        self.assertEqual(order.reconcile_attempts, _RECONCILE_MAX_ATTEMPTS)
+        self.assertTrue(order.reconcile_terminal)
+        self.assertIsNone(order.reconcile_next_at)

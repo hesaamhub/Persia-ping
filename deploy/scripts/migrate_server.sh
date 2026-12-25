@@ -226,10 +226,18 @@ fi
 step "3/5  Start databases and restore data"
 
 run docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" up -d postgres redis
+
+# Load deployment-specific database identity early; the verify step later
+# re-sources these, but the restore loop also needs them.
+# shellcheck source=deploy/scripts/_env_gpg.sh
+source "${SCRIPT_DIR}/_env_gpg.sh"
+env_load_file "${ENV_FILE}"
+POSTGRES_USER="${POSTGRES_USER:-persiaping}"
+
 if [[ ${DRY_RUN} -eq 0 ]]; then
   for _ in $(seq 1 30); do
     if docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" \
-        exec -T postgres pg_isready -U persiaping >/dev/null 2>&1; then break; fi
+        exec -T postgres pg_isready -U "${POSTGRES_USER}" >/dev/null 2>&1; then break; fi
     sleep 2
   done
   ok "postgres is accepting connections"
@@ -316,6 +324,21 @@ if [[ -n "${API_DOMAIN:-}" ]]; then
     000) warn "TLS/connection failed — check deploy/certs and DNS" ;;
     *) warn "unexpected status ${CODE} — check nginx logs" ;;
   esac
+fi
+
+# The admin console is the last mile of the migrate path: it serves the static
+# admin SPA over HTTPS. Pre-DNS this check necessarily warns only; after the
+# DNS switch it must return 200/3xx.
+if [[ -n "${ADMIN_DOMAIN:-}" ]]; then
+  CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://${ADMIN_DOMAIN}/" 2>/dev/null || echo "000")"
+  info "https://${ADMIN_DOMAIN}/ -> ${CODE}"
+  case "${CODE}" in
+    200|301|302) ok "admin console reachable over HTTPS" ;;
+    000) warn "TLS/connection failed — check deploy/certs and DNS" ;;
+    *) warn "unexpected status ${CODE} — check nginx logs" ;;
+  esac
+else
+  warn "ADMIN_DOMAIN is not set; skipping admin console check"
 fi
 
 step "5b/5  Certificate inventory"

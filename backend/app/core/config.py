@@ -69,6 +69,12 @@ class Settings(BaseSettings):
     # API host. Empty -> fall back to https://{API_DOMAIN}.
     PAYMENT_BASE_URL: str = ""
     TRUSTED_PROXY_CIDRS: str = "127.0.0.1/32,::1/128"
+    # How nginx and the backend are deployed. The default single-host Compose
+    # profile uses `network_mode: host` (nginx on the same host, backend bound to
+    # 127.0.0.1), where a loopback-only trusted-proxy set is correct. Set
+    # "bridge" for Docker bridge networking, where the reverse proxy lives on a
+    # separate container/subnet and TRUSTED_PROXY_CIDRS must include that subnet.
+    DEPLOYMENT_NETWORK_MODE: str = "host"
     SHOW_NO_LOGS_CLAIM: bool = True
     SUPPORT_HANDLE: str = "@Echclub_Admin"
     SUPPORT_TELEGRAM_URL: str = "https://t.me/Echclub_Admin"
@@ -201,11 +207,12 @@ class Settings(BaseSettings):
         if bootstrap_pw and _is_weak_secret(bootstrap_pw, min_length=12):
             errors.append("ADMIN_BOOTSTRAP_PASSWORD must be >= 12 chars and not a placeholder/weak password")
 
-        if self.has_only_loopback_trusted_proxies:
+        if self.has_only_loopback_trusted_proxies and not self.use_host_network_deployment:
             errors.append(
                 "TRUSTED_PROXY_CIDRS only contains loopback addresses; behind nginx/Docker every user would "
                 "share one peer IP and exhaust IP rate limits globally. Add your reverse proxy subnet "
-                "(e.g. 127.0.0.1/32,::1/128,172.30.0.0/24)."
+                "(e.g. 127.0.0.1/32,::1/128,172.30.0.0/24). Set DEPLOYMENT_NETWORK_MODE=host for the default "
+                "single-host deployment, where loopback proxies are correct."
             )
 
         if errors:
@@ -229,6 +236,16 @@ class Settings(BaseSettings):
             except ValueError:
                 continue
         return networks
+
+    @property
+    def use_host_network_deployment(self) -> bool:
+        return (self.DEPLOYMENT_NETWORK_MODE or "host").strip().lower() in {
+            "host",
+            "host-network",
+            "host_network",
+            "single-host",
+            "single_host",
+        }
 
     @property
     def has_only_loopback_trusted_proxies(self) -> bool:

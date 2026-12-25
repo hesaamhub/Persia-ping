@@ -192,6 +192,13 @@ class Order(Base):
     paid_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
+    # Reconciliation lifecycle. Pending/expired orders are re-checked against the
+    # gateway; after `reconcile_attempts` failures with no valid settlement the
+    # order is marked terminal and is never scanned again, preventing unbounded
+    # gateway traffic from stale orders.
+    reconcile_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default="0")
+    reconcile_next_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
+    reconcile_terminal: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default="false")
 
 
 class Payment(Base):

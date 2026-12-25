@@ -271,6 +271,18 @@ class SettingsScreen extends StatelessWidget {
                               tone: SquircleTone.emerald,
                               title: s.killSwitch,
                               subtitle: s.killSwitchSub,
+                              trailing: LiquidSwitch(
+                                value: c.killSwitch,
+                                onChanged: c.setKillSwitch,
+                              ),
+                            ),
+                            Divider(height: 1, color: dividerColor),
+                            _SettingsRow(
+                              key: const Key('settings_killswitch_guide_btn'),
+                              icon: Icons.help_outline_rounded,
+                              tone: SquircleTone.slate,
+                              title: s.killSwitchGuideRow,
+                              subtitle: s.killSwitchGuideRowSub,
                               trailing: Icon(
                                 c.isPersian
                                     ? Icons.chevron_left_rounded
@@ -282,7 +294,19 @@ class SettingsScreen extends StatelessWidget {
                                 context: context,
                                 isPersian: c.isPersian,
                                 builder: (_) =>
-                                    KillSwitchGuideSheet(controller: c),
+                                    KillSwitchGuideSheet(isPersian: c.isPersian),
+                              ),
+                            ),
+                            Divider(height: 1, color: dividerColor),
+                            _SettingsRow(
+                              key: const Key('settings_auto_reconnect_row'),
+                              icon: Icons.autorenew_rounded,
+                              tone: SquircleTone.emerald,
+                              title: s.autoReconnect,
+                              subtitle: s.autoReconnectSub,
+                              trailing: LiquidSwitch(
+                                value: c.autoReconnect,
+                                onChanged: c.setAutoReconnect,
                               ),
                             ),
                             Divider(height: 1, color: dividerColor),

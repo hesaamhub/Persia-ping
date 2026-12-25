@@ -231,124 +231,91 @@ class PrivacyLegalSheet extends StatelessWidget {
 }
 
 /// 3-step Android OS Always-on VPN / Kill Switch guide sheet.
+///
+/// This is the guide for OS-level Always-on/Block controls — the in-app
+/// Kill Switch toggle only applies at the engine level (strict_route), which
+/// is why this sheet exists as a separate surface rather than co-located with
+/// the switch.
 class KillSwitchGuideSheet extends StatelessWidget {
-  final AppController controller;
+  final bool isPersian;
 
-  const KillSwitchGuideSheet({super.key, required this.controller});
+  const KillSwitchGuideSheet({super.key, required this.isPersian});
 
   @override
   Widget build(BuildContext context) {
-    final s = AppStrings(controller.isPersian);
+    final s = AppStrings(isPersian);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final muted = isDark ? PersiaColors.mutedDark : PersiaColors.mutedLight;
 
     return _SheetChrome(
       key: const Key('kill_switch_guide_sheet'),
-      child: AnimatedBuilder(
-        animation: controller,
-        builder: (context, _) => SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const SquircleIconWell(
-                    icon: Icons.lock_rounded,
-                    tone: SquircleTone.emerald,
-                    size: 40,
-                    iconSize: 20,
-                    radius: 12,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const SquircleIconWell(
+                  icon: Icons.lock_rounded,
+                  tone: SquircleTone.emerald,
+                  size: 40,
+                  iconSize: 20,
+                  radius: 12,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    s.killSwitchGuideTitle,
+                    style: Theme.of(context)
+                        .textTheme
+                        .titleLarge
+                        ?.copyWith(fontWeight: FontWeight.w800),
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      s.killSwitchGuideTitle,
-                      style: Theme.of(context)
-                          .textTheme
-                          .titleLarge
-                          ?.copyWith(fontWeight: FontWeight.w800),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              LiquidGlassCard(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                borderRadius: 20,
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Text(
+              s.killSwitchGuideBody,
+              style: TextStyle(fontSize: 12.5, color: muted, height: 1.5),
+            ),
+            const SizedBox(height: 12),
+            for (final step in [
+              s.killSwitchStep1,
+              s.killSwitchStep2,
+              s.killSwitchStep3,
+            ])
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
                 child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            s.killSwitch,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                              fontSize: 13.5,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            s.killSwitchSub,
-                            style: TextStyle(fontSize: 11.5, color: muted),
-                          ),
-                        ],
-                      ),
+                    const Icon(
+                      Icons.check_circle_rounded,
+                      size: 18,
+                      color: PersiaColors.mintSuccess,
                     ),
-                    const SizedBox(width: 12),
-                    LiquidSwitch(
-                      value: controller.killSwitch,
-                      onChanged: controller.setKillSwitch,
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        step,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          height: 1.45,
+                        ),
+                      ),
                     ),
                   ],
                 ),
               ),
-              const SizedBox(height: 14),
-              Text(
-                s.killSwitchGuideBody,
-                style: TextStyle(fontSize: 12.5, color: muted, height: 1.5),
-              ),
-              const SizedBox(height: 12),
-              for (final step in [
-                s.killSwitchStep1,
-                s.killSwitchStep2,
-                s.killSwitchStep3,
-              ]) ...[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Icon(
-                        Icons.check_circle_rounded,
-                        size: 18,
-                        color: PersiaColors.mintSuccess,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          step,
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            height: 1.45,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-              const SizedBox(height: 10),
-              PrimaryPillButton(
-                label: s.closeBtn,
-                onPressed: () => Navigator.of(context).pop(),
-              ),
-            ],
-          ),
+            const SizedBox(height: 10),
+            PrimaryPillButton(
+              label: s.closeBtn,
+              onPressed: () => Navigator.of(context).pop(),
+            ),
+          ],
         ),
       ),
     );

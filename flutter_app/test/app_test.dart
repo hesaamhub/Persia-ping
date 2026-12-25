@@ -13,6 +13,7 @@ import 'package:persia_ping/data/native_bridge.dart';
 import 'package:persia_ping/data/singbox_config_builder.dart';
 import 'package:persia_ping/main.dart';
 import 'package:persia_ping/state/app_controller.dart';
+import 'package:persia_ping/state/reconnect_policy.dart';
 import 'package:persia_ping/ui/screens/about_licenses_screen.dart';
 import 'package:persia_ping/ui/screens/account_screen.dart';
 import 'package:persia_ping/ui/screens/devices_screen.dart';
@@ -36,6 +37,8 @@ class _FakeStorage extends AuthStorage {
   String _goal = 'social';
   String _network = 'mci';
   bool _pauseNotifications = false;
+  bool _autoReconnect = true;
+  bool _killSwitch = true;
   String? _pendingOrderId;
   String? _pendingClientOrderId;
   final String _deviceId = 'test-device-001';
@@ -86,6 +89,16 @@ class _FakeStorage extends AuthStorage {
   @override
   Future<void> savePauseNotifications(bool pause) async =>
       _pauseNotifications = pause;
+  @override
+  Future<bool> readAutoReconnect() async => _autoReconnect;
+  @override
+  Future<void> saveAutoReconnect(bool enabled) async =>
+      _autoReconnect = enabled;
+  @override
+  Future<bool> readKillSwitch() async => _killSwitch;
+  @override
+  Future<void> saveKillSwitch(bool enabled) async =>
+      _killSwitch = enabled;
   @override
   Future<String> getOrCreateClientOrderId(String planId) async =>
       _pendingClientOrderId ??= 'client-$planId-001';
@@ -2051,7 +2064,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const Key('settings_killswitch_btn')));
+    await tester.tap(find.byKey(const Key('settings_killswitch_guide_btn')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('kill_switch_guide_sheet')), findsOneWidget);
 
@@ -2063,6 +2076,66 @@ void main() {
     await tester.tap(privacyBtn);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('privacy_legal_sheet')), findsOneWidget);
+  });
+
+  testWidgets('SettingsScreen Auto-Reconnect row toggles and persists the preference',
+      (tester) async {
+    final storage = _FakeStorage();
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SettingsScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(controller.autoReconnect, isTrue);
+
+    await _ensureVisibleInList(tester, find.byKey(const Key('settings_auto_reconnect_row')));
+    final row = find.byKey(const Key('settings_auto_reconnect_row'));
+    final switchFinder = find.descendant(
+      of: row,
+      matching: find.byType(LiquidSwitch),
+    );
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+
+    expect(controller.autoReconnect, isFalse);
+    expect(await storage.readAutoReconnect(), isFalse);
+  });
+
+  testWidgets('SettingsScreen Kill Switch row toggles and persists the preference',
+      (tester) async {
+    final storage = _FakeStorage();
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SettingsScreen(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(controller.killSwitch, isTrue);
+
+    await _ensureVisibleInList(tester, find.byKey(const Key('settings_killswitch_btn')));
+    final row = find.byKey(const Key('settings_killswitch_btn'));
+    final switchFinder = find.descendant(
+      of: row,
+      matching: find.byType(LiquidSwitch),
+    );
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+
+    expect(controller.killSwitch, isFalse);
+    expect(await storage.readKillSwitch(), isFalse);
   });
 
   testWidgets('WorldMapCanvas pauses repeating pulse and settles cleanly under reduced motion',
@@ -2085,6 +2158,115 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('world_map_canvas')), findsOneWidget);
   });
+
+  // ── Auto-reconnect (PDF #16) ──────────────────────────────────────────────
+
+  test('ReconnectPolicy back-off sequence and exhaustion', () {
+    expect(ReconnectPolicy.delayForAttempt(0), const Duration(seconds: 2));
+    expect(ReconnectPolicy.delayForAttempt(1), const Duration(seconds: 4));
+    expect(ReconnectPolicy.delayForAttempt(2), const Duration(seconds: 8));
+    expect(ReconnectPolicy.delayForAttempt(3), const Duration(seconds: 16));
+    expect(ReconnectPolicy.delayForAttempt(4), isNull);
+    expect(ReconnectPolicy.delayForAttempt(-1), isNull);
+    expect(ReconnectPolicy.maxAttempts, 4);
+  });
+
+  test('ReconnectMachine is bounded and resets cleanly', () {
+    final machine = ReconnectMachine();
+    expect(machine.nextDelay, const Duration(seconds: 2));
+    machine.fire();
+    machine.fire();
+    machine.fire();
+    expect(machine.isExhausted, isFalse);
+    expect(machine.nextDelay, const Duration(seconds: 16));
+    machine.fire();
+    expect(machine.isExhausted, isTrue);
+    expect(machine.nextDelay, isNull);
+    machine.reset();
+    expect(machine.isExhausted, isFalse);
+    expect(machine.nextDelay, const Duration(seconds: 2));
+  });
+
+  test('AppController persists autoReconnect and killSwitch preferences', () async {
+    final storage = _FakeStorage();
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+
+    expect(await storage.readAutoReconnect(), isTrue);
+    expect(await storage.readKillSwitch(), isTrue);
+
+    await controller.setAutoReconnect(false);
+    expect(await storage.readAutoReconnect(), isFalse);
+    await controller.setKillSwitch(false);
+    expect(await storage.readKillSwitch(), isFalse);
+    await controller.setKillSwitch(true);
+    expect(await storage.readKillSwitch(), isTrue);
+  });
+
+  test('AppController bootstrap restores saved autoReconnect and killSwitch', () async {
+    final storage = _FakeStorage();
+    await storage.saveAutoReconnect(false);
+    await storage.saveKillSwitch(false);
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+    await controller.bootstrap();
+    expect(controller.autoReconnect, isFalse);
+    expect(controller.killSwitch, isFalse);
+  });
+
+  test('AppController schedules a bounded auto-reconnect after an unexpected tunnel drop', () async {
+    final fakeNative = _FakeNativeBridge();
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: fakeNative,
+    );
+    controller.selectServer(_vlessNode());
+
+    // Simulate an established tunnel getting an unexpected "error" event.
+    controller.vpnPhase = VpnConnectionPhase.connected;
+    controller.handleNativeVpnEventForTest(const VpnConnectResult(
+      connected: false,
+      state: 'error',
+      errorMessage: 'tunnel dropped',
+    ));
+
+    expect(controller.autoReconnect, isTrue);
+    expect(controller.isReconnecting, isTrue);
+    await Future<void>.delayed(const Duration(seconds: 2));
+    // The retry timer should have fired (in-flight toggle starts connecting).
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(fakeNative.connectCalls, greaterThanOrEqualTo(1));
+    // Clean up the in-flight attempt so the test exits deterministically.
+    await controller.toggleVpnConnection();
+  });
+
+  test('AppController does not auto-reconnect when the drop was user-driven', () async {
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(),
+    );
+    controller.selectServer(_vlessNode());
+
+    // _cancelRequested is set when the user cancels, which must suppress reconnect.
+    controller.vpnPhase = VpnConnectionPhase.connected;
+    controller.setCancelRequestedForTest(true);
+    controller.handleNativeVpnEventForTest(const VpnConnectResult(
+      connected: false,
+      state: 'error',
+      errorMessage: 'tunnel dropped',
+    ));
+
+    expect(controller.isReconnecting, isFalse);
+    controller.setCancelRequestedForTest(false);
+  });
 }
 
 /// In-memory AuthStorage: exercises the real getOrCreateDeviceId logic without
@@ -2102,3 +2284,4 @@ class _RealAuthStorageForTest extends AuthStorage {
   @override
   Future<void> writeSecure(String key, String value) async => _memory[key] = value;
 }
+

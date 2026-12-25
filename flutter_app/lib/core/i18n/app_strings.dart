@@ -253,17 +253,23 @@ class AppStrings {
       fa ? 'اعلان‌ها و پشتیبانی' : 'Notifications & Support';
   String get autoReconnect => fa ? 'اتصال مجدد خودکار' : 'Auto-Reconnect';
   String get autoReconnectSub => fa
-      ? 'اتصال سریع به آخرین مسیر امن هنگام تغییر شبکه'
-      : 'Automatically restores secure tunnel on network switch';
+      ? 'شروع مجدد خودکار تونل با تلاش‌های محدود و فاصله‌ زمانی پس از قطع ناگهانی'
+      : 'Re-establishes the tunnel automatically, within bounded back-off attempts, after a sudden drop';
+  String get autoReconnectStatusPending => fa
+      ? 'تلاش اتصال مجدد…'
+      : 'Reconnecting…';
+  String get reconnectingCta => fa ? 'اتصال فوری' : 'Connect now';
   String get killSwitch => fa ? 'قطع اضطراری (Kill Switch)' : 'Kill Switch';
   String get killSwitchSub => fa
-      ? 'جلوگیری از نشت ترافیک هنگام قطع ناگهانی VPN'
-      : 'Blocks unencrypted traffic if VPN drops';
+      ? 'مسدود کردن مسیرهای خارج از تونل توسط موتور (strict_route) — برای کلید سیستم‌عامل، Always-on VPN را فعال کنید'
+      : 'Blocks non-tunnel outbound via the engine (strict_route) — enable OS Always-on VPN for system-wide lockdown';
+  String get killSwitchGuideRow => fa ? 'راهنمای Always-on VPN سیستم‌عامل' : 'Android Always-on VPN guide';
+  String get killSwitchGuideRowSub => fa ? 'این کلید در تنظیمات سیستم‌عامل — نه برنامه — اعمال می‌شود' : 'OS-level setting — not applied by the app';
   String get killSwitchGuideTitle =>
       fa ? 'راهنمای Kill Switch اندروید' : 'Android Kill Switch Guide';
   String get killSwitchGuideBody => fa
-      ? 'برای مسدودسازی کامل ترافیک بدون VPN در سطح سیستم‌عامل اندروید، مراحل زیر را انجام دهید:'
-      : 'To block all non-VPN traffic at the Android OS level, follow these 3 steps:';
+      ? 'این راهنما مربوط به کلید سیستم‌عامل اندروید است. کلید Kill Switch برنامه (strict_route) فقط برای ترافیک خود موتور اعمال می‌شود و هرگز در سطح سیستم‌عامل فعال نیست. برای مسدودسازی کامل ترافیک بدون VPN در سطح سیستم‌عامل، مراحل زیر را انجام دهید:'
+      : 'This guide is for the Android OS-level lockdown. The in-app Kill Switch toggle only applies at the engine level (strict_route) — it is not an OS-level Always-on VPN. For full, system-wide non-VPN traffic blocking, follow these 3 steps:';
   String get killSwitchStep1 => fa
       ? '۱. به Settings > Network & Internet > VPN در گوشی خود بروید.'
       : '1. Open Settings > Network & Internet > VPN on your device.';
@@ -271,8 +277,8 @@ class AppStrings {
       ? '۲. روی آیکون چرخ‌دنده کنار Persia Ping بزنید.'
       : '2. Tap the gear icon next to Persia Ping.';
   String get killSwitchStep3 => fa
-      ? '۳. گزینه‌های Always-on VPN و Block connections without VPN را فعال کنید.'
-      : '3. Enable Always-on VPN and Block connections without VPN.';
+      ? '۳. گزینه‌های Always-on VPN و Block connections without VPN را فعال کنید. این کلید فقط هنگامی فعال می‌شود که VPN در حال استفاده باشد؛ بنابراین بعد از روشن شدن تونل، این دو گزینه را روشن کنید.'
+      : '3. Enable Always-on VPN and Block connections without VPN. These OS controls only guard traffic while the VPN is active, so enable both after the tunnel is up.';
   String get pauseNotifications => fa ? 'توقف اعلان‌ها' : 'Pause notifications';
   String get pauseNotificationsSub => fa
       ? 'مخفی‌سازی هشدارهای مصرف و تغییر وضعیت'

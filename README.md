@@ -39,7 +39,8 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   ├── lib/
   │   ├── core/                      # AppEnv, RTL Persian/English AppStrings, PersiaTheme
   │   ├── data/                      # ApiClient (serialized 401 refresh), NativeBridge, Models, SingboxConfigBuilder
-  │   ├── state/app_controller.dart  # Auth, device bind, maintenance/force-update gates
+  │   ├── state/app_controller.dart  # Auth, device bind, maintenance/force-update gates, bounded auto-reconnect (PDF #16)
+  │   ├── state/reconnect_policy.dart # Pure back-off policy (2s/4s/8s/16s, max 4 attempts) + lifecycle machine
   │   └── ui/                        # Onboarding, Login, Home, Locations, Account, Settings
   └── test/app_test.dart             # Unit & widget test suite
 /deploy

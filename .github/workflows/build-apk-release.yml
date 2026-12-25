@@ -54,7 +54,7 @@ jobs:
 
       - name: Restore cached libbox.aar
         id: libbox-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: flutter_app/android/app/libs/libbox.aar
           key: libbox-${{ env.SINGBOX_VERSION }}

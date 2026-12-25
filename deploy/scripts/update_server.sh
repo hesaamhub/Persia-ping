@@ -5,7 +5,9 @@
 # Updates an ALREADY DEPLOYED host: backup -> git pull -> env guard ->
 # render domains -> migrate -> rebuild backend+nginx -> health checks.
 # Any failure after the code switch triggers an automatic rollback of the
-# git checkout and the backend/nginx containers.
+# git checkout and the backend/nginx containers — plus, interactively, of the
+# database itself (never silently: --no-db-restore disables it; unattended runs
+# keep the migrated database and print the manual restore command).
 #
 # Usage:
 #   ./deploy/scripts/update_server.sh --dry-run     # print the plan, change nothing
@@ -16,6 +18,8 @@
 #   --env-file PATH      deploy/.env to use (default: <repo>/deploy/.env)
 #   --skip-backup        do not take a database backup (NOT recommended)
 #   --no-rollback        keep the new code if a health check fails
+#   --no-db-restore      do NOT restore the database from the backup on rollback
+#                         (default: prompt interactively to restore the DB too)
 #   --branch NAME        branch to deploy from (default: the checked-out one)
 # ==============================================================================
 set -euo pipefail
@@ -30,6 +34,7 @@ DRY_RUN=0
 ASSUME_YES=0
 SKIP_BACKUP=0
 NO_ROLLBACK=0
+NO_DB_RESTORE=0
 
 ENV_BACKUP=""
 DB_BACKUP=""
@@ -78,6 +83,7 @@ while [[ $# -gt 0 ]]; do
     --yes|-y) ASSUME_YES=1; shift ;;
     --skip-backup) SKIP_BACKUP=1; shift ;;
     --no-rollback) NO_ROLLBACK=1; shift ;;
+    --no-db-restore) NO_DB_RESTORE=1; shift ;;
     --branch)
       [[ $# -ge 2 ]] || die "--branch requires a name"
       TARGET_BRANCH="$2"; shift 2 ;;
@@ -110,9 +116,39 @@ rollback() {
     up -d --build backend nginx >/dev/null 2>&1 \
     && ok "previous version is serving again" \
     || warn "container rebuild failed — check: docker compose ps && docker compose logs backend"
-  if [[ -n "${DB_BACKUP}" ]]; then
-    warn "the database was migrated; to revert data too:"
-    info "./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+  # The database may have been migrated by this update. Roll back it too, so the
+  # system is coherent (code + DB back to the last known-good state) — but only
+  # when the operator actually agrees. Restoring drops the current schema and
+  # replays the backup taken before the update, so it must never happen silently.
+  if [[ -z "${DB_BACKUP}" ]]; then
+    warn "no database backup was recorded; the database cannot be rolled back automatically"
+  elif [[ ${DRY_RUN} -eq 1 ]]; then
+    info "would restore the database from ${DB_BACKUP} (dropped schema + replayed backup)"
+  elif [[ ${NO_DB_RESTORE} -eq 1 ]]; then
+    warn "--no-db-restore given: keeping the migrated database"
+    info "to restore it manually: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+  elif [[ ${ASSUME_YES} -eq 1 ]] || ! [[ -t 0 ]]; then
+    # Interactive confirmation is impossible in unattended / piped runs, so do
+    # NOT restore silently — the default there is keep the migrated database.
+    warn "interactive confirmation unavailable (unattended or non-tty stdin) — NOT restoring the database automatically"
+    info "to restore it manually: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+  else
+    printf '    Restore the database from %s?\n' "${DB_BACKUP}"
+    printf '    This DROPS the public schema and replays the backup — every change written since the backup is lost.\n'
+    local reply=""
+    read -r -p "    Continue? [y/N] " reply || reply=""  # EOF/Ctrl-D -> leave empty -> safe default
+    if [[ "${reply}" == "y" || "${reply}" == "Y" ]]; then
+      warn "restoring the database from backup (this drops the current schema)..."
+      if "${SCRIPT_DIR}/restore_db.sh" --force "${DB_BACKUP}"; then
+        ok "database restored to the pre-update state"
+      else
+        warn "database restore FAILED — code is rolled back but the database stays on the NEW schema"
+        info "investigate manually: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+      fi
+    else
+      warn "database NOT restored — it stays on the schema the update applied"
+      info "to restore it manually: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+    fi
   fi
   exit 1
 }

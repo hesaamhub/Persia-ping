@@ -27,7 +27,7 @@ Verify passphrase validity, GPG decryption, and gzip integrity without touching 
 
 ```bash
 source deploy/.env
-./deploy/scripts/restore_db.sh --dry-run /backups/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
+./deploy/scripts/restore_db.sh --dry-run deploy/backups/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
 ```
 
 Run a dry-run check automatically after every scheduled backup and perform a full staging restore drill at least once per month.
@@ -44,7 +44,7 @@ Run a dry-run check automatically after every scheduled backup and perform a ful
    ```
 3. **Run the encrypted restore script** (`--force` is required when replacing an existing non-empty database):
    ```bash
-   ./scripts/restore_db.sh --force /backups/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
+   ./scripts/restore_db.sh --force backups/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
    ```
 4. **Confirm Alembic schema revision and apply any newer migrations:**
    ```bash

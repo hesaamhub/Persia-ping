@@ -60,31 +60,25 @@ docker compose --profile certbot run --rm certbot certonly \
 
 ## 3. Sync Issued Certificates into `deploy/certs/` and Reload Nginx
 
-Nginx mounts `certbot_conf:/etc/letsencrypt:ro` and `./certs:/etc/nginx/certs:ro`. Copy the issued live chain/key pairs into `deploy/certs/` with restrictive permissions, validate the Nginx config, and reload cleanly without dropping active connections:
+Nginx mounts `certbot_conf:/etc/letsencrypt:ro` and `./certs:/etc/nginx/certs:ro`. Copy the issued live chain/key pairs into `deploy/certs/` with restrictive permissions, validate the Nginx config, and reload cleanly without dropping active connections. The canonical implementation of these steps is:
 
 ```bash
 cd deploy
-source .env
+./scripts/sync-certs-and-reload.sh --dry-run   # preview
+./scripts/sync-certs-and-reload.sh             # sync + nginx -t + reload
+```
 
-docker compose --profile certbot run --rm --entrypoint sh certbot -c "
-  cat /etc/letsencrypt/live/${API_DOMAIN}/fullchain.pem
-" > certs/api.fullchain.pem
-docker compose --profile certbot run --rm --entrypoint sh certbot -c "
-  cat /etc/letsencrypt/live/${API_DOMAIN}/privkey.pem
-" > certs/api.privkey.pem
+The script (`deploy/scripts/sync-certs-and-reload.sh`) reads `API_DOMAIN` / `ADMIN_DOMAIN` from `deploy/.env`, cats `/etc/letsencrypt/live/<domain>/{fullchain,privkey}.pem` out of the certbot container, chmods private keys `600` and fullchains `644`, runs `nginx -t` **before** reloading (a broken config is never used to reload nginx), then reloads via `nginx -s reload`. Reproduction steps for the same flow (for manual recovery):
 
-docker compose --profile certbot run --rm --entrypoint sh certbot -c "
-  cat /etc/letsencrypt/live/${ADMIN_DOMAIN}/fullchain.pem
-" > certs/admin.fullchain.pem
-docker compose --profile certbot run --rm --entrypoint sh certbot -c "
-  cat /etc/letsencrypt/live/${ADMIN_DOMAIN}/privkey.pem
-" > certs/admin.privkey.pem
-
+```bash
+docker compose --profile certbot run --rm --entrypoint sh certbot -c \
+  "cat /etc/letsencrypt/live/${API_DOMAIN}/fullchain.pem" > certs/api.fullchain.pem
+docker compose --profile certbot run --rm --entrypoint sh certbot -c \
+  "cat /etc/letsencrypt/live/${API_DOMAIN}/privkey.pem" > certs/api.privkey.pem
+# (same for admin with ${ADMIN_DOMAIN} -> certs/admin.*.pem)
 chmod 600 certs/api.privkey.pem certs/admin.privkey.pem
 chmod 644 certs/api.fullchain.pem certs/admin.fullchain.pem
-
-docker compose exec nginx nginx -t
-docker compose exec nginx nginx -s reload
+docker compose exec nginx nginx -t && docker compose exec nginx nginx -s reload
 ```
 
 ---
@@ -96,6 +90,8 @@ Run renewal twice daily (Let's Encrypt certificates renew automatically when few
 ```cron
 17 3,15 * * * root cd /opt/persia-ping/deploy && docker compose --profile certbot run --rm certbot renew --webroot -w /var/www/certbot --quiet && /opt/persia-ping/deploy/scripts/sync-certs-and-reload.sh
 ```
+
+Note the cron pipes the renewal result into the real script (not an inline copy of the commands), so validation and the reload happen under the same logic every time.
 
 After every renewal, verify TLS chains from an external machine:
 

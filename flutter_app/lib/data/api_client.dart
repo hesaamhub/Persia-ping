@@ -680,6 +680,7 @@ class ApiClient {
       'POST',
       '/v1/orders',
       accessToken: accessToken,
+      extraHeaders: {'Idempotency-Key': clientOrderId},
       body: {
         'plan_id': planId,
         'client_order_id': clientOrderId,

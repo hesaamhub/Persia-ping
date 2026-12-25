@@ -34,6 +34,21 @@ class PersiaVpnServiceContractTest {
     }
 
     @Test
+    fun currentSnapshotCarriesEventAndTimestamp() {
+        // Snapshot and live events share the payload schema, so the listener can
+        // distinguish the two: "snapshot" on the initial listen, "state_changed"
+        // on a live transition. The timestamp must be a wall-clock ms value close
+        // to the test's own clock (within a few minutes) so listeners can order events.
+        val snapshot = PersiaVpnService.currentSnapshot()
+        assertEquals("snapshot", snapshot["event"])
+        val timestampMs = snapshot["timestampMs"] as? Long
+        assertNotNull("timestampMs must be present in the snapshot", timestampMs)
+        val now = System.currentTimeMillis()
+        val drift = kotlin.math.abs((now - timestampMs!!))
+        assertTrue("timestampMs must be within 5 minutes of now (drift=${drift}ms)", drift < 5 * 60 * 1000)
+    }
+
+    @Test
     fun getCoreVersionNeverThrowsAndReturnsAString() {
         // The native libbox core is reachable only on a device with the AAR bundled;
         // either way the getter must return a string and never throw.

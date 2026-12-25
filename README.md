@@ -119,7 +119,7 @@ The adapter uses Guard's subscription/service API and `/api/subscriptions/{usern
 
 ## Android Build & Release
 
-Android pinning uses a **single build-time source of truth**: Gradle reads `API_DOMAIN` and `SPKI_PINS` (minimum 2 CA SPKI SHA-256 hashes), injects them into `BuildConfig` for OkHttp (`MainActivity.kt`), and generates `network_security_config.xml` for release builds. Debug builds keep pinning disabled for local inspection.
+Android pinning uses a **single build-time source of truth**: Gradle reads `API_DOMAIN` and `SPKI_PINS` (minimum 2 CA SPKI SHA-256 hashes) along with `SPKI_PIN_EXPIRATION` (default `2028-06-01`), injects them into `BuildConfig` for OkHttp (`MainActivity.kt`), and generates `network_security_config.xml` for release builds. Both enforcement paths — the Android Network Security Config pin-set and OkHttp's `CertificatePinner` — are driven by the same values and the same expiry date: each is enforced only for release builds whose current date is before that expiry, and both are disabled in debug builds for local inspection. Release builds also strip `android.util.Log` calls through R8 `-assumenosideeffects` (`proguard-rules.pro`), so pinning/build details never leak to logcat. A `SPKI_PIN_EXPIRATION` value in the past or an `isBefore` comparison against a non-expiring date silently disables both enforcement paths — always bump it before it passes.
 
 ```bash
 # 1. Build sing-box v1.11.15 core

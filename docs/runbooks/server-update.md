@@ -31,7 +31,7 @@ git fetch origin && git checkout main && git pull --ff-only origin main
 
 ```bash
 cd /opt/persia-ping            # مسیر واقعی مخزن روی سرور خودت
-git rev-parse --short HEAD     # باید ddbd728 (یا کامیت فعلی سرور) باشد
+git rev-parse --short HEAD     # باید همان کامیت origin/main (بعد از pull) باشد
 git status --short             # باید خالی باشد؛ اگر فایل تغییریافته داری، اول stash کن
 cd deploy && docker compose ps
 ```
@@ -56,7 +56,7 @@ ls -lh backups/ | tail -3
 نسخهٔ دیتابیس را هم یادداشت کن:
 
 ```bash
-docker compose exec -T postgres psql -U persiaping -d persiaping -c "select version_num from alembic_version;"
+docker compose exec -T postgres psql -U "${POSTGRES_USER:-persiaping}" -d "${POSTGRES_DB:-persiaping}" -c "select version_num from alembic_version;"
 ```
 
 ---
@@ -68,11 +68,10 @@ cd /opt/persia-ping
 git fetch origin
 git checkout main
 git pull --ff-only origin main
-git log --oneline -1          # باید 93b99b7 باشد
-git diff --stat ddbd728..HEAD -- deploy backend/Dockerfile
+git log --oneline -1          # باید همان کامیت origin/main باشد
 ```
 
-انتظار: فقط `deploy/.env.example`، `deploy/docker-compose.yml` و `deploy/scripts/render-domains.sh` تغییر کرده‌اند؛ **`backend/Dockerfile` تغییری نکرده**.
+انتظار: `HEAD` روی همان کامیت `origin/main` باشد و `git status --short` خالی باشد.
 
 ---
 
@@ -139,12 +138,12 @@ cd /opt/persia-ping
 cd /opt/persia-ping/deploy
 docker compose up -d postgres redis
 ./scripts/migrate.sh
-docker compose exec -T postgres psql -U persiaping -d persiaping -c "select version_num from alembic_version;"
+docker compose exec -T postgres psql -U "${POSTGRES_USER:-persiaping}" -d "${POSTGRES_DB:-persiaping}" -c "select version_num from alembic_version;"
 ```
 
-انتظار: نسخهٔ نهایی **`0005_phase9_indexes_and_checks`**.
+انتظار: نسخهٔ نهایی **`0007_order_reconcile_terminal`**.
 
-> اگر روی سرور نسخهٔ قبلی `0002` بوده، این دستور سه مایگریشن `0003`، `0004`، `0005` را پشت سر هم اجرا می‌کند؛ مشکلی نیست و تکرارش هم بی‌خطر است.
+> اگر روی سرور نسخهٔ قبلی `0002` بوده، این دستور مایگریشن‌های `0003` تا `0007` را پشت سر هم اجرا می‌کند؛ مشکلی نیست و تکرارش هم بی‌خطر است.
 
 ---
 
@@ -176,7 +175,7 @@ curl -fsS -o /dev/null -w '%{http_code}\n' https://<ADMIN_DOMAIN>/
 
 ```bash
 cd /opt/persia-ping
-git reset --hard ddbd728
+git reset --hard <pre-update-HEAD>
 cd deploy
 docker compose up -d --build backend nginx
 ```
@@ -195,7 +194,7 @@ cd /opt/persia-ping/deploy
 
 | تغییر | اثر روی سرور |
 |---|---|
-| مایگریشن‌های `0003`–`0005` | جدول‌ها/ایندکس‌ها/کنسترینت‌های جدید؛ با `migrate.sh` اعمال می‌شود |
+| مایگریشن‌های `0003`–`0007` | جدول‌ها/ایندکس‌ها/کنسترینت‌ها/ستون‌های جدید؛ با `migrate.sh` اعمال می‌شوند |
 | حجم‌های `certbot_webroot` و `certbot_conf` در compose | پوشهٔ `/.well-known/acme-challenge` حالا واقعاً به nginx وصل است → تمدید خودکار Let's Encrypt ممکن شد |
 | سرویس `certbot` با پروفایل `certbot` | فقط با `--profile certbot` اجرا می‌شود؛ در حالت عادی روشن نمی‌شود |
 | `render-domains.sh` | رندر امن `server_name` از `.env` |
@@ -221,9 +220,9 @@ docker compose --profile certbot logs --tail=30 certbot
 ## ۱۰) چک‌لیست نهایی
 
 - [ ] بکاپ گرفته شد و فایلش موجود است
-- [ ] `HEAD` روی `93b99b7` است
+- [ ] `HEAD` همان کامیت `origin/main` است
 - [ ] `.env` بکاپ گرفته شد و `PLAY_INTEGRITY_ENFORCE=false` ست است
-- [ ] `alembic_version` = `0005_phase9_indexes_and_checks`
+- [ ] `alembic_version` = `0007_order_reconcile_terminal`
 - [ ] `/v1/health` مقدار ok می‌دهد و پنل ادمین `200` می‌دهد
 - [ ] `docker compose ps` همه سالم
 - [ ] اپ اندروید نسخهٔ قبلی هنوز وصل می‌شود (سازگاری API حفظ شده؛ فقط فیلدهای جدید اضافه شده‌اند)

@@ -38,15 +38,29 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
     unawaited(_controller.bootstrap().then((_) {
       final queued = _queuedPaymentLink;
       _queuedPaymentLink = null;
-      if (queued != null) unawaited(_controller.handlePaymentReturn(queued));
+      if (queued != null) {
+        unawaited(_controller.handlePaymentReturn(queued).catchError((_) {
+          // Payment-return handling is best-effort: a failed refresh must not
+          // crash app startup after bootstrap completed.
+        }));
+      }
     }));
     _initDeepLinks();
   }
 
   void _initDeepLinks() {
-    final appLinks = AppLinks();
-    unawaited(_loadInitialPaymentLink(appLinks));
-    _linkSub = appLinks.uriLinkStream.listen(_handlePaymentLink);
+    // App-links handling is best-effort: a missing or failing link plugin must
+    // never prevent the app from rendering during startup.
+    try {
+      final appLinks = AppLinks();
+      unawaited(_loadInitialPaymentLink(appLinks));
+      _linkSub = appLinks.uriLinkStream.listen(
+        _handlePaymentLink,
+        onError: (_) {
+          // A failing link-stream plugin must not crash the app.
+        },
+      );
+    } catch (_) {}
   }
 
   Future<void> _loadInitialPaymentLink(AppLinks appLinks) async {

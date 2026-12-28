@@ -28,6 +28,16 @@ on:
           - release
           - debug
           - both
+      release_tag:
+        description: 'GitHub Release tag to publish under (optional; empty = auto android-v1.0.0-b<run>)'
+        required: false
+        default: ''
+        type: string
+      release_notes:
+        description: 'Extra release notes appended to the generated body (optional)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -434,6 +444,32 @@ jobs:
             echo "::notice::ANDROID_KEY_FINGERPRINT_SHA256 is not set; skipping fingerprint comparison"
           fi
 
+      - name: Verify release evidence (R8 log stripping, pin expiry, signing, foreground VPN)
+        if: steps.release_secrets.outputs.ok == 'true'
+        shell: bash
+        env:
+          SPKI_PIN_EXPIRATION: ${{ secrets.SPKI_PIN_EXPIRATION }}
+          EXPECTED_KEY_FINGERPRINT: ${{ secrets.ANDROID_KEY_FINGERPRINT_SHA256 }}
+          ALLOWED_SPKI_PINS: ${{ secrets.SPKI_PINS }}
+          SECRET_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          INPUT_API_BASE_URL: ${{ inputs.api_base_url }}
+          INPUT_BUILD_VARIANT: ${{ inputs.build_variant }}
+        run: |
+          set -euo pipefail
+          VARIANT="${INPUT_BUILD_VARIANT:-release}"
+          if [ "$VARIANT" = "debug" ]; then
+            echo "Debug-only build: release evidence gate does not apply."
+            exit 0
+          fi
+          # The pinned domain is baked in by the build; derive it from the same
+          # inputs so the gate inspects the shipped config instead of a guess.
+          API_URL="${INPUT_API_BASE_URL:-$SECRET_API_BASE_URL}"
+          DOMAIN="$(python3 -c 'from urllib.parse import urlparse; import sys; print(urlparse(sys.argv[1]).hostname or "")' "$API_URL")"
+          test -s dist-apks/persia-ping-release.apk
+          EXPECTED_API_DOMAIN="$DOMAIN" INPUT_BUILD_VARIANT="$VARIANT" \
+            scripts/verify-release-apk.sh dist-apks/persia-ping-release.apk
+        working-directory: flutter_app
+
       - name: Upload signed APK artifact
         if: steps.release_secrets.outputs.ok == 'true'
         uses: actions/upload-artifact@v7
@@ -449,8 +485,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
+          # A v* tag push always releases under that tag; a dispatch may name the tag
+          # explicitly via inputs.release_tag (this is what the removed, duplicated
+          # build-apk-release workflow used to do) and otherwise gets a run-scoped tag.
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
           else
             TAG="android-v1.0.0-b${{ github.run_number }}"
           fi
@@ -459,7 +500,8 @@ jobs:
           sing-box core: \`${SINGBOX_VERSION}\` (official libbox.aar)
           Variant: \`${{ inputs.build_variant || 'release' }}\`
           Ref: \`${{ github.ref_name }}\`
-          Commit: \`${{ github.sha }}\`"
+          Commit: \`${{ github.sha }}\`
+          ${{ inputs.release_notes }}"
 
           if [[ "${{ github.ref }}" == refs/tags/v* ]] || [ "${{ github.ref_name }}" = "main" ]; then
             gh release create "$TAG" dist-apks/*.apk \

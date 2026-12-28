@@ -26,7 +26,8 @@ Because `api.conf` and `admin.conf` reference `/etc/nginx/certs/{api,admin}.{ful
 
 ```bash
 cd deploy
-source .env
+# Parse, never execute (see §3): `source .env` breaks on values with spaces.
+set -a; . ./scripts/_env_gpg.sh; env_load_file .env --override; set +a
 
 # Optional one-time bootstrap if deploy/certs/*.pem do not exist yet:
 mkdir -p certs
@@ -64,11 +65,29 @@ Nginx mounts `certbot_conf:/etc/letsencrypt:ro` and `./certs:/etc/nginx/certs:ro
 
 ```bash
 cd deploy
-./scripts/sync-certs-and-reload.sh --dry-run   # preview
-./scripts/sync-certs-and-reload.sh             # sync + nginx -t + reload
+./scripts/sync-certs-and-reload.sh --dry-run   # preview: which pairs would be synced/validated
+./scripts/sync-certs-and-reload.sh             # stage + validate + promote + nginx -t + reload
 ```
 
-The script (`deploy/scripts/sync-certs-and-reload.sh`) reads `API_DOMAIN` / `ADMIN_DOMAIN` from `deploy/.env`, cats `/etc/letsencrypt/live/<domain>/{fullchain,privkey}.pem` out of the certbot container, chmods private keys `600` and fullchains `644`, runs `nginx -t` **before** reloading (a broken config is never used to reload nginx), then reloads via `nginx -s reload`. Reproduction steps for the same flow (for manual recovery):
+The script (`deploy/scripts/sync-certs-and-reload.sh`):
+
+1. Loads `deploy/.env` with `env_load_file` from `_env_gpg.sh` — the file is **parsed, never
+   executed**, so values containing spaces (`SMTP_FROM_NAME=Persia Ping`) cannot break the run.
+2. Reads `/etc/letsencrypt/live/<domain>/{fullchain,privkey}.pem` out of the certbot container
+   into `deploy/certs/<prefix>.{fullchain,privkey}.pem.new` — staged, live files untouched.
+3. Validates each staged pair before promoting anything: both files non-empty, the
+   certificate parses with `openssl x509`, the key parses with `openssl pkey`,
+   `openssl x509 -checkhost <domain>` plus the parsed SAN list prove the certificate really
+   covers `API_DOMAIN`/`ADMIN_DOMAIN` (the `-checkhost` **exit code is not usable** — OpenSSL 3.x
+   exits 0 either way, so its printed verdict and the `subjectAltName` entries are checked, with
+   a wildcard-parent and CN fallback), and the certificate's public key digest must equal the
+   private key's public key digest.
+4. Copies the current live pair into `deploy/certs/.previous/` (timestamped), then promotes the
+   `.new` files with `600` on private keys and `644` on fullchains.
+5. Runs `nginx -t` **before** reloading. If validation fails, the exact previous files are
+   restored and nginx keeps serving with its old certificates — a broken config is never reloaded.
+
+Reproduction steps for the same flow (for manual recovery):
 
 ```bash
 docker compose --profile certbot run --rm --entrypoint sh certbot -c \

@@ -42,6 +42,7 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   │   ├── state/app_controller.dart  # Auth, device bind, maintenance/force-update gates, bounded auto-reconnect (PDF #16)
   │   ├── state/reconnect_policy.dart # Pure back-off policy (2s/4s/8s/16s, max 4 attempts) + lifecycle machine
   │   └── ui/                        # Onboarding, Login, Home, Locations, Account, Settings
+  ├── scripts/verify-release-apk.sh  # Release-evidence gate on the signed APK (R8, pins, signing)
   └── test/app_test.dart             # Unit & widget test suite
 /deploy
   ├── docker-compose.yml           # postgres:16, redis:7, backend, one-shot migrate profile, nginx:1.27 (host networking, 127.0.0.1 loopback)
@@ -50,7 +51,10 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   └── scripts/
       ├── migrate.sh                 # Explicit one-shot Alembic upgrade helper
       ├── backup_db.sh               # AES-256 GPG encrypted pg_dump backup script
-      ├── restore_db.sh              # Safe encrypted PostgreSQL restore script (--dry-run / --force)
+      ├── restore_db.sh              # Two-phase restore: staging verify, then rename-based cutover
+      ├── update_server.sh           # In-place update with an ordered, consent-gated rollback
+      ├── migrate_server.sh          # Handoff-bundle migration (--skip-public-checks for rehearsal)
+      ├── sync-certs-and-reload.sh   # Validated cert sync (SAN + key match) with rollback point
       ├── render-domains.sh          # Safely renders API_DOMAIN & ADMIN_DOMAIN into Nginx conf.d
       └── build_release_apk.sh       # Hardened Android AAB/APK build with build-time SPKI pins
 /scripts
@@ -144,6 +148,8 @@ In GitHub Actions (`.github/workflows/build-android-apk.yml`):
 - On regular branch pushes when release secrets are not configured, `build-android-apk` emits a warning and skips signed APK packaging cleanly (keeping CI green).
 - On manual `workflow_dispatch` or `v*` version tags, missing or malformed release secrets fail the workflow closed.
 - GitHub Releases are published **only** on manual `workflow_dispatch` or `v*` version tags (never automatically on push to `main`).
+- `build-android-apk.yml` is the **single** Android release workflow. A dispatched run may name the release tag with the `release_tag` input (the duplicated `build-apk-release.yml` was removed; it skipped `flutter analyze`/`flutter test`, the libbox cache-key convention, and the signing-fingerprint gate).
+- Before any artifact is uploaded or published, `flutter_app/scripts/verify-release-apk.sh` proves the release claims against the built APK: R8 stripped `android.util.Log` from every dex, the packaged `network_security_config.xml` really contains ≥2 SPKI pins for `API_DOMAIN` with an expiration ≥180 days out, the APK is v2-signed by the expected release certificate (debug-signed artifacts are rejected), the manifest declares a typed foreground VPN service with `BIND_VPN_SERVICE`/`ACCESS_NETWORK_STATE`, and the sing-box core ships for `arm64-v8a`. Device-level behaviour (network switch, process kill, payment cold start, Android 8–15 TUN) is a required manual pass documented in [`docs/runbooks/android-release-qa.md`](docs/runbooks/android-release-qa.md).
 
 ### GitHub Repository Release Secrets
 
@@ -230,22 +236,30 @@ Or run individual suites directly:
 ### 1. Encrypted PostgreSQL Backup & Restore (`.sql.gz.gpg`)
 - **Backup:** Run `deploy/scripts/backup_db.sh` via cron. It sources `deploy/.env` and uses `BACKUP_ENCRYPTION_PASSPHRASE` to write `persiaping_<timestamp>.sql.gz.gpg` (AES-256 symmetric GPG). Copy encrypted artifacts to off-host storage.
 - **Restore (only supported path — `deploy/scripts/restore_db.sh`):**
-  Always restore via `deploy/scripts/restore_db.sh`, which sources `deploy/.env`, requires `BACKUP_ENCRYPTION_PASSPHRASE`, refuses to overwrite a non-empty database without `--force`, and prints `alembic current` after restoring:
+  The restore is **two-phase** so a bad archive can never destroy the live database. Phase 1
+  loads the dump into `<POSTGRES_DB>_restore_staging` and verifies it (table count,
+  `alembic_version`, row counts of `users`/`orders`/`subscriptions`/`devices`/`refresh_tokens`).
+  Phase 2 (`--force`) stops `backend`+`nginx`, then swaps by **renaming**:
+  `<POSTGRES_DB>` → `<POSTGRES_DB>_restore_prev` and the staging database into the production
+  name — the previous database stays available for an instant rollback, and the production
+  schema is never dropped up front.
   ```bash
   # 1. Verify archive decryption & gzip integrity without modifying PostgreSQL
-  source deploy/.env
   ./deploy/scripts/restore_db.sh --dry-run /path/to/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
 
-  # 2. Stop backend writes before restoring
-  cd deploy && docker compose stop backend
+  # 2. Stage + verify only (production untouched); review the reported row counts
+  ./deploy/scripts/restore_db.sh /path/to/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
 
-  # 3. Restore (pass --force only when intentionally replacing an existing non-empty database)
+  # 3. Cutover: stops the writers itself, renames, re-verifies, keeps *_restore_prev
   ./deploy/scripts/restore_db.sh --force /path/to/persiaping_YYYYMMDDTHHMMSSZ.sql.gz.gpg
+  #    (non-interactive runs must add --yes; on a tty the script asks first)
 
   # 4. Run any pending migrations and restart backend (still inside deploy/)
   ./scripts/migrate.sh
-  docker compose start backend
+  docker compose up -d backend nginx
   ```
+  See [`docs/runbooks/backup-restore.md`](docs/runbooks/backup-restore.md) for the rollback
+  procedure (`_restore_prev` → production name) and the monthly staging drill.
 
 ### 2. Rotating `FIELD_ENCRYPTION_KEY`
 `FIELD_ENCRYPTION_KEY` encrypts `AdminUser.totp_secret_encrypted` and `PanelAccount.encrypted_sub_url`.

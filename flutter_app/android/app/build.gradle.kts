@@ -47,6 +47,17 @@ abstract class GenerateNetworkSecurityConfigTask : DefaultTask() {
         if (pins.any { !it.removePrefix("sha256/").matches(Regex("^[A-Za-z0-9+/]{43}=$")) }) {
             throw GradleException("Every SPKI pin must be a base64-encoded SHA-256 digest (optionally prefixed sha256/).")
         }
+        // An expiring pin-set is a silent outage: after `expiration` Android stops
+        // enforcing the pins, and if the CA rotated earlier the clients just fail.
+        // Release builds must ship with enough runway to rotate, not to race it.
+        val expiry = java.time.LocalDate.parse(expiration)
+        val minHorizon = java.time.LocalDate.now().plusDays(180)
+        if (expiry.isBefore(minHorizon)) {
+            throw GradleException(
+                "SPKI_PIN_EXPIRATION=$expiration is less than 180 days away (minimum $minHorizon). " +
+                    "Rotate the CA pins before building a release; see docs/runbooks/android-release-qa.md."
+            )
+        }
 
         val xmlDir = outputDir.get().asFile.resolve("xml")
         xmlDir.mkdirs()

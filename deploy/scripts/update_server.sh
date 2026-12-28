@@ -4,10 +4,12 @@
 # ==============================================================================
 # Updates an ALREADY DEPLOYED host: backup -> git pull -> env guard ->
 # render domains -> migrate -> rebuild backend+nginx -> health checks.
-# Any failure after the code switch triggers an automatic rollback of the
-# git checkout and the backend/nginx containers — plus, interactively, of the
-# database itself (never silently: --no-db-restore disables it; unattended runs
-# keep the migrated database and print the manual restore command).
+# Any failure after the code switch triggers an automatic rollback. Its order is
+# deliberate: code pointer back -> stop backend/nginx (the writers) -> read the real
+# alembic revision -> restore the database ONLY with explicit operator consent ->
+# and only then start the old code. Restoring is never silent: --no-db-restore
+# disables it, unattended runs keep the migrated database and print the exact
+# manual restore command, and --restore-db is the only unattended opt-in.
 #
 # Usage:
 #   ./deploy/scripts/update_server.sh --dry-run     # print the plan, change nothing
@@ -20,6 +22,8 @@
 #   --no-rollback        keep the new code if a health check fails
 #   --no-db-restore      do NOT restore the database from the backup on rollback
 #                         (default: prompt interactively to restore the DB too)
+#   --restore-db         pre-grant consent for the destructive DB rollback restore,
+#                         so unattended runs may restore without a prompt
 #   --branch NAME        branch to deploy from (default: the checked-out one)
 # ==============================================================================
 set -euo pipefail
@@ -35,6 +39,7 @@ ASSUME_YES=0
 SKIP_BACKUP=0
 NO_ROLLBACK=0
 NO_DB_RESTORE=0
+RESTORE_DB=0
 
 ENV_BACKUP=""
 DB_BACKUP=""
@@ -84,18 +89,45 @@ while [[ $# -gt 0 ]]; do
     --skip-backup) SKIP_BACKUP=1; shift ;;
     --no-rollback) NO_ROLLBACK=1; shift ;;
     --no-db-restore) NO_DB_RESTORE=1; shift ;;
+    --restore-db) RESTORE_DB=1; shift ;;
     --branch)
       [[ $# -ge 2 ]] || die "--branch requires a name"
       TARGET_BRANCH="$2"; shift 2 ;;
     --env-file)
       [[ $# -ge 2 ]] || die "--env-file requires a path"
       ENV_FILE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (try --help)" ;;
   esac
 done
 
+if [[ ${RESTORE_DB} -eq 1 && ${NO_DB_RESTORE} -eq 1 ]]; then
+  die "--restore-db and --no-db-restore contradict each other (pick one)"
+fi
+if [[ ${RESTORE_DB} -eq 1 && ${SKIP_BACKUP} -eq 1 ]]; then
+  die "--restore-db grants consent for a restore, but --skip-backup means there is nothing to restore from"
+fi
+
 # ---------------------------------------------------------------- cleanup
+# Alembic revision currently applied to the live database ('' when unreadable).
+db_revision() {
+  docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" \
+    exec -T postgres psql -U "${POSTGRES_USER:-persiaping}" -d "${POSTGRES_DB:-persiaping}" \
+    -tAc "select version_num from alembic_version;" 2>/dev/null | tr -d '[:space:]' || true
+}
+
+# Head revision the code at ${OLD_REF} expects (filename stem of the newest migration).
+code_head_revision() {
+  git -C "${REPO_DIR}" ls-tree --name-only -r "${1}" backend/alembic/versions/ 2>/dev/null \
+    | sed -E 's/.*\/([0-9]+_[^.]+)\.py$/\1/' | sort | tail -1 || true
+}
+
+# Rollback order matters. Restoring a dump while the new backend is still running
+# means the writers keep committing into a schema that is being dropped underneath
+# them, and starting the rolled-back code before the restore means old code boots
+# against a newer schema (which is exactly what the restore was meant to undo).
+# So: code pointer back -> stop the writers -> read the real revision -> restore
+# with explicit consent -> only then start the old code.
 rollback() {
   local reason="$1"
   printf '\n%s!! update failed: %s%s\n' "${C_ERR}" "${reason}" "${C_ERR}"
@@ -111,44 +143,89 @@ rollback() {
   if [[ -n "${ENV_BACKUP}" && -f "${ENV_BACKUP}" ]]; then
     cp -p "${ENV_BACKUP}" "${ENV_FILE}" && ok ".env restored from ${ENV_BACKUP}"
   fi
-  warn "rebuilding containers on the old code"
-  docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" \
-    up -d --build backend nginx >/dev/null 2>&1 \
-    && ok "previous version is serving again" \
-    || warn "container rebuild failed — check: docker compose ps && docker compose logs backend"
-  # The database may have been migrated by this update. Roll back it too, so the
-  # system is coherent (code + DB back to the last known-good state) — but only
-  # when the operator actually agrees. Restoring drops the current schema and
-  # replays the backup taken before the update, so it must never happen silently.
+
+  # 1) stop the writers before any schema decision or restore
+  if [[ ${DRY_RUN} -eq 1 ]]; then
+    info "[dry-run] would stop backend + nginx before touching the database"
+  else
+    info "stopping write-side services (backend, nginx) before the database decision"
+    docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" \
+      stop backend nginx >/dev/null 2>&1 \
+      && ok "backend + nginx stopped" \
+      || warn "could not stop backend/nginx cleanly — check: docker compose ps"
+  fi
+
+  # 2) read the actual database revision instead of assuming what the update left
+  local live_rev target_rev
+  live_rev="$(db_revision)"
+  target_rev="$(code_head_revision "${OLD_REF}")"
+  info "database revision now: ${live_rev:-<unreadable>}"
+  info "revision expected by ${OLD_REF:0:7}: ${target_rev:-<unknown>}"
+
+  # 3) decide about the database BEFORE any old code is started
+  local restore_reason=""
   if [[ -z "${DB_BACKUP}" ]]; then
     warn "no database backup was recorded; the database cannot be rolled back automatically"
-  elif [[ ${DRY_RUN} -eq 1 ]]; then
-    info "would restore the database from ${DB_BACKUP} (dropped schema + replayed backup)"
+  elif [[ -n "${live_rev}" && -n "${target_rev}" && "${live_rev}" == "${target_rev}" ]]; then
+    ok "database already matches the rolled-back code (${live_rev}) — no restore needed"
   elif [[ ${NO_DB_RESTORE} -eq 1 ]]; then
-    warn "--no-db-restore given: keeping the migrated database"
+    warn "--no-db-restore given: keeping the migrated database (${live_rev:-unknown})"
     info "to restore it manually: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
-  elif [[ ${ASSUME_YES} -eq 1 ]] || ! [[ -t 0 ]]; then
-    # Interactive confirmation is impossible in unattended / piped runs, so do
-    # NOT restore silently — the default there is keep the migrated database.
-    warn "interactive confirmation unavailable (unattended or non-tty stdin) — NOT restoring the database automatically"
-    info "to restore it manually: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+  elif [[ ${DRY_RUN} -eq 1 ]]; then
+    info "[dry-run] would restore the database from ${DB_BACKUP} (drops schema public + replays backup)"
   else
-    printf '    Restore the database from %s?\n' "${DB_BACKUP}"
-    printf '    This DROPS the public schema and replays the backup — every change written since the backup is lost.\n'
-    local reply=""
-    read -r -p "    Continue? [y/N] " reply || reply=""  # EOF/Ctrl-D -> leave empty -> safe default
-    if [[ "${reply}" == "y" || "${reply}" == "Y" ]]; then
+    restore_reason="database is on '${live_rev:-unknown}' but the rolled-back code expects '${target_rev:-unknown}'"
+    local consent=0
+    if [[ ${RESTORE_DB} -eq 1 ]]; then
+      # Consent was granted up-front on the command line — the only way an
+      # unattended run may destroy post-backup writes.
+      ok "restore consent granted by --restore-db"
+      consent=1
+    elif [[ -t 0 ]]; then
+      printf '    %sRestore the database from %s?%s\n' "${C_BOLD}" "${DB_BACKUP}" "${C_RESET}"
+      printf '    Reason: %s\n' "${restore_reason}"
+      printf '    This DROPS the public schema and replays the backup — every change written since the backup is lost.\n'
+      local reply=""
+      read -r -p "    Continue? [y/N] " reply || reply=""  # EOF/Ctrl-D -> empty -> safe default
+      [[ "${reply}" == "y" || "${reply}" == "Y" ]] && consent=1
+    else
+      # Unattended: never restore silently. Leave the migrated database in place
+      # and hand the operator an explicit, safe message.
+      warn "unattended rollback (no tty) — NOT restoring the database automatically"
+      warn "${restore_reason}. Old code will be started against that schema."
+      info "if that is wrong, stop here and restore with explicit consent:"
+      info "  ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+      info "or re-run the rollback with: ./deploy/scripts/update_server.sh --restore-db"
+    fi
+
+    if [[ ${consent} -eq 1 ]]; then
       warn "restoring the database from backup (this drops the current schema)..."
       if "${SCRIPT_DIR}/restore_db.sh" --force "${DB_BACKUP}"; then
         ok "database restored to the pre-update state"
+        live_rev="$(db_revision)"
+        info "database revision after restore: ${live_rev:-<unreadable>}"
       else
-        warn "database restore FAILED — code is rolled back but the database stays on the NEW schema"
-        info "investigate manually: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+        warn "database restore FAILED — the schema may be partially dropped"
+        warn "backend stays DOWN on purpose; do not start it on a half-restored database."
+        info "investigate and re-run: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
+        info "then start the rolled-back code: ./deploy/scripts/update_server.sh --skip-backup --yes"
+        exit 1
       fi
     else
       warn "database NOT restored — it stays on the schema the update applied"
       info "to restore it manually: ./deploy/scripts/restore_db.sh --force ${DB_BACKUP}"
     fi
+  fi
+
+  # 4) only now start the old code, so it never boots mid-restore
+  warn "rebuilding containers on the old code"
+  if [[ ${DRY_RUN} -eq 1 ]]; then
+    info "[dry-run] would rebuild + start backend and nginx on ${OLD_REF:0:7}"
+  elif docker compose --project-directory "${DEPLOY_DIR}" -f "${COMPOSE_FILE}" \
+      up -d --build backend nginx >/dev/null 2>&1; then
+    ok "previous version is serving again"
+  else
+    warn "container rebuild failed — check: docker compose ps && docker compose logs backend"
   fi
   exit 1
 }

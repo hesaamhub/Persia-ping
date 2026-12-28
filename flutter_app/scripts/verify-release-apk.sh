@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Persia Ping — release APK / build evidence gate
+# =============================================================================
+# Turns the release-safety claims into checks that actually run in the build,
+# so a release is never published on claims alone.
+#
+# Checks:
+#   1. SPKI pin expiry is a real future date (an expired pin-set silently stops
+#      pinning AND bricks pinned clients on rotation).
+#   2. The release APK really contains the pins/domain it claims (binary
+#      network_security_config.xml is dumped, not trusted from the command line).
+#   3. R8 actually stripped android.util.Log from the shipped dex files.
+#   4. The APK is signed by the release keystore (not debug, v1+v2 verified),
+#      and its signing certificate fingerprint matches EXPECTED_KEY_FINGERPRINT.
+#   5. The VPN keeps working when the process is backgrounded or the network
+#      changes: persistent foreground service with the VPN service type and the
+#      permissions that require it.
+#   6. The core is bundled for every ABI the app supports (TUN on Android 8-15
+#      is a native code path, so a missing ABI = no VPN for those devices).
+#
+# Usage:
+#   flutter_app/scripts/verify-release-apk.sh <app-release.apk>
+#
+# Optional environment:
+#   EXPECTED_KEY_FINGERPRINT   SHA-256 fingerprint of the release certificate
+#   EXPECTED_API_DOMAIN        domain that must appear in the pin-set
+#   ALLOWED_SPKI_PINS          comma-separated pins expected inside the APK
+#   BUILD_TOOLS_DIR            dir containing aapt2/apksigner (default: $ANDROID_HOME/build-tools/36.0.0)
+# =============================================================================
+set -euo pipefail
+
+APK="${1:-}"
+if [[ -z "${APK}" || ! -f "${APK}" ]]; then
+  echo "Usage: $0 <app-release.apk>" >&2
+  exit 2
+fi
+
+BUILD_TOOLS="${BUILD_TOOLS_DIR:-${ANDROID_HOME:-/opt/android-sdk}/build-tools/36.0.0}"
+AAPT2="${BUILD_TOOLS}/aapt2"
+APKSIGNER="${BUILD_TOOLS}/apksigner"
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
+
+fail() { printf 'FAIL  %s\n' "$*" >&2; exit 1; }
+pass() { printf 'PASS  %s\n' "$*"; }
+warn() { printf 'WARN  %s\n' "$*"; }
+need() { command -v "$1" >/dev/null 2>&1 || fail "$1 not available (set BUILD_TOOLS_DIR)"; }
+
+need unzip
+if [[ ! -x "${AAPT2}" ]]; then AAPT2="$(command -v aapt2 || true)"; fi
+[[ -n "${AAPT2}" ]] || fail "aapt2 not found under ${BUILD_TOOLS}"
+
+echo "== 1. SPKI pin expiry =="
+SPKI_PIN_EXPIRATION="${SPKI_PIN_EXPIRATION:-}"
+if [[ -z "${SPKI_PIN_EXPIRATION}" ]]; then
+  # No override given: read the default that build.gradle.kts actually compiles in,
+  # so this gate validates the value the APK was really built with.
+  gradle="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/android/app/build.gradle.kts"
+  SPKI_PIN_EXPIRATION="$(grep -oE 'ifEmpty \{ "[0-9]{4}-[0-9]{2}-[0-9]{2}" \}' "${gradle}" 2>/dev/null | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | head -1 || true)"
+fi
+[[ "${SPKI_PIN_EXPIRATION}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
+  || fail "SPKI_PIN_EXPIRATION is not an ISO date (got '${SPKI_PIN_EXPIRATION:-<empty>}')"
+expiry_epoch="$(date -u -d "${SPKI_PIN_EXPIRATION} 00:00:00" +%s 2>/dev/null \
+  || python3 -c 'import sys,datetime; print(int(datetime.datetime.strptime(sys.argv[1],"%Y-%m-%d").replace(tzinfo=datetime.timezone.utc).timestamp()))' "${SPKI_PIN_EXPIRATION}")"
+now_epoch="$(date -u +%s)"
+min_epoch=$((now_epoch + 15552000))  # 180 days of remaining pin validity
+(( expiry_epoch >= min_epoch )) \
+  || fail "SPKI pin set expires on ${SPKI_PIN_EXPIRATION} (< 180 days away) — rotate pins before releasing"
+pass "pin expiry ${SPKI_PIN_EXPIRATION} is more than 180 days out"
+
+echo "== 2. pin-set inside the shipped APK =="
+XML="$("${AAPT2}" dump xmltree --file res/xml/network_security_config.xml "${APK}" 2>/dev/null || true)"
+[[ -n "${XML}" ]] || fail "network_security_config.xml missing from ${APK} — certificate pinning is NOT compiled in"
+grep -qE 'E: pin-set( |$)' <<<"${XML}" || fail "no <pin-set> element in the packaged network security config"
+# aapt2 prints attributes as `A: <ns>:expiration(0x...)="..."`, so match loosely.
+grep -qE 'A: [^=]*expiration' <<<"${XML}" || fail "packaged <pin-set> has no expiration attribute"
+pin_count="$(grep -cE 'E: pin( |$)' <<<"${XML}" || true)"
+(( pin_count >= 2 )) || fail "only ${pin_count} SPKI pin(s) packaged — at least 2 are required for rotation"
+if [[ -n "${ALLOWED_SPKI_PINS:-}" ]]; then
+  IFS=',' read -r -a expected <<< "${ALLOWED_SPKI_PINS}"
+  for raw in "${expected[@]}"; do
+    pin="${raw// /}"; pin="${pin#sha256/}"
+    if [[ -z "${pin}" ]]; then continue; fi
+    grep -qF "${pin}" <<<"${XML}" || fail "expected SPKI pin not present in the packaged config"
+  done
+  pass "all ${#expected[@]} configured SPKI pins are present in the APK"
+else
+  pass "${pin_count} SPKI pins packaged (ALLOWED_SPKI_PINS not set, exact values not compared)"
+fi
+if [[ -n "${EXPECTED_API_DOMAIN:-}" ]]; then
+  grep -qF "${EXPECTED_API_DOMAIN}" <<<"${XML}" \
+    || fail "packaged pin-set does not cover ${EXPECTED_API_DOMAIN}"
+  pass "pin-set applies to ${EXPECTED_API_DOMAIN}"
+fi
+grep -qE 'cleartextTrafficPermitted[^=]*=[[:space:]]*"?false"?' <<<"${XML}" \
+  || fail "cleartext traffic is not explicitly denied in the packaged config"
+pass "cleartext traffic denied"
+
+echo "== 3. R8 log stripping =="
+unzip -o -q "${APK}" 'classes*.dex' -d "${WORK}/dex"
+log_refs=0
+for dex in "${WORK}"/dex/classes*.dex; do
+  # The class reference survives only if -assumenosideeffects did not apply:
+  # R8 keeps no android/util/Log descriptor for call sites it removed.
+  if grep -a -c 'android/util/Log' "${dex}" >/dev/null 2>&1; then
+    n="$(grep -a -o 'android/util/Log' "${dex}" | wc -l | tr -d '[:space:]')"
+    log_refs=$((log_refs + n))
+  fi
+done
+if [[ "${log_refs}" -gt 0 ]]; then
+  fail "android.util.Log still referenced ${log_refs}x in the release dex — -assumenosideeffects did not strip logging"
+fi
+pass "no android.util.Log references in any classes*.dex (R8 stripped logging)"
+
+echo "== 4. signature identity =="
+[[ -x "${APKSIGNER}" ]] || APKSIGNER="$(command -v apksigner || true)"
+[[ -n "${APKSIGNER}" && -x "${APKSIGNER}" ]] || fail "apksigner not found under ${BUILD_TOOLS}"
+"${APKSIGNER}" verify --verbose "${APK}" >/dev/null || fail "apksigner verification failed"
+schemes="$("${APKSIGNER}" verify --verbose "${APK}" 2>/dev/null || true)"
+grep -qiE 'Verified using v2 scheme.*: *true' <<<"${schemes}" \
+  || fail "APK is not signed with APK Signature Scheme v2 (output: ${schemes:-<empty>})"
+cert_dump="$("${APKSIGNER}" verify --print-certs "${APK}" 2>/dev/null)"
+if grep -qi 'Android development key\|androiddebugkey' <<<"${cert_dump}"; then
+  fail "APK is signed with the Android debug key — release signing was not applied"
+fi
+if [[ -n "${EXPECTED_KEY_FINGERPRINT:-}" ]]; then
+  actual="$(grep -m1 'SHA-256 digest' <<<"${cert_dump}" | awk '{print $NF}' | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+  want="$(printf '%s' "${EXPECTED_KEY_FINGERPRINT}" | tr -d ': \n' | tr '[:lower:]' '[:upper:]')"
+  [[ "${actual}" == "${want}" ]] || fail "signing fingerprint ${actual} != expected ${want}"
+  pass "signed by the expected release certificate (${actual:0:12}...)"
+else
+  pass "v1/v2 signature valid, non-debug certificate (EXPECTED_KEY_FINGERPRINT not set)"
+fi
+
+echo "== 5. VPN survives backgrounding and network changes =="
+MANIFEST="$("${AAPT2}" dump xmltree --file AndroidManifest.xml "${APK}" 2>/dev/null)"
+[[ -n "${MANIFEST}" ]] || fail "could not dump AndroidManifest.xml from ${APK}"
+# aapt2 prints attributes as A: android:name(0x...)="value"; match the values.
+require_manifest() {
+  local needle="$1" message="$2"
+  if ! grep -qF "${needle}" <<<"${MANIFEST}"; then fail "${message}"; fi
+}
+require_manifest 'android.permission.FOREGROUND_SERVICE' \
+  "FOREGROUND_SERVICE permission missing — Android may kill the tunnel in the background"
+# Android 14+ refuses a foreground service whose type permission is not declared.
+if ! grep -qF 'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' <<<"${MANIFEST}" \
+   && ! grep -qF 'android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED' <<<"${MANIFEST}"; then
+  fail "no Android 14+ foreground-service-type permission (SPECIAL_USE or SYSTEM_EXEMPTED) declared"
+fi
+require_manifest 'android.permission.BIND_VPN_SERVICE' \
+  "BIND_VPN_SERVICE missing — the tunnel service cannot be bound by the platform"
+require_manifest 'android.net.VpnService' \
+  "no service declares the android.net.VpnService action"
+require_manifest 'PersiaVpnService' \
+  "PersiaVpnService is not present in the release manifest"
+require_manifest 'android:foregroundServiceType' \
+  "the VPN service has no android:foregroundServiceType — it is not eligible to run while backgrounded"
+require_manifest 'android.permission.ACCESS_NETWORK_STATE' \
+  "ACCESS_NETWORK_STATE missing — the app cannot observe a network switch to rebuild the tunnel"
+require_manifest 'android:networkSecurityConfig' \
+  "android:networkSecurityConfig is not referenced by the release manifest"
+if ! grep -qE 'android:allowBackup[^=]*=[[:space:]]*false' <<<"${MANIFEST}"; then
+  warn "android:allowBackup is not explicitly false in the compiled manifest"
+fi
+if ! grep -qE 'android:usesCleartextTraffic[^=]*=[[:space:]]*false' <<<"${MANIFEST}"; then
+  warn "android:usesCleartextTraffic is not explicitly false in the compiled manifest"
+fi
+pass "VPN service is a bound, typed foreground service and network changes are observable"
+
+echo "== 6. bundled native core per ABI =="
+abis=()
+while read -r abi; do
+  [[ -n "${abi}" ]] && abis+=("${abi}")
+done < <(unzip -Z1 "${APK}" 'lib/*/libbox.so' 'lib/*/libgo*.so' 2>/dev/null \
+  | sed -E 's#^lib/([^/]+)/.*#\1#' | sort -u)
+(( ${#abis[@]} >= 1 )) || fail "no sing-box/libbox native library bundled — the tunnel cannot start at all"
+for abi in "${abis[@]}"; do pass "bundled core for ${abi}"; done
+# arm64-v8a is mandatory: every phone on a supported Android version is arm64, and
+# x86_64 matters for the emulator matrix used in release QA.
+for required in arm64-v8a x86_64; do
+  if ! grep -qx "${required}" <<<"$(printf '%s\n' "${abis[@]}")"; then
+    if [[ "${required}" == "arm64-v8a" ]]; then
+      fail "missing ${required} core — every modern phone (Android 7+ arm64) would have no TUN"
+    else
+      warn "${required} core not bundled — emulator QA devices cannot run the tunnel"
+    fi
+  fi
+done
+
+printf '\nAll release-evidence checks passed for %s\n' "${APK}"

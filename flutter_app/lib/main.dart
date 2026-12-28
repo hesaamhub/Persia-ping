@@ -117,13 +117,13 @@ class _PersiaPingAppState extends State<PersiaPingApp> {
   }
 
   Widget _buildRoot() {
-    if (_controller.initialized && _controller.errorMessage != null) {
+    if (_controller.initialized && _controller.startupError != null) {
       final s = AppStrings(_controller.isPersian);
       return _GateScreen(
         key: const Key('startup_error_gate_screen'),
         icon: Icons.error_outline_rounded,
         title: _controller.isPersian ? 'راه‌اندازی ناموفق بود' : 'Startup failed',
-        body: _controller.errorMessage!,
+        body: _controller.startupError!,
         actionLabel: s.retryBtn,
         busy: _controller.busy,
         onAction: _controller.retryBootstrap,

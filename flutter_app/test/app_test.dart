@@ -28,6 +28,10 @@ import 'package:persia_ping/ui/widgets/liquid_glass.dart';
 import 'package:persia_ping/ui/widgets/world_map_canvas.dart';
 
 class _FakeStorage extends AuthStorage {
+  /// Makes the first bootstrap read throw, simulating unreadable secure storage.
+  /// A startup failure is the only thing allowed to gate the whole app.
+  bool failBootstrap = false;
+
   AuthSession? _session;
   bool _seen = true;
   bool _fa = true;
@@ -58,7 +62,10 @@ class _FakeStorage extends AuthStorage {
   @override
   Future<void> setOnboardingSeen() async => _seen = true;
   @override
-  Future<bool> readIsPersian() async => _fa;
+  Future<bool> readIsPersian() async {
+    if (failBootstrap) throw Exception('secure storage unavailable');
+    return _fa;
+  }
   @override
   Future<void> saveIsPersian(bool fa) async => _fa = fa;
   @override
@@ -119,7 +126,6 @@ class _FakeStorage extends AuthStorage {
 class _FakeApiClient extends ApiClient {
   final RemoteAppConfig configToReturn;
   final bool tunnelVerified;
-  final bool exitChanged;
   final bool controlPlaneProbeOk;
   final Completer<bool>? tunnelVerificationResult;
   final Completer<void>? tunnelVerificationStarted;
@@ -129,7 +135,6 @@ class _FakeApiClient extends ApiClient {
   _FakeApiClient({
     required this.configToReturn,
     this.tunnelVerified = true,
-    this.exitChanged = true,
     this.controlPlaneProbeOk = true,
     this.tunnelVerificationResult,
     this.tunnelVerificationStarted,
@@ -176,33 +181,72 @@ class _FakeApiClient extends ApiClient {
   bool directAddressRemembered = false;
   bool rememberBaselineFails = false;
 
+  /// Direct-path baseline address the fake recorded (`null` = no baseline).
+  String? directExitAddress = '198.51.100.7';
+
+  /// Answer returned by the independent exit-IP echo. `null` simulates every
+  /// echo endpoint being blocked/unreachable.
   String? proxiedExit = '203.0.113.9';
 
   @override
   Future<bool> verifyTunnelChangedExit() async {
     tunnelProbes += 1;
     tunnelVerificationStarted?.complete();
+    final baselineOk = directAddressRemembered && directExitAddress != null;
+    final proxied = proxiedExit;
+    // Verified needs all three: a direct baseline, a proxied answer, and the two
+    // addresses differing. Mirrors ApiClient.verifyTunnelChangedExit exactly.
     final result = tunnelVerificationResult == null
-        ? tunnelVerified &&
-            proxiedExit != null &&
-            (!directAddressRemembered || exitChanged)
+        ? tunnelVerified && baselineOk && proxied != null && proxied.isNotEmpty && proxied != directExitAddress
         : await tunnelVerificationResult!.future;
 
     // Mirror ApiClient's diagnostic so controller tests exercise the same
     // user-visible failure hint as the real independent exit-IP probe.
-    lastTunnelVerificationHint = result
-        ? null
-        : tunnelVerified && directAddressRemembered && !exitChanged
-            ? 'EXIT_ADDRESS_UNCHANGED'
-            : 'EXIT_IP_AND_HTTP_PROBES_UNREACHABLE';
+    if (result) {
+      lastTunnelVerificationHint = null;
+    } else if (proxied == null || proxied.isEmpty) {
+      lastTunnelVerificationHint = 'EXIT_IP_ECHO_UNREACHABLE';
+    } else if (!baselineOk) {
+      lastTunnelVerificationHint = 'DIRECT_BASELINE_UNAVAILABLE';
+    } else if (proxied == directExitAddress) {
+      lastTunnelVerificationHint = 'EXIT_ADDRESS_UNCHANGED';
+    } else {
+      lastTunnelVerificationHint = 'TUNNEL_CORE_NOT_VERIFIED';
+    }
     return result;
   }
-
-
 
   @override
   Future<void> rememberDirectExitAddress() async {
     directAddressRemembered = !rememberBaselineFails;
+    if (directAddressRemembered) {
+      directExitAddress = directExitAddress ?? '198.51.100.7';
+    }
+  }
+
+  /// Status the fake reports for a pending order. Defaults to "paid" so a test
+  /// that reaches the payment-return path never waits on the retry backoff.
+  OrderInfo? orderStatus;
+  Object? orderStatusError;
+  int orderStatusCalls = 0;
+
+  @override
+  Future<OrderInfo> getOrderStatus({
+    required String accessToken,
+    required String orderId,
+  }) async {
+    orderStatusCalls += 1;
+    final err = orderStatusError;
+    if (err != null) throw err;
+    return orderStatus ??
+        OrderInfo(
+          id: orderId,
+          orderCode: 'OC-$orderId',
+          planId: 'plan-1g',
+          amountToman: 99000,
+          amountRial: 990000,
+          status: 'paid',
+        );
   }
 
 }
@@ -663,8 +707,10 @@ void main() {
     final fakeApi = _FakeApiClient(
       configToReturn: const RemoteAppConfig(),
       tunnelVerified: true,
-      exitChanged: false,
-    );
+    )
+      // Same address before and after connecting: nothing rode the tunnel.
+      ..directExitAddress = '198.51.100.7'
+      ..proxiedExit = '198.51.100.7';
     final controller = AppController(
       api: fakeApi,
       storage: _FakeStorage(),
@@ -743,7 +789,8 @@ void main() {
     expect(fakeNative.disconnectCalls, greaterThan(0));
   });
 
-  test('A reachable tunnel probe can verify traffic when direct baseline is blocked', () async {
+  test('No direct baseline means no proof: the tunnel is torn down, not trusted',
+      () async {
     final fakeNative = _FakeNativeBridge(
       nextConnectResult: const VpnConnectResult(
         connected: true,
@@ -752,7 +799,7 @@ void main() {
       ),
     );
     final fakeApi = _FakeApiClient(configToReturn: const RemoteAppConfig());
-    // Simulates the probe endpoint being unreachable while the tunnel was down.
+    // Simulates the echo endpoint being unreachable while the tunnel was down.
     fakeApi.rememberBaselineFails = true;
     final controller = AppController(
       api: fakeApi,
@@ -763,8 +810,11 @@ void main() {
 
     await controller.toggleVpnConnection();
 
-    expect(controller.vpnPhase, VpnConnectionPhase.connected);
-    expect(fakeNative.disconnectCalls, 0);
+    // A working HTTP probe is not evidence that traffic rode the tunnel, so a
+    // missing baseline must stay fail-closed.
+    expect(controller.vpnPhase, VpnConnectionPhase.degraded);
+    expect(fakeNative.disconnectCalls, greaterThan(0));
+    expect(controller.errorMessage, contains('DIRECT_BASELINE_UNAVAILABLE'));
   });
 
   test('Device identity survives a reinstall (hardware id is preferred)', () async {
@@ -870,8 +920,9 @@ void main() {
     final fakeApi = _FakeApiClient(
       configToReturn: const RemoteAppConfig(),
       tunnelVerified: true,
-      exitChanged: false,
-    );
+    )
+      ..directExitAddress = '198.51.100.7'
+      ..proxiedExit = '198.51.100.7';
     final controller = AppController(
       api: fakeApi,
       storage: _FakeStorage(),
@@ -1275,6 +1326,53 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('force_update_gate_screen')), findsOneWidget);
+  });
+
+  testWidgets('A bootstrap failure gates the app on startupError', (tester) async {
+    final storage = _FakeStorage()..failBootstrap = true;
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+
+    await tester.pumpWidget(PersiaPingApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(controller.startupError, isNotNull);
+    expect(controller.errorMessage, isNull);
+    expect(find.byKey(const Key('startup_error_gate_screen')), findsOneWidget);
+    // The gate renders the startup message itself (language comes from the
+    // controller, which never got to load it — so match on the value, not a literal).
+    expect(find.text(controller.startupError!), findsOneWidget);
+  });
+
+  testWidgets('A VPN failure shows an error but never gates the app', (tester) async {
+    // Regression: the gate used to key off errorMessage, which the VPN path also
+    // sets — a dropped tunnel locked the user out of the whole app.
+    final controller = AppController(
+      api: _FakeApiClient(configToReturn: const RemoteAppConfig()),
+      storage: _FakeStorage(),
+      nativeBridge: _FakeNativeBridge(
+        nextConnectResult: const VpnConnectResult(
+          connected: false,
+          state: 'error',
+          errorCode: 'INVALID_SINGBOX_CONFIG',
+          errorMessage: 'bad outbound uuid',
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(PersiaPingApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    controller.selectServer(_vlessNode());
+    await controller.toggleVpnConnection();
+    await tester.pumpAndSettle();
+
+    expect(controller.errorMessage, isNotNull);
+    expect(controller.startupError, isNull);
+    expect(find.byKey(const Key('startup_error_gate_screen')), findsNothing);
   });
 
   testWidgets('AccountScreen two-step deleteAccount calls POST /v1/account/delete, clears storage, and returns to LoginScreen',
@@ -2218,6 +2316,60 @@ void main() {
     await controller.bootstrap();
     expect(controller.autoReconnect, isFalse);
     expect(controller.killSwitch, isFalse);
+  });
+
+  test('A paid order is settled on cold start (payment return after process kill)',
+      () async {
+    // The user leaves the app on the gateway; Android kills it; reopening must
+    // re-attach the stored order id and settle it, not strand a "pending" order.
+    const sess = AuthSession(
+      accessToken: 'token',
+      refreshToken: 'r',
+      userId: 'u1',
+      email: 'user@example.com',
+    );
+    final storage = _FakeStorage()..session = sess;
+    await storage.savePendingOrder(orderId: 'order-cold-1');
+    final api = _FakeApiClient(configToReturn: const RemoteAppConfig());
+    final controller = AppController(
+      api: api,
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+
+    await controller.bootstrap();
+
+    expect(api.orderStatusCalls, greaterThan(0));     // the stored order was polled
+    expect(controller.pendingOrderId, isNull);        // settled
+    expect(await storage.readPendingOrder(), isNull); // and cleared on disk
+    expect(controller.infoMessage, isNotNull);
+  });
+
+  test('An uncheckable order stays pending across a cold start instead of being lost',
+      () async {
+    const sess = AuthSession(
+      accessToken: 'token',
+      refreshToken: 'r',
+      userId: 'u1',
+      email: 'user@example.com',
+    );
+    final storage = _FakeStorage()..session = sess;
+    await storage.savePendingOrder(orderId: 'order-cold-2');
+    // The status endpoint is unreachable (offline, gateway still processing):
+    // the order must survive, because clearing it here would strand the payment.
+    final api = _FakeApiClient(configToReturn: const RemoteAppConfig())
+      ..orderStatusError = Exception('connection reset');
+    final controller = AppController(
+      api: api,
+      storage: storage,
+      nativeBridge: _FakeNativeBridge(),
+    );
+
+    await controller.bootstrap();
+
+    expect(api.orderStatusCalls, greaterThan(0));
+    expect(controller.pendingOrderId, 'order-cold-2');
+    expect(await storage.readPendingOrder(), isNotNull);
   });
 
   test('AppController schedules a bounded auto-reconnect after an unexpected tunnel drop', () async {

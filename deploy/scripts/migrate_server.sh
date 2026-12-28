@@ -14,11 +14,25 @@
 # What it does (in order):
 #   1. preflight: docker, compose, disk, RAM, repo, clean tree
 #   2. unpack bundle into deploy/ (never overwrites an existing .env/certs)
-#   3. start postgres+redis, restore the newest backup with restore_db.sh --force
+#   3. start postgres+redis, restore the newest backup with restore_db.sh --force,
+#      then run migrate.sh so a backup taken on older code is brought up to the
+#      head revision the checked-out code actually expects
 #   4. build backend + start the stack
-#   5. verify: /v1/health, alembic_version, HTTPS certificate + domain, admin 200
+#   5. verify: /v1/health, alembic head match, HTTPS certificate + domain, admin 200
+#
+# Public (DNS/HTTPS) checks FAIL the run: a migration is only reported as ready
+# when the public endpoints answer too. Pass --skip-public-checks for a pre-DNS
+# rehearsal run, which limits verification to the local checks.
 #
 # It never touches DNS. Switch DNS only after step 5 is green.
+#
+# Options:
+#   --bundle PATH      handoff tar.gz to unpack into deploy/
+#   --dry-run          print the plan, change nothing
+#   --yes, -y          no interactive confirmations
+#   --skip-restore     start with an empty database (no backup replay)
+#   --skip-public-checks  stop after the local checks (health + alembic head);
+#                         use it for a pre-DNS rehearsal, NOT for the final cut
 # ==============================================================================
 set -euo pipefail
 
@@ -30,6 +44,7 @@ BUNDLE=""
 DRY_RUN=0
 ASSUME_YES=0
 SKIP_RESTORE=0
+SKIP_PUBLIC_CHECKS=0
 
 if [[ -t 1 ]]; then
   C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_OK=$'\033[32m'
@@ -56,7 +71,8 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --skip-restore) SKIP_RESTORE=1; shift ;;
-    -h|--help) sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --skip-public-checks) SKIP_PUBLIC_CHECKS=1; shift ;;
+    -h|--help) sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $1 (try --help)" ;;
   esac
 done
@@ -246,10 +262,25 @@ fi
 mkdir -p "${DEPLOY_DIR}/backups"
 if [[ -n "${BACKUP_FILE}" && ${SKIP_RESTORE} -eq 0 ]]; then
   cp -p "${BACKUP_FILE}" "${DEPLOY_DIR}/backups/" 2>/dev/null || true
-  run "${DEPLOY_DIR}/scripts/restore_db.sh" --force "${BACKUP_FILE}"
+  # restore_db.sh stages the dump first and only swaps it into the live database
+  # name on an explicit --force; --yes is forwarded so an unattended migration is
+  # not silently downgraded to "staging only".
+  RESTORE_ARGS=(--force)
+  if [[ ${ASSUME_YES} -eq 1 ]]; then RESTORE_ARGS+=(--yes); fi
+  run "${DEPLOY_DIR}/scripts/restore_db.sh" "${RESTORE_ARGS[@]}" "${BACKUP_FILE}"
   [[ ${DRY_RUN} -eq 1 ]] || ok "database restored"
 elif [[ ${SKIP_RESTORE} -eq 1 ]]; then
   warn "--skip-restore given: starting with an empty database"
+fi
+
+# A backup taken on the OLD host is only as current as the code that made it.
+# Without this step the restored schema can lag behind the checked-out backend,
+# and the first request that touches a new column fails at runtime.
+if [[ -x "${DEPLOY_DIR}/scripts/migrate.sh" ]]; then
+  run "${DEPLOY_DIR}/scripts/migrate.sh"
+  [[ ${DRY_RUN} -eq 1 ]] || ok "alembic upgrade head applied after the restore"
+else
+  die "migrate.sh missing or not executable — cannot guarantee the schema matches the code"
 fi
 
 # ---------------------------------------------------------------- 4. build
@@ -306,37 +337,55 @@ fi
 info "alembic_version = ${ALEMBIC_VERSION:-<empty>}"
 [[ -n "${ALEMBIC_VERSION}" ]] || die "alembic_version is empty — refusing to report server ready"
 
-for d in "${API_DOMAIN:-}" "${ADMIN_DOMAIN:-}"; do
-  [[ -n "$d" ]] || continue
-  if getent hosts "$d" >/dev/null 2>&1; then
-    IP_NOW="$(getent hosts "$d" | awk '{print $1; exit}')"
-    info "${d} resolves to ${IP_NOW}"
-  else
-    warn "${d} does not resolve yet (expected until DNS is switched)"
-  fi
-done
+# The restored + migrated schema must be the head the checked-out code expects.
+EXPECTED_VERSION="$(ls "${REPO_DIR}"/backend/alembic/versions/*.py 2>/dev/null | sort | tail -1 | sed -E 's/.*\/([0-9]+_[^.]+)\.py/\1/')"
+if [[ -n "${EXPECTED_VERSION}" && "${ALEMBIC_VERSION}" != "${EXPECTED_VERSION}" ]]; then
+  die "alembic_version (${ALEMBIC_VERSION}) != latest migration in this checkout (${EXPECTED_VERSION}) — the stack is NOT ready"
+fi
+ok "alembic head matches the checked-out code (${EXPECTED_VERSION})"
 
-if [[ -n "${API_DOMAIN:-}" ]]; then
-  CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://${API_DOMAIN}/v1/health" 2>/dev/null || echo "000")"
+PUBLIC_FAILURES=()
+
+if [[ ${SKIP_PUBLIC_CHECKS} -eq 1 ]]; then
+  warn "--skip-public-checks given: DNS/HTTPS checks are skipped (local checks only)"
+else
+  for d in "${API_DOMAIN:-}" "${ADMIN_DOMAIN:-}"; do
+    [[ -n "$d" ]] || continue
+    if getent hosts "$d" >/dev/null 2>&1; then
+      IP_NOW="$(getent hosts "$d" | awk '{print $1; exit}')"
+      info "${d} resolves to ${IP_NOW}"
+    else
+      PUBLIC_FAILURES+=("${d} does not resolve")
+      warn "${d} does not resolve yet (expected until DNS is switched)"
+    fi
+  done
+fi
+
+if [[ ${SKIP_PUBLIC_CHECKS} -eq 0 && -n "${API_DOMAIN:-}" ]]; then
+  CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://${API_DOMAIN}/v1/health" 2>/dev/null || true)"
+  CODE="${CODE:-000}"
   info "https://${API_DOMAIN}/v1/health -> ${CODE}"
   case "${CODE}" in
     200) ok "public API reachable over HTTPS" ;;
-    000) warn "TLS/connection failed — check deploy/certs and DNS" ;;
-    *) warn "unexpected status ${CODE} — check nginx logs" ;;
+    000) PUBLIC_FAILURES+=("https://${API_DOMAIN}/v1/health unreachable"); warn "TLS/connection failed — check deploy/certs and DNS" ;;
+    *) PUBLIC_FAILURES+=("https://${API_DOMAIN}/v1/health status ${CODE}"); warn "unexpected status ${CODE} — check nginx logs" ;;
   esac
 fi
 
 # The admin console is the last mile of the migrate path: it serves the static
 # admin SPA over HTTPS. Pre-DNS this check necessarily warns only; after the
 # DNS switch it must return 200/3xx.
-if [[ -n "${ADMIN_DOMAIN:-}" ]]; then
-  CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://${ADMIN_DOMAIN}/" 2>/dev/null || echo "000")"
+if [[ ${SKIP_PUBLIC_CHECKS} -eq 0 && -n "${ADMIN_DOMAIN:-}" ]]; then
+  CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://${ADMIN_DOMAIN}/" 2>/dev/null || true)"
+  CODE="${CODE:-000}"
   info "https://${ADMIN_DOMAIN}/ -> ${CODE}"
   case "${CODE}" in
     200|301|302) ok "admin console reachable over HTTPS" ;;
-    000) warn "TLS/connection failed — check deploy/certs and DNS" ;;
-    *) warn "unexpected status ${CODE} — check nginx logs" ;;
+    000) PUBLIC_FAILURES+=("https://${ADMIN_DOMAIN}/ unreachable"); warn "TLS/connection failed — check deploy/certs and DNS" ;;
+    *) PUBLIC_FAILURES+=("https://${ADMIN_DOMAIN}/ status ${CODE}"); warn "unexpected status ${CODE} — check nginx logs" ;;
   esac
+elif [[ ${SKIP_PUBLIC_CHECKS} -eq 1 ]]; then
+  info "admin console check skipped (--skip-public-checks)"
 else
   warn "ADMIN_DOMAIN is not set; skipping admin console check"
 fi
@@ -367,6 +416,23 @@ for prefix in api admin; do
     warn "${prefix}: expires within 14 days"
   fi
 done
+
+if [[ ${SKIP_PUBLIC_CHECKS} -eq 1 ]]; then
+  printf '\n%sLocal checks passed — public checks were skipped.%s\n' "${C_BOLD}" "${C_RESET}"
+  printf '  alembic: %s\n' "${ALEMBIC_VERSION:-?}"
+  printf '  next:    re-run WITHOUT --skip-public-checks after the DNS switch\n'
+  exit 0
+fi
+
+if [[ ${#PUBLIC_FAILURES[@]} -gt 0 ]]; then
+  printf '\n%s%sMigration NOT verified.%s %schecks that failed:%s\n' "${C_BOLD}" "${C_ERR}" "${C_RESET}" "${C_BOLD}" "${C_RESET}" >&2
+  for f in "${PUBLIC_FAILURES[@]}"; do printf '  - %s\n' "$f" >&2; done
+  printf '  Local checks (health, alembic head) did pass; the public endpoints did not.
+' >&2
+  printf '  Rehearsal only? re-run with --skip-public-checks.
+' >&2
+  exit 1
+fi
 
 printf '\n%sServer is ready.%s\n' "${C_BOLD}" "${C_RESET}"
 printf '  alembic: %s\n' "${ALEMBIC_VERSION:-?}"

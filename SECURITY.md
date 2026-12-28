@@ -20,4 +20,4 @@ Do not open public issues for suspected security vulnerabilities. Report them pr
 5. **Refresh Token Family Protection:** Reusing a rotated refresh token revokes the entire token family.
 6. **Panel Credential Isolation:** Upstream panel URLs, admin keys, and probe subscriptions are never returned to client APIs.
 7. **Trial Tier Isolation:** Free trial accounts never receive Gaming group `7`.
-8. **Fail-Closed VPN State:** Android VPN status reports connected only when `libbox` and the TUN interface are actively running.
+8. **Fail-Closed VPN State:** Android VPN status reports connected only when `libbox` and the TUN interface are actively running **and** an independent exit-IP probe proves traffic actually rode the tunnel: a recorded direct-path baseline, a valid proxied answer, and the two addresses differing. A generic HTTP reachability check (e.g. `generate_204`) can be answered by a captive portal on the direct path, so it is recorded as a diagnostic hint only and never turns a failed verification into "connected". A tunnel that carries no traffic is torn down instead of staying up.

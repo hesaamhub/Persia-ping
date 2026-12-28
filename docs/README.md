@@ -8,7 +8,9 @@ This directory holds operational runbooks, Architecture Decision Records (ADRs),
 
 ### Operational Runbooks
 - [`runbooks/tls-renewal.md`](runbooks/tls-renewal.md) — ACME HTTP-01 webroot certificate issuance, renewal automation, Nginx reload, and Android CA SPKI pin safety.
-- [`runbooks/backup-restore.md`](runbooks/backup-restore.md) — AES-256 GPG encrypted PostgreSQL backups, off-host storage, dry-run verification, safe restore drills, and Alembic revision checks.
+- [`runbooks/backup-restore.md`](runbooks/backup-restore.md) — AES-256 GPG encrypted PostgreSQL backups, off-host storage, dry-run verification, staging-then-cutover restore, and Alembic revision checks.
+- [`runbooks/server-update.md`](runbooks/server-update.md) — In-place update of an already deployed host: backup, env guard, migrations, ordered rollback with explicit database-restore consent (Persian).
+- [`runbooks/android-release-qa.md`](runbooks/android-release-qa.md) — Release evidence: what `verify-release-apk.sh` proves about the signed APK, and the Android 8–15 device matrix (TUN, network switch, process kill, payment cold start).
 
 ### Architecture Decision Records (ADRs)
 - [`adr/README.md`](adr/README.md) — Product and platform invariants:

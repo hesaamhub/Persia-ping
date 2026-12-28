@@ -346,27 +346,36 @@ class ApiClient {
   /// even with a dead tunnel. This instead asks an independent "what is my IP?" service
   /// directly from the app — that request goes through the TUN — and requires the answer
   /// to differ from the address seen before connecting.
+  ///
+  /// All three conditions are required: a direct-path baseline, an answer through the
+  /// tunnel, and the two addresses differing. An HTTP reachability probe
+  /// (e.g. `generate_204`) is deliberately NOT part of this decision: a 204 can be
+  /// answered by any captive portal, captive DNS or transparent proxy on the direct
+  /// path, so it cannot evidence that traffic rode the tunnel. When the echo is blocked
+  /// it is still reported in [lastTunnelVerificationHint] for diagnosis, but it never
+  /// turns a failed verification into a success.
   String? lastTunnelVerificationHint;
 
   Future<bool> verifyTunnelChangedExit() async {
     final direct = _directExitAddress;
     final proxied = await _fetchExitIp(throughTunnel: true);
     if (proxied == null || proxied.isEmpty) {
+      // Keep the probe for diagnostics only. It does not gate the result: if the
+      // echo services are blocked the tunnel may still be working, so this must
+      // fail closed rather than guess.
       final reachable = await _probeReachableThroughTunnel();
-      if (reachable) {
-        lastTunnelVerificationHint = direct == null || direct.isEmpty
-            ? 'TUNNEL_HTTP_PROBE_OK_BASELINE_UNAVAILABLE'
-            : 'TUNNEL_HTTP_PROBE_OK_EXIT_IP_ECHO_BLOCKED';
-        return direct != null && direct.isNotEmpty;
-      }
-      lastTunnelVerificationHint = 'EXIT_IP_AND_HTTP_PROBES_UNREACHABLE';
+      lastTunnelVerificationHint = reachable
+          ? (direct == null || direct.isEmpty
+              ? 'EXIT_IP_ECHO_BLOCKED_HTTP_PROBE_OK_BASELINE_UNAVAILABLE'
+              : 'EXIT_IP_ECHO_BLOCKED_HTTP_PROBE_OK')
+          : 'EXIT_IP_ECHO_UNREACHABLE';
       return false;
     }
     // Without a direct-path baseline, a reachable IP echo proves connectivity but
     // cannot prove that traffic exited through the VPN. Keep that distinction
     // explicit rather than reporting the tunnel as verified.
     if (direct == null || direct.isEmpty) {
-      lastTunnelVerificationHint = 'DIRECT_BASELINE_UNAVAILABLE_TUNNEL_PROBE_OK';
+      lastTunnelVerificationHint = 'DIRECT_BASELINE_UNAVAILABLE';
       return false;
     }
     if (proxied == direct) {
@@ -377,6 +386,7 @@ class ApiClient {
     return true;
   }
 
+  /// Best-effort reachability probe, used only to enrich the failure hint.
   Future<bool> _probeReachableThroughTunnel() async {
     const urls = ['https://connectivitycheck.gstatic.com/generate_204'];
     for (final url in urls) {

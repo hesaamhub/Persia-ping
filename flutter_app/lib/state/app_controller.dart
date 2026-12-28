@@ -51,6 +51,11 @@ class AppController extends ChangeNotifier {
   String? errorMessage;
   String? infoMessage;
 
+  /// Failure of [bootstrap] only — the app cannot run without its stored
+  /// settings, so main.dart gates on this instead of reusing [errorMessage]
+  /// (which is also set by VPN/payment failures and would wrongly lock the app).
+  String? startupError;
+
   /// Bounded auto-reconnect machinery (see reconnect_policy.dart).
   final ReconnectMachine _reconnectMachine = ReconnectMachine();
   Timer? _reconnectTimer;
@@ -153,6 +158,7 @@ class AppController extends ChangeNotifier {
     initialized = false;
     busy = true;
     errorMessage = null;
+    startupError = null;
     notifyListeners();
     try {
       isPersian = await storage.readIsPersian();
@@ -187,7 +193,7 @@ class AppController extends ChangeNotifier {
         }
       }
     } catch (_) {
-      errorMessage = isPersian
+      startupError = isPersian
           ? 'راه‌اندازی برنامه ناموفق بود. دوباره تلاش کنید.'
           : 'App startup failed. Please try again.';
     } finally {

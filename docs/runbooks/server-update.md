@@ -19,7 +19,9 @@ git fetch origin && git checkout main && git pull --ff-only origin main
 ./deploy/scripts/update_server.sh              # اجرای واقعی (قبل از هر فاز تأیید می‌گیرد)
 ```
 
-گزینه‌ها: `--yes` (بدون پرسش)، `--skip-backup` (توصیه نمی‌شود)، `--no-rollback`، `--branch NAME`، `--env-file PATH`.
+گزینه‌ها: `--yes` (بدون پرسش)، `--skip-backup` (توصیه نمی‌شود)، `--no-rollback`،
+`--no-db-restore` (هرگز دیتابیس را restore نکن)، `--restore-db` (مجوز صریح restore در اجرای
+غیرتعاملی)، `--branch NAME`، `--env-file PATH`.
 
 اگر اسکریپت جایی خطا داد، همین بخش‌های دستی پایین را برای تشخیص به‌کار ببر.
 
@@ -173,21 +175,42 @@ curl -fsS -o /dev/null -w '%{http_code}\n' https://<ADMIN_DOMAIN>/
 
 ## ۷) اگر چیزی خراب شد — برگشت
 
-`update_server.sh` در صورت خطای پس از سوییچ به کد جدید، خودش کد را به نسخهٔ قبلی برمی‌گرداند
-(`git reset --hard <pre-update-HEAD>`)، `.env` را از بکاپ بازیابی می‌کند و `backend`+`nginx` را روی
-کد قدیمی بازمی‌سازد. برگشت دیتابیس هم می‌تواند خودکار بشود، اما **نه به‌صورت صامت**:
+`update_server.sh` در صورت خطای پس از سوییچ به کد جدید، rollback را با این **ترتیب** انجام
+می‌دهد (ترتیب مهم است؛ قبلاً کد قدیمی قبل از restore روشن می‌شد):
 
-- اگر ترمینالی تعاملی بودی، قبل از اجرای restore می‌پرسد فعلاً دیتابیس را بازیابی کنی یا نه — `y` اجرای فوری انجام می‌دهد، `N` به شما اجازهٔ تصمیم می‌دهد.
-- در اجراهای غیرتعاملی (`--yes` یا stdin سیمی) هیچ‌وقت صامتاً restore نمی‌شود — فقط هشدار و دستور دستی چاپ می‌کند.
-- می‌توانید با `--no-db-restore` restore را کاملاً غیرفعال کنید.
-- اسکریپت dry-run فقط نشان می‌دهد که در صورت خطا دیتابیس چه کاری خواهد شد.
+1. `git reset --hard <pre-update-HEAD>` و بازیابی `.env` از بکاپ.
+2. **توقف writerها**: `docker compose stop backend nginx` — تا وقتی تصمیم دیتابیس گرفته نشده
+   هیچ ریکوئستی اسکیما را تغییر نمی‌دهد.
+3. **خواندن revision واقعی دیتابیس** (`select version_num from alembic_version`) و مقایسه با
+   head مایگریشن‌های همان نسخهٔ قدیمی (`git ls-tree <OLD_REF> backend/alembic/versions/`).
+   اگر برابر باشند اصلاً restore لازم نیست و پیام «no restore needed» چاپ می‌شود.
+4. **restore فقط با مجوز صریح اپراتور**، پیش از روشن‌کردن کد قدیمی:
+   - ترمینال تعاملی: با نمایش revision فعلی و revision مورد انتظار می‌پرسد (`y/N`).
+   - اجرای غیرتعاملی (stdin نه tty): هیچ‌وقت صامتاً restore نمی‌کند؛ پیام امن + دستور دستی
+     چاپ می‌کند و کد قدیمی را روی همان اسکیما بالا می‌آورد.
+   - برای اجازهٔ از پیش‌داده‌شده در CI/اسکریپت: `--restore-db` (تنها راه restore خودکار در
+     اجرای غیرتعاملی).
+   - `--no-db-restore` یعنی هرگز restore نکن.
+   - `--restore-db` با `--no-db-restore` یا با `--skip-backup` در تضاد است و اسکریپت همان‌جا
+     رد می‌شود.
+5. اگر restore **شکست بخورد** عمداً خارج می‌شود و backend را بالا **نمی‌آورد** (اسکیما ممکن است
+   نصفه باشد)؛ دستورهای بازیابی دستی چاپ می‌شود.
+6. فقط حالا کانتینرهای کد قدیمی build و start می‌شوند.
 
-برای restore دستی:
+اسکریپت در حالت dry-run هم همین مراحل را با پیشوند `[dry-run]` نشان می‌دهد و چیزی تغییر
+نمی‌دهد.
+
+برای restore دستی (خودش دو فاز است — اول staging، بعد cutover با rename؛ توضیح کامل در
+[`backup-restore.md`](backup-restore.md)):
 
 ```bash
-# توجه: این کار دیتابیس را به وضعیت بکاپ برمی‌گرداند و داده‌های بعد از بکاپ از دست می‌رود
+# فاز ۱: فقط staging و بررسی — به دیتابیس پروداکشن دست نمی‌زند
 cd /opt/persia-ping/deploy
-./scripts/restore_db.sh --force backups/persiaping_<TIMESTAMP>.sql.gz.gpg
+./scripts/restore_db.sh backups/persiaping_<TIMESTAMP>.sql.gz.gpg
+
+# فاز ۲: cutover (backend/nginx را خودش stop می‌کند و نسخهٔ قبلی را به‌عنوان
+# persiaping_restore_prev نگه می‌دارد تا بتوان فوراً برگشت)
+./scripts/restore_db.sh --force --yes backups/persiaping_<TIMESTAMP>.sql.gz.gpg
 ```
 
 اگر می‌خواهید کلا rollback نکنید (مثلاً بخواهید کد جدید را نگه دارید): `--no-rollback` — در این صورت اسکریپت کد و فایل‌های بکاپ نگه‌داری می‌شود و برگشتی انجام نمی‌شود.

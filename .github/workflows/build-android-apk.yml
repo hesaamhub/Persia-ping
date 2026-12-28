@@ -170,7 +170,7 @@ jobs:
 
       - name: Set up Go (${{ env.GO_VERSION }})
         if: steps.cache-libbox.outputs.cache-hit != 'true'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
 

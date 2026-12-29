@@ -289,5 +289,8 @@ dependencies {
     implementation("androidx.core:core:1.17.0")
 
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
-    androidTestImplementation("androidx.test.core:core:1.6.1")
+    // AndroidX Test core is published as the artifact "core" of the "androidx.test" group.
+    // "androidx.test.core:core" is not a real coordinate (no such group id exists), so this
+    // line failed dependency resolution and red-lit the androidTest compile step on every PR.
+    androidTestImplementation("androidx.test:core:1.6.1")
 }

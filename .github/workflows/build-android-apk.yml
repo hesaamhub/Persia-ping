@@ -188,7 +188,10 @@ jobs:
           while IFS= read -r line; do
             [[ -z "$line" ]] && continue
             emit "$line"
-          done < <(grep -hE '^e: |Unresolved reference|ScriptCompilationError|error: cannot|What went wrong' "${present[@]}" 2>/dev/null | head -n 12 || true)
+          # grep -A over the Gradle cause block: "What went wrong:" is followed by the
+          # actual reason (unresolvable dependency, task failure), which no keyword pattern
+          # on the header line alone would show.
+          done < <(grep -hA 6 -E 'What went wrong|^e: |Unresolved reference|ScriptCompilationError|error: cannot|Could not (resolve|find|download)|Compilation failed' "${present[@]}" 2>/dev/null | grep -vE '^--$' | head -n 24 || true)
 
   build-libbox:
     name: Build official sing-box libbox.aar (v1.11.15)

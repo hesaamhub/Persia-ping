@@ -235,3 +235,42 @@ def test_android_debug_build_still_runs_on_pull_requests() -> None:
     assert re.search(r"if:\s*github\.event_name\s*!=\s*'pull_request'", wf), (
         "the signing job must stay gated off pull requests so secrets are never exposed"
     )
+
+
+def test_android_test_coordinates_are_real_artifacts() -> None:
+    """AndroidX publishes the Test core library as the `core` artifact of the `androidx.test`
+    group; `androidx.test.core:core` is a group id that does not exist, and Gradle only trips on
+    it while resolving the androidTest classpath - which is how the PR-only debug leg stayed red
+    across releases. (Note `androidx.core:core` *is* a real coordinate, so a generic
+    "group must not end with the artifact name" heuristic would be wrong here.)"""
+    gradle = GRADLE_SCRIPT.read_text()
+    # The explanatory comment in the build script quotes the broken coordinate, so only
+    # executable lines may be scanned (the same trap as the java.time guard above).
+    code = "\n".join(
+        line for line in gradle.splitlines() if not line.lstrip().startswith(("//", "/*", "*"))
+    )
+    assert "androidx.test.core:" not in code, (
+        "'androidx.test.core' is not a published AndroidX group id"
+    )
+    coords = set(
+        m.groups()
+        for m in re.finditer(
+            r'(?:implementation|testImplementation|androidTestImplementation)\("([^"]+):([^"]+):([^"]+)"\)',
+            gradle,
+        )
+    )
+    assert ("androidx.test", "core", "1.6.1") in coords, f"androidTest core dependency missing: {sorted(coords)}"
+    assert ("androidx.test.ext", "junit", "1.2.1") in coords, f"androidTest JUnit extension missing: {sorted(coords)}"
+    assert ("androidx.core", "core", "1.17.0") in coords, (
+        "NotificationCompat lives in androidx.core; it must stay declared explicitly"
+    )
+
+
+def test_android_failure_reporter_surfaces_the_gradle_cause_block() -> None:
+    """`What went wrong:` is the only place Gradle prints the actionable reason, and a keyword grep
+    for compiler lines alone misses dependency-resolution failures entirely (the androidTest break
+    produced no `e:` line at all). The reporter must expand that block."""
+    wf = ANDROID_WORKFLOW.read_text()
+    assert "grep -hA 6" in wf, "the reporter must print the lines after 'What went wrong', not the header"
+    assert "Could not (resolve|find|download)" in wf, "resolution failures must be matched"
+    assert "grep -vE '^--$'" in wf, "grep's group separator must not be emitted as an annotation"

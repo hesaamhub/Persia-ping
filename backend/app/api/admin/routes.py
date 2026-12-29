@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import logging
 import secrets
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +40,7 @@ from app.models import (
     Device,
     Order,
     PanelAccount,
+    PanelSyncJob,
     Payment,
     Plan,
     PromoCode,
@@ -76,6 +79,15 @@ from app.services.normalizer import (
     normalize_server_catalog,
 )
 from app.services.panel_client import PanelClient
+from app.services.panel_sync import (
+    PANEL_BACKOFF_BASE_SECONDS,
+    PROVISION,
+    REVOKE,
+    account_provisioning_payload,
+    dedup_key,
+    enqueue_panel_job,
+    process_panel_sync_jobs,
+)
 from app.services.provisioning import (
     ProvisioningError,
     _ensure_panel_slots,
@@ -92,6 +104,7 @@ from app.services.security_policy import (
 )
 
 router = APIRouter(prefix="/admin/api", tags=["admin"])
+logger = logging.getLogger(__name__)
 _DUMMY_ADMIN_PASSWORD_HASH: str | None = None
 
 DEFAULT_REMOTE_CONFIG: dict[str, Any] = {
@@ -137,6 +150,22 @@ async def _count_pending_failed_revocations(db: AsyncSession) -> int:
         select(func.count(PanelAccount.id)).where(PanelAccount.needs_revoke_retry.is_(True))
     )
     return int(total or 0)
+
+
+async def _panel_sync_metrics(db: AsyncSession) -> dict[str, int]:
+    """Outbox depth by state — what an operator needs to see before users complain."""
+    rows = (
+        await db.execute(
+            select(PanelSyncJob.status, func.count(PanelSyncJob.id)).group_by(PanelSyncJob.status)
+        )
+    ).all()
+    counts = {str(state): int(total) for state, total in rows}
+    return {
+        "pending_jobs": counts.get("pending", 0),
+        "failed_jobs": counts.get("failed", 0),
+        "succeeded_jobs": counts.get("succeeded", 0),
+        "superseded_jobs": counts.get("superseded", 0),
+    }
 
 
 async def _build_normalized_catalog_snapshot(
@@ -224,7 +253,9 @@ async def admin_login(
     admin_ttl = max(5, int(sec_policy.get("admin_session_ttl_minutes", settings.JWT_ACCESS_TTL_MINUTES)))
 
     username = body.username.strip()
-    username_key = username.lower()
+    # casefold, not lower: the two admin endpoints must derive identical rate-limit
+    # buckets for the same account, otherwise casing splits the attacker's budget.
+    username_key = username.casefold()
     try:
         # Before password verification only apply per-IP throttling: a username
         # keyed limit here lets an attacker remotely lock out that administrator.
@@ -236,26 +267,9 @@ async def admin_login(
             headers={"Retry-After": str(exc.retry_after_seconds)},
         )
 
-    admin = await db.scalar(
-        select(AdminUser).where(AdminUser.username == username, AdminUser.is_active.is_(True))
-    )
-    # Avoid PBKDF2 on the async event loop and equalize the unknown-user path.
-    global _DUMMY_ADMIN_PASSWORD_HASH
-    if _DUMMY_ADMIN_PASSWORD_HASH is None:
-        _DUMMY_ADMIN_PASSWORD_HASH = await asyncio.to_thread(
-            hash_password, secrets.token_urlsafe(32)
-        )
-    candidate_hash = admin.password_hash if admin else _DUMMY_ADMIN_PASSWORD_HASH
-    password_ok = await asyncio.to_thread(verify_password, body.password, candidate_hash)
-    if not admin or not password_ok:
+    admin = await _verify_admin_password(db, username=username, password=body.password, settings=settings)
+    if admin is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-    try:
-        stored_iterations = int(admin.password_hash.split("$", 2)[1])
-    except (IndexError, ValueError):
-        stored_iterations = 0
-    if stored_iterations < 600_000:
-        admin.password_hash = await asyncio.to_thread(hash_password, body.password)
-        await db.commit()
 
     encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
 
@@ -331,6 +345,7 @@ async def admin_login(
         settings=settings,
         role="admin",
         ttl_minutes=admin_ttl,
+        session_version=admin.session_version,
     )
     return {
         "totp_setup_required": False,
@@ -339,6 +354,51 @@ async def admin_login(
         "expires_in_seconds": admin_ttl * 60,
         "admin": _serialize_admin(admin),
     }
+
+
+async def _verify_admin_password(
+    db: AsyncSession,
+    *,
+    username: str,
+    password: str,
+    settings: Settings,
+) -> Optional[AdminUser]:
+    """Shared, timing-equalised credential check for the two admin login entry points.
+
+    Both POST /auth/login and POST /auth/totp/confirm verify the same password, so they
+    must fail the same way and cost the same:
+
+    * the username is looked up case-insensitively after the same normalisation the
+      stored value went through, so ``Admin`` and ``admin`` cannot be distinguished —
+      and cannot be used as separate rate-limit buckets;
+    * an unknown username still runs one full PBKDF2 against a dummy hash of identical
+      cost, so response time does not reveal whether an account exists;
+    * PBKDF2 (600k iterations) never runs on the event loop — it is offloaded to a
+      thread and the loop stays responsive while it runs.
+
+    Returns the AdminUser on success, or None on any credential failure. The caller is
+    responsible for raising the single canonical 401.
+    """
+    global _DUMMY_ADMIN_PASSWORD_HASH
+    normalized = username.strip().casefold()
+    admin = await db.scalar(
+        select(AdminUser).where(func.lower(AdminUser.username) == normalized, AdminUser.is_active.is_(True))
+    )
+    if _DUMMY_ADMIN_PASSWORD_HASH is None:
+        _DUMMY_ADMIN_PASSWORD_HASH = await asyncio.to_thread(hash_password, secrets.token_urlsafe(32))
+    candidate_hash = admin.password_hash if admin is not None else _DUMMY_ADMIN_PASSWORD_HASH
+    password_ok = await asyncio.to_thread(verify_password, password, candidate_hash)
+    if admin is None or not password_ok:
+        return None
+    # Transparently upgrade hashes written with a weaker work factor.
+    try:
+        stored_iterations = int(admin.password_hash.split("$", 2)[1])
+    except (IndexError, ValueError):
+        stored_iterations = 0
+    if stored_iterations < 600_000:
+        admin.password_hash = await asyncio.to_thread(hash_password, password)
+        await db.commit()
+    return admin
 
 
 @router.post("/auth/totp/confirm")
@@ -355,7 +415,9 @@ async def admin_confirm_totp(
     admin_ttl = max(5, int(sec_policy.get("admin_session_ttl_minutes", settings.JWT_ACCESS_TTL_MINUTES)))
 
     username = body.username.strip()
-    username_key = username.lower()
+    # Same normalisation as the password check and the login route, so "Admin" and
+    # "admin" cannot be used to split one attacker's budget across two buckets.
+    username_key = username.casefold()
     try:
         await limiter.hit(f"admin_totp_confirm_ip:{ip}", limit=5, window_seconds=300)
         if username_key:
@@ -367,10 +429,10 @@ async def admin_confirm_totp(
             headers={"Retry-After": str(exc.retry_after_seconds)},
         )
 
-    admin = await db.scalar(
-        select(AdminUser).where(AdminUser.username == username, AdminUser.is_active.is_(True))
-    )
-    if not admin or not verify_password(body.password, admin.password_hash):
+    # Shared with POST /auth/login: constant-cost lookup + PBKDF2 off the event loop, so
+    # an unknown username cannot be distinguished by latency or by CPU load on the loop.
+    admin = await _verify_admin_password(db, username=username, password=body.password, settings=settings)
+    if admin is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
     if admin.totp_enabled:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="2FA is already enabled")
@@ -406,6 +468,7 @@ async def admin_confirm_totp(
         settings=settings,
         role="admin",
         ttl_minutes=admin_ttl,
+        session_version=admin.session_version,
     )
     return {
         "totp_enabled": True,
@@ -522,6 +585,7 @@ async def admin_overview(
 
     catalog_snapshot = await _build_normalized_catalog_snapshot(db, panel_client, settings)
     failed_panel_revocations = await _count_pending_failed_revocations(db)
+    panel_sync = await _panel_sync_metrics(db)
 
     trial_groups = trial_cfg.get("trial_group_ids", [1, 6])
     trial_gaming_excluded = 7 not in trial_groups
@@ -578,6 +642,17 @@ async def admin_overview(
             "target_tab": "security",
         },
         {
+            "id": "panel_sync_queue",
+            "title": "No panel synchronisation work is stuck",
+            "detail": (
+                f"{panel_sync['pending_jobs']} queued, {panel_sync['failed_jobs']} exhausted"
+                if panel_sync["pending_jobs"] or panel_sync["failed_jobs"]
+                else "Panel outbox is empty"
+            ),
+            "passed": panel_sync["failed_jobs"] == 0,
+            "target_tab": "servers",
+        },
+        {
             "id": "maintenance_off",
             "title": "App maintenance kill-switch disabled",
             "detail": "Maintenance mode is OFF (live traffic allowed)" if not remote_cfg.get("maintenance_mode") else "Maintenance mode is currently ON",
@@ -617,6 +692,8 @@ async def admin_overview(
             "probed_servers_total": catalog_snapshot["total_servers"],
             "servers_by_category": catalog_snapshot["servers_by_category"],
             "failed_panel_revocations": failed_panel_revocations,
+            "panel_sync_pending_jobs": panel_sync["pending_jobs"],
+            "panel_sync_failed_jobs": panel_sync["failed_jobs"],
         },
         "gateway": {
             "provider": "tetra98",
@@ -750,14 +827,18 @@ async def admin_extend_user(
         db.add(sub)
         await db.flush()
 
-    await _ensure_panel_slots(
-        db=db,
-        user=user,
-        sub=sub,
-        bind_device=None,
-        panel_client=panel_client,
-        settings=settings,
-    )
+    try:
+        await _ensure_panel_slots(
+            db=db,
+            user=user,
+            sub=sub,
+            bind_device=None,
+            panel_client=panel_client,
+            settings=settings,
+        )
+    except Exception as exc:  # noqa: BLE001 - entitlement is committed, panel sync is queued
+        logger.warning("panel extend deferred for user %s: %s", user.id, exc)
+    provisioning = await account_provisioning_payload(db, user.id, sub)
 
     db.add(
         AuditLog(
@@ -770,7 +851,16 @@ async def admin_extend_user(
         )
     )
     await db.commit()
-    return {"extended": True, "expires_at": sub.expires_at.isoformat(), "max_devices": sub.max_devices}
+    payload: dict[str, Any] = {
+        "extended": True,
+        "expires_at": sub.expires_at.isoformat(),
+        "max_devices": sub.max_devices,
+        **provisioning,
+    }
+    if provisioning.get("provisioning_status") in ("pending", "degraded"):
+        payload["panel_sync_pending"] = True
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload)
+    return payload
 
 
 @router.post("/users/{user_id}/block")
@@ -780,7 +870,8 @@ async def admin_block_user(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
-) -> dict[str, Any]:
+    settings: Settings = Depends(get_settings),
+) -> Any:
     _require_roles(admin, "operations", "support")
     user = await db.get(User, user_id)
     if not user or user.status == "deleted":
@@ -809,19 +900,50 @@ async def admin_block_user(
             )
         )
     ).all()
+    queued: list[tuple[PanelAccount, int]] = []
     for acc in accounts:
-        target_status = "disabled" if body.blocked else "active"
-        acc.status = target_status
-        try:
-            await panel_client.modify_user(
-                username=acc.panel_username,
-                data_limit_bytes=acc.data_limit_bytes,
-                expire=acc.expires_at,
-                group_ids=list(acc.group_ids),
-                status=target_status,
-            )
-        except Exception:
-            pass
+        # A new intent is a new generation: the revocation cannot be "undone" by an
+        # older queued provision, and a later unblock queues its own fresh operation
+        # instead of just clearing a flag and hoping the panel call is retried.
+        acc.generation = int(acc.generation or 1) + 1
+        if body.blocked:
+            # Local revocation lands first and is durable even if the panel is down:
+            # drop the cached credential, mark the slot disabled, and require the
+            # session to be re-provisioned before the slot can serve traffic again.
+            acc.status = "disabled"
+            acc.encrypted_sub_url = None
+            acc.needs_revoke_retry = True
+            acc.revoke_retry_operation = REVOKE
+            acc.revoke_retry_after = now
+        else:
+            # Unblock does NOT hand the slot back as usable: it stays 'pending' until
+            # the upstream account is re-activated and a fresh subscription URL arrives.
+            acc.status = "pending"
+            acc.needs_revoke_retry = True
+            acc.revoke_retry_operation = PROVISION
+            acc.revoke_retry_after = now
+        await enqueue_panel_job(
+            db=db,
+            user_id=user.id,
+            operation=REVOKE if body.blocked else PROVISION,
+            generation=acc.generation,
+            subscription_id=acc.subscription_id,
+            panel_account_id=acc.id,
+            slot_index=acc.slot_index,
+            panel_username=acc.panel_username,
+            payload=(
+                {}
+                if body.blocked
+                else {
+                    "group_ids": [int(g) for g in (acc.group_ids or [])],
+                    "data_limit_bytes": acc.data_limit_bytes,
+                    "expires_at": acc.expires_at.isoformat(),
+                    "reset_daily": False,
+                }
+            ),
+            next_attempt_at=now,
+        )
+        queued.append((acc, acc.generation))
 
     db.add(
         AuditLog(
@@ -830,11 +952,85 @@ async def admin_block_user(
             action="admin.user_blocked" if body.blocked else "admin.user_unblocked",
             target_type="user",
             target_id=user.id,
-            metadata_json={"reason": body.reason},
+            metadata_json={
+                "reason": body.reason,
+                "slot_count": len(accounts),
+                "panel_sync": "pending",
+                "generations": {str(acc.slot_index): gen for acc, gen in queued},
+            },
         )
     )
+    # Commit BEFORE touching the panel: the local cutoff must never be lost because an
+    # upstream call raised, and the queued jobs are already durable at this point.
     await db.commit()
-    return {"user_id": user.id, "status": user.status}
+
+    still_pending: list[int] = []
+    for acc, generation in queued:
+        try:
+            if body.blocked:
+                await panel_client.revoke_user_subscription(acc.panel_username)
+                succeeded = True
+            else:
+                resp = await panel_client.modify_user(
+                    username=acc.panel_username,
+                    data_limit_bytes=acc.data_limit_bytes,
+                    expire=acc.expires_at,
+                    group_ids=list(acc.group_ids),
+                    status="active",
+                )
+                sub_url = str(resp.get("subscription_url", "") or "")
+                # Re-activation alone is not enough: without a fresh subscription URL the
+                # slot is still not usable, so the job stays queued.
+                succeeded = bool(sub_url)
+                if succeeded:
+                    acc.encrypted_sub_url = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY).encrypt(sub_url)
+                    acc.status = "active"
+                    acc.needs_revoke_retry = False
+                    acc.revoke_retry_operation = None
+                    acc.revoke_retry_after = None
+        except Exception as exc:  # noqa: BLE001 - panel outage must not lose the cutoff
+            logger.warning("panel %s failed for slot %s of user %s: %s",
+                           "revoke" if body.blocked else "enable", acc.slot_index, user.id, exc)
+            succeeded = False
+
+        job = await db.scalar(
+            select(PanelSyncJob).where(
+                PanelSyncJob.dedup_key == dedup_key(
+                    acc.subscription_id, acc.slot_index,
+                    REVOKE if body.blocked else PROVISION, generation,
+                )
+            )
+        )
+        if succeeded:
+            if job is not None:
+                job.status = "succeeded"
+                job.completed_at = datetime.now(timezone.utc)
+                job.last_error = None
+            if body.blocked:
+                # Upstream confirmed: the retry bookkeeping is no longer needed.
+                acc.needs_revoke_retry = False
+                acc.revoke_retry_operation = None
+                acc.revoke_retry_after = None
+        else:
+            if job is not None:
+                job.next_attempt_at = datetime.now(timezone.utc)
+                job.last_error = "inline panel call failed during admin block/unblock"
+            acc.needs_revoke_retry = True
+            acc.revoke_retry_operation = REVOKE if body.blocked else PROVISION
+            acc.revoke_retry_after = datetime.now(timezone.utc) + timedelta(seconds=PANEL_BACKOFF_BASE_SECONDS)
+            still_pending.append(acc.slot_index)
+        await db.commit()
+
+    payload: dict[str, Any] = {"user_id": user.id, "status": user.status}
+    if still_pending:
+        # Honest answer: the local cutoff is applied, but the panel side is not yet.
+        payload["panel_sync_pending"] = True
+        payload["pending_slots"] = still_pending
+        payload["message"] = (
+            "Account state updated locally; panel synchronisation is queued and will be retried."
+        )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload)
+    return payload
 
 
 @router.post("/users/{user_id}/panel/sync")
@@ -955,8 +1151,9 @@ async def admin_update_user_subscription(
             panel_client=panel_client,
             settings=settings,
         )
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - queued outbox job will finish the sync
+        logger.warning("panel subscription update deferred for user %s: %s", user.id, exc)
+    provisioning = await account_provisioning_payload(db, user.id, sub)
 
     db.add(
         AuditLog(
@@ -969,13 +1166,18 @@ async def admin_update_user_subscription(
         )
     )
     await db.commit()
-    return {
+    payload = {
         "user_id": user.id,
         "kind": sub.kind,
         "max_devices": sub.max_devices,
         "group_ids": sub.group_ids,
         "expires_at": sub.expires_at.isoformat(),
+        **provisioning,
     }
+    if provisioning.get("provisioning_status") in ("pending", "degraded"):
+        payload["panel_sync_pending"] = True
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload)
+    return payload
 
 
 @router.post("/users/{user_id}/devices/revoke-all")
@@ -1030,12 +1232,15 @@ async def admin_delete_user(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
 ) -> None:
     _require_roles(admin)  # super_admin only
     user = await db.get(User, user_id)
     if not user or user.status == "deleted":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    await delete_user_account(db=db, user=user, panel_client=panel_client)
+    await delete_user_account(
+        db=db, user=user, panel_client=panel_client, settings=settings
+    )
     db.add(
         AuditLog(
             actor_type="admin",
@@ -1294,6 +1499,16 @@ async def admin_update_plan(
     if body.is_active is not None:
         plan.is_active = body.is_active
 
+    groups_changed = False
+    if body.group_ids is not None and list(plan.group_ids or []) != list(body.group_ids):
+        # Decision (ADR-007 in docs/adr/README.md): a plan's group list is an entitlement
+        # template, copied onto the subscription when an order is created. Editing it changes FUTURE orders only; already-issued subscriptions
+        # keep the groups they were sold with, so a price/entitlement fix cannot silently
+        # revoke a paid customer's Gaming access mid-period. Revoking an existing
+        # subscription stays an explicit action: PATCH /users/{id}/subscription.
+        groups_changed = True
+        plan.group_ids = list(body.group_ids)
+
     db.add(
         AuditLog(
             actor_type="admin",
@@ -1305,6 +1520,9 @@ async def admin_update_plan(
                 "price_toman": plan.price_toman,
                 "max_devices": plan.max_devices,
                 "is_active": plan.is_active,
+                "group_ids": plan.group_ids,
+                "group_ids_changed": groups_changed,
+                "affects": "future orders only; existing subscriptions unchanged" if groups_changed else "n/a",
             },
         )
     )
@@ -1315,6 +1533,8 @@ async def admin_update_plan(
         "max_devices": plan.max_devices,
         "name_fa": plan.name_fa,
         "name_en": plan.name_en,
+        "group_ids": list(plan.group_ids or []),
+        "groups_apply_to": "future_orders",
     }
 
 
@@ -1625,6 +1845,7 @@ async def admin_create_user(
         )
         db.add(sub)
         await db.flush()
+        provisioning = None
         try:
             await _ensure_panel_slots(
                 db=db,
@@ -1634,14 +1855,18 @@ async def admin_create_user(
                 panel_client=panel_client,
                 settings=settings,
             )
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - the user row is already committed
+            # Never pretend the panel side worked. The local account/subscription and its
+            # queued outbox jobs survive; the worker finishes the job.
+            logger.warning("provisioning deferred for new user %s: %s", user.id, exc)
+        provisioning = await account_provisioning_payload(db, user.id, sub)
         sub_payload = {
             "kind": sub.kind,
             "status": sub.status,
             "max_devices": sub.max_devices,
             "group_ids": sub.group_ids,
             "expires_at": sub.expires_at.isoformat(),
+            **provisioning,
         }
 
     db.add(
@@ -1655,7 +1880,7 @@ async def admin_create_user(
         )
     )
     await db.commit()
-    return {
+    payload = {
         "id": user.id,
         "email": user.email,
         "status": user.status,
@@ -1664,6 +1889,9 @@ async def admin_create_user(
         "subscription": sub_payload,
         "created_at": user.created_at.isoformat(),
     }
+    if (sub_payload or {}).get("provisioning_status") in ("pending", "degraded"):
+        payload["panel_sync_pending"] = True
+    return payload
 
 
 @router.get("/users/{user_id}/devices")
@@ -1752,7 +1980,7 @@ async def admin_create_plan(
         duration_days=body.duration_days,
         max_devices=body.max_devices,
         data_limit_bytes=None,
-        group_ids=body.group_ids or [1, 6, 7],
+        group_ids=list(body.group_ids),
         price_toman=body.price_toman,
         is_active=body.is_active,
         sort_order=len(existing_plans) + 1,
@@ -1766,7 +1994,7 @@ async def admin_create_plan(
             action="admin.plan_created",
             target_type="plan",
             target_id=plan.id,
-            metadata_json={"code": plan.code, "price_toman": plan.price_toman},
+            metadata_json={"code": plan.code, "price_toman": plan.price_toman, "group_ids": plan.group_ids},
         )
     )
     await db.commit()
@@ -1978,14 +2206,52 @@ async def admin_probe_upstream(
     }
 
 
+@router.get("/panel/sync-jobs")
+async def admin_panel_sync_jobs(
+    admin: AdminUser = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+    job_status: Optional[str] = Query(default=None, alias="status"),
+    user_id: Optional[str] = Query(default=None, max_length=36),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> list[dict[str, Any]]:
+    """Queue inspection: what the panel still owes, for whom, and how many tries."""
+    _ = admin
+    stmt = select(PanelSyncJob).order_by(PanelSyncJob.next_attempt_at.asc()).limit(limit)
+    if job_status:
+        stmt = stmt.where(PanelSyncJob.status == job_status)
+    if user_id:
+        stmt = stmt.where(PanelSyncJob.user_id == user_id)
+    rows = (await db.scalars(stmt)).all()
+    return [
+        {
+            "id": job.id,
+            "user_id": job.user_id,
+            "slot_index": job.slot_index,
+            "operation": job.operation,
+            "generation": job.generation,
+            "status": job.status,
+            "attempts": job.attempts,
+            "max_attempts": job.max_attempts,
+            "next_attempt_at": job.next_attempt_at.isoformat(),
+            "last_error": job.last_error,
+        }
+        for job in rows
+    ]
+
+
 @router.post("/panel/retry-revocations")
 async def admin_retry_panel_revocations(
     admin: AdminUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
+    """Force-run the durable panel queue now instead of waiting for the next sweep."""
     _require_roles(admin, "operations")
     summary = await retry_failed_panel_revocations(db=db, panel_client=panel_client, force_due=True)
+    summary["panel_sync_jobs"] = await process_panel_sync_jobs(
+        db=db, panel_client=panel_client, settings=settings
+    )
     db.add(
         AuditLog(
             actor_type="admin",

@@ -10,7 +10,7 @@ on:
       - 'deploy/.env.example'
       - 'scripts/check-env-parity.sh'
       - 'deploy/**'
-      - 'docs/SECURITY.md'
+      - 'docs/**'
       - 'SECURITY.md'
       - '.github/workflows/backend-ci.yml'
   pull_request:
@@ -22,7 +22,7 @@ on:
       - 'deploy/.env.example'
       - 'scripts/check-env-parity.sh'
       - 'deploy/**'
-      - 'docs/SECURITY.md'
+      - 'docs/**'
       - 'SECURITY.md'
       - '.github/workflows/backend-ci.yml'
   workflow_dispatch:

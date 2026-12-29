@@ -66,8 +66,29 @@ class GuardPanelClientTests(unittest.IsolatedAsyncioTestCase):
             config = await client.fetch_singbox_subscription(result["subscription_url"], "user_test")
             self.assertEqual(config["outbounds"][0]["type"], "vmess")
             self.assertEqual(config["outbounds"][0]["tag"], "Frankfurt 1")
-            self.assertEqual(client.group_id_for_tag("🇹🇷 Turkey Gaming"), 7)
-            self.assertEqual(client.group_id_for_tag("🇩🇪 Frankfurt"), 1)
+            # Group attribution must never read the display name again: a node called
+            # "Turkey Gaming" must not be handed out as paid-only Gaming group 7.
+            self.assertIsNone(client.group_id_for_tag("🇹🇷 Turkey Gaming"))
+            self.assertIsNone(client.group_id_for_tag("🇩🇪 Frankfurt"))
+            # …and an entry whose service Persia Ping does not know stays unmapped, so the
+            # caller drops it instead of defaulting it to group 1.
+            self.assertIsNone(client.group_id_for_entry({"tag": "Alien", "pp_service_id": 999}))
+            # A service Persia Ping assigns itself resolves to the base group…
+            self.assertEqual(client.group_id_for_entry({"tag": "All", "pp_service_id": 1}), 1)
+            # …and an operator-declared service->group map is the only way to reach 7.
+            mapped = GuardPanelClient(
+                Settings(
+                    PANEL_PROVIDER="guard", PANEL_BASE_URL="https://guard.example.invalid",
+                    PANEL_API_KEY="test-key", GUARD_TRIAL_SERVICE_ID=4, GUARD_PAID_SERVICE_ID=1,
+                    GUARD_SERVICE_GROUPS="14:7",
+                ),
+                transport=httpx.MockTransport(handler),
+            )
+            try:
+                self.assertEqual(mapped.group_id_for_entry({"tag": "x", "pp_service_id": 14}), 7)
+                self.assertEqual(mapped.group_id_for_entry({"tag": "x", "group_id": 6}), 6)
+            finally:
+                await mapped.close()
             self.assertTrue(any(urlsplit(str(request.url)).path.endswith("/links") for request in seen))
         finally:
             await client.close()

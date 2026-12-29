@@ -333,7 +333,11 @@ async def test_c6_indexed_revoke_retry_backoff_and_audit_cursor_pagination(test_
 
         # First scheduled retry fails -> increments count=1 and sets future revoke_retry_after
         res1 = await retry_failed_panel_revocations(db=db, panel_client=panel, force_due=False)
-        assert res1 == {"attempted": 1, "succeeded": 0, "failed": 1}
+        assert {k: res1[k] for k in ("attempted", "succeeded", "failed")} == {
+            "attempted": 1,
+            "succeeded": 0,
+            "failed": 1,
+        }
 
         acc = await db.scalar(select(PanelAccount).where(PanelAccount.needs_revoke_retry.is_(True)))
         assert acc is not None
@@ -342,12 +346,20 @@ async def test_c6_indexed_revoke_retry_backoff_and_audit_cursor_pagination(test_
 
         # Immediate second scheduled retry respects backoff and skips (0 attempted)
         res2 = await retry_failed_panel_revocations(db=db, panel_client=panel, force_due=False)
-        assert res2 == {"attempted": 0, "succeeded": 0, "failed": 0}
+        assert {k: res2[k] for k in ("attempted", "succeeded", "failed")} == {
+            "attempted": 0,
+            "succeeded": 0,
+            "failed": 0,
+        }
 
         # Panel recovers -> manual admin force_due=True succeeds immediately even with empty audit_log
         panel.fail_revocations = False
         res3 = await retry_failed_panel_revocations(db=db, panel_client=panel, force_due=True)
-        assert res3 == {"attempted": 1, "succeeded": 1, "failed": 0}
+        assert {k: res3[k] for k in ("attempted", "succeeded", "failed")} == {
+            "attempted": 1,
+            "succeeded": 1,
+            "failed": 0,
+        }
 
         refreshed = await db.get(PanelAccount, acc.id)
         assert refreshed is not None

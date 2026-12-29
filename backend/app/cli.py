@@ -44,6 +44,8 @@ async def reset_admin_2fa_in_db(
     admin.totp_secret_encrypted = None
     admin.totp_last_step = None
     admin.backup_codes_hashes = []
+    # 2FA is a credential: dropping it must drop the sessions it protected.
+    admin.session_version = int(admin.session_version or 1) + 1
     db.add(
         AuditLog(
             actor_type="system",
@@ -51,10 +53,90 @@ async def reset_admin_2fa_in_db(
             action="admin.totp_reset_cli",
             target_type="admin",
             target_id=admin.id,
-            metadata_json={"username": admin.username},
+            metadata_json={"username": admin.username, "session_version": admin.session_version},
         )
     )
     await db.commit()
+    return True
+
+
+ADMIN_PASSWORD_MIN_LENGTH = 12
+
+
+async def reset_admin_password_in_db(
+    *,
+    db: AsyncSession,
+    username: str,
+    new_password: str,
+    settings: Settings,
+    also_reset_2fa: bool = False,
+) -> bool:
+    """
+    Break-glass admin password reset. CLI-only by design: there is deliberately no
+    HTTP endpoint for this, because a reachable reset route is the one thing that turns
+    a leaked operator list into a takeover. Run it on the backend host instead.
+
+    Guards, in order:
+      * ``ADMIN_PASSWORD_RESET_SECRET`` (>= 16 chars) must be present in the environment
+        and is compared in constant time — possession of the secret is the authorization;
+      * the new password is never taken as a command-line argument (it would land in
+        shell history and ``ps``); the caller reads it with ``getpass``;
+      * minimum length matches the operator-creation policy, not something laxer;
+      * ``AdminUser.session_version`` is bumped, which invalidates every admin token
+        minted before the reset (enforced in ``app.api.deps.get_current_admin``).
+
+    Writes an ``AuditLog`` row and returns False when the username is unknown.
+    """
+    from app.core.security_primitives import generate_backup_codes, hash_backup_code, hash_password
+
+    expected_secret = (settings.ADMIN_PASSWORD_RESET_SECRET or "").strip()
+    if len(expected_secret) < 16:
+        raise RuntimeError(
+            "ADMIN_PASSWORD_RESET_SECRET must be set (>= 16 chars) in the environment "
+            "before an admin password can be reset"
+        )
+    if len(new_password) < ADMIN_PASSWORD_MIN_LENGTH:
+        raise ValueError(
+            f"New password must be at least {ADMIN_PASSWORD_MIN_LENGTH} characters"
+        )
+
+    admin = await db.scalar(select(AdminUser).where(AdminUser.username == username.strip()))
+    if not admin:
+        return False
+
+    admin.password_hash = hash_password(new_password)
+    admin.session_version = int(admin.session_version or 1) + 1
+    backup_codes: list[str] = []
+    if also_reset_2fa:
+        admin.totp_enabled = False
+        admin.totp_secret_encrypted = None
+        admin.totp_last_step = None
+        admin.backup_codes_hashes = []
+    elif not admin.backup_codes_hashes:
+        backup_codes = generate_backup_codes(count=8)
+        admin.backup_codes_hashes = [hash_backup_code(code, settings.HASH_PEPPER) for code in backup_codes]
+
+    db.add(
+        AuditLog(
+            actor_type="system",
+            actor_id="cli_breakglass",
+            action="admin.password_reset_cli",
+            target_type="admin",
+            target_id=admin.id,
+            # Never the password, never a hash: only what happened and what changed.
+            metadata_json={
+                "username": admin.username,
+                "session_version": admin.session_version,
+                "totp_reset": bool(also_reset_2fa),
+                "backup_codes_issued": len(backup_codes),
+            },
+        )
+    )
+    await db.commit()
+    if backup_codes:
+        print("New backup codes (store them now, they are shown once):")
+        for code in backup_codes:
+            print(f"  {code}")
     return True
 
 
@@ -139,6 +221,47 @@ async def _run_reencrypt(apply: bool) -> int:
         print(f"Re-encrypted {changed} field(s).")
     else:
         print(f"{changed} field(s) would be re-encrypted. Re-run with --apply to write them.")
+    return 0
+
+
+async def _run_reset_password(username: str, reset_2fa: bool) -> int:
+    """Prompt for the break-glass secret and the new password without echoing either."""
+    import getpass
+
+    settings = get_settings()
+    secret = getpass.getpass("ADMIN_PASSWORD_RESET_SECRET: ")
+    # getpass falls back to a warning+echo when there is no tty; refuse that in a
+    # non-interactive context rather than writing the password into terminal scrollback.
+    if not sys.stdin.isatty():
+        print(
+            "Error: reset-admin-password must be run on an interactive host terminal "
+            "(no piped stdin, no --password argument) so the secret never reaches the "
+            "shell history or the process list.",
+            file=sys.stderr,
+        )
+        return 2
+    first = getpass.getpass(f"New password for '{username}': ")
+    second = getpass.getpass("Repeat new password: ")
+    if first != second:
+        print("Error: the two passwords do not match.", file=sys.stderr)
+        return 2
+
+    async with AsyncSessionLocal() as session:
+        ok = await reset_admin_password_in_db(
+            db=session,
+            username=username,
+            new_password=first,
+            settings=settings,
+            also_reset_2fa=reset_2fa,
+        )
+    first = second = ""
+    if not ok:
+        print(f"Admin operator '{username}' not found.", file=sys.stderr)
+        return 1
+    print(
+        f"Password reset for '{username}'. Existing admin sessions were invalidated; "
+        + ("2FA enrolment was cleared and must be re-done on next login." if reset_2fa else "")
+    )
     return 0
 
 
@@ -402,6 +525,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Break-glass secret (defaults to ADMIN_2FA_RESET_SECRET env var)",
     )
 
+    pwd_cmd = subparsers.add_parser(
+        "reset-admin-password",
+        help=(
+            "Break-glass admin password reset (requires ADMIN_PASSWORD_RESET_SECRET). "
+            "Host-only: there is no HTTP endpoint for this."
+        ),
+    )
+    pwd_cmd.add_argument("--username", required=True, help="Admin username to reset")
+    pwd_cmd.add_argument(
+        "--reset-2fa",
+        action="store_true",
+        help="Also drop TOTP enrolment and backup codes so the operator re-enrolls on next login",
+    )
+
     reencrypt_cmd = subparsers.add_parser(
         "reencrypt-fields",
         help="Re-encrypt sensitive columns that were written as plaintext (needs FIELD_ENCRYPTION_KEY)",
@@ -473,6 +610,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.command == "reset-admin-2fa":
         try:
             return asyncio.run(_run_reset_2fa(args.username, args.secret))
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "reset-admin-password":
+        try:
+            return asyncio.run(_run_reset_password(args.username, args.reset_2fa))
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2

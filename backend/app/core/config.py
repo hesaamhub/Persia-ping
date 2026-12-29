@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     ADMIN_BOOTSTRAP_USERNAME: str = "admin"
     ADMIN_BOOTSTRAP_PASSWORD: str = ""
     ADMIN_2FA_RESET_SECRET: str = ""
+    # Break-glass secret for `python -m app.cli reset-admin-password` (host-only).
+    # Deliberately separate from the 2FA secret so one leaked value cannot do both.
+    ADMIN_PASSWORD_RESET_SECRET: str = ""
 
     # Google Sign-In & Android Play Integrity
     GOOGLE_CLIENT_ID: str = ""
@@ -127,6 +130,10 @@ class Settings(BaseSettings):
     GUARD_PAID_SERVICE_NAME: str = "All"
     GUARD_TRIAL_SERVICE_ID: int = 4
     GUARD_PAID_SERVICE_ID: int = 1
+    # Explicit Guard service -> Persia Ping group attribution ("9:7,12:6").
+    # Unlisted services fall back to the base group only when Persia Ping itself
+    # assigns them; anything else is dropped as UNMAPPED_GROUP.
+    GUARD_SERVICE_GROUPS: str = ""
     PANEL_API_KEY_SECONDARY: str = ""
     # OAuth2 credentials for panels exposing POST /api/admin/token. When set,
     # bearer authentication is preferred over the legacy X-Api-Key mechanism.

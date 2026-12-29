@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -85,6 +85,7 @@ from app.services.auth_service import (
     verify_play_integrity,
 )
 from app.services.normalizer import (
+    resolve_group_id,
     CategoryRuleSpec,
     RawProbeServer,
     compute_catalog_etag,
@@ -92,6 +93,7 @@ from app.services.normalizer import (
     normalize_server_catalog,
 )
 from app.services.panel_client import PanelClient, PanelClientError
+from app.services.panel_sync import PANEL_BACKOFF_BASE_SECONDS, resolve_provisioning_status
 from app.services.payment_provider import PaymentProvider, PaymentProviderError
 from app.services.provisioning import (
     ProvisioningError,
@@ -152,6 +154,57 @@ def _serialize_order(order: Order) -> OrderResponse:
     )
 
 
+async def _resolve_or_create_user(
+    *,
+    db: AsyncSession,
+    email: str,
+    google_sub: Optional[str] = None,
+) -> User:
+    """Resolve-or-create an account for an identity, safe against concurrent first sign-ins.
+
+    Two requests from the same brand-new user interleave as
+    ``SELECT (nothing) -> INSERT`` twice: the loser used to hit the ``users.email`` /
+    ``users.google_sub`` unique index and bubble up a 500. The insert therefore runs in
+    its own SAVEPOINT — a failed insert must NOT roll back the outer transaction, which
+    still holds the consumed OTP row — and the winner's row is re-read afterwards.
+    ``db.rollback()`` is deliberately never called here: it would discard that OTP
+    consumption and let the losing request issue a second session for a dead code.
+    """
+    if google_sub:
+        by_subject = await db.scalar(select(User).where(User.google_sub == google_sub))
+        if by_subject is not None:
+            return by_subject
+    existing = await db.scalar(select(User).where(User.email == email))
+    if existing is not None:
+        return existing
+
+    fresh = User(email=email, email_verified=True, google_sub=google_sub, status="active")
+    try:
+        async with db.begin_nested():
+            db.add(fresh)
+            await db.flush()
+    except IntegrityError:
+        # Another request won the race. Re-read: under READ COMMITTED the winner's row is
+        # visible to this transaction now that its insert has conflicted with ours.
+        # The outer transaction is intentionally NOT rolled back — it still holds the
+        # consumed OTP row that must survive.
+        winner = await db.scalar(select(User).where(User.email == email))
+        if winner is None and google_sub:
+            winner = await db.scalar(select(User).where(User.google_sub == google_sub))
+        if winner is None:
+            # Should only happen under REPEATABLE READ (snapshot too old) or if the other
+            # transaction rolled back. Ask the client to retry instead of guessing.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "SESSION_RACE_IN_PROGRESS",
+                    "message": "Another sign-in for this account is still finishing. Please retry.",
+                },
+            )
+        return winner
+    return fresh
+
+
 async def _upsert_device_and_issue_tokens(
     *,
     db: AsyncSession,
@@ -192,7 +245,7 @@ async def _upsert_device_and_issue_tokens(
             ) from exc
 
     if device is None:
-        device = Device(
+        candidate = Device(
             user_id=user.id,
             device_id_hash=device_hash,
             device_label=device_label.strip()[:100] or "Android Device",
@@ -202,8 +255,31 @@ async def _upsert_device_and_issue_tokens(
             is_revoked=False,
             last_seen_at=now,
         )
-        db.add(device)
-        await db.flush()
+        try:
+            async with db.begin_nested():
+                db.add(candidate)
+                await db.flush()
+            device = candidate
+        except IntegrityError:
+            # Same device signed in twice concurrently: reuse the winning row rather
+            # than 500-ing on devices.user_id/device_id_hash, and never hand out a
+            # second slot for it.
+            device = await db.scalar(
+                select(Device).where(Device.user_id == user.id, Device.device_id_hash == device_hash)
+            )
+            if device is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "SESSION_RACE_IN_PROGRESS",
+                        "message": "Another sign-in on this device is still finishing. Please retry.",
+                    },
+                )
+            device.is_revoked = False
+            device.last_seen_at = now
+            device.device_label = device_label.strip()[:100] or device.device_label
+            device.last_integrity_verdict = integrity_result.get("verdict")
+            device.risk_signals = merged_signals
     else:
         device.device_label = device_label.strip()[:100] or device.device_label
         device.last_integrity_verdict = integrity_result.get("verdict")
@@ -402,9 +478,10 @@ async def auth_google(
         user.email = email
         user.email_verified = True
     elif email_user is None:
-        user = User(email=email, email_verified=True, google_sub=google_sub, status="active")
-        db.add(user)
-        await db.flush()
+        user = await _resolve_or_create_user(db=db, email=email, google_sub=google_sub)
+        user.email_verified = True
+        if user.status != "active":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is blocked")
     else:
         user = email_user
         if user.status != "active":
@@ -467,7 +544,10 @@ async def auth_email_request(
     now = datetime.now(timezone.utc)
     db.add(
         EmailCode(
-            email=email,
+            # Only the keyed hash is stored: the row is enough to verify a code and to
+            # purge it with the account, without the table becoming a permanent address log.
+            email=None,
+            email_hash=email_hash,
             code_hash=hash_otp_code(email, code, settings.HASH_PEPPER),
             device_id_hash=device_hash,
             ip_hash=ip_hash,
@@ -523,7 +603,7 @@ async def auth_email_verify(
     now = datetime.now(timezone.utc)
     record = await db.scalar(
         select(EmailCode)
-        .where(EmailCode.email == email, EmailCode.consumed_at.is_(None))
+        .where(EmailCode.email_hash == email_hash, EmailCode.consumed_at.is_(None))
         .order_by(EmailCode.created_at.desc())
     )
     if not record or record.expires_at <= now:
@@ -541,17 +621,22 @@ async def auth_email_verify(
         await db.commit()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid verification code")
 
+    # Single use, enforced by the database rather than by read-then-write: two requests
+    # carrying the same valid code must not both reach the session-issuing branch.
+    claim = await db.execute(
+        update(EmailCode)
+        .where(EmailCode.id == record.id, EmailCode.consumed_at.is_(None))
+        .values(consumed_at=now)
+    )
+    if int(claim.rowcount or 0) != 1:
+        await db.commit()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Code expired or invalid")
     record.consumed_at = now
 
-    user = await db.scalar(select(User).where(User.email == email))
-    if user is None:
-        user = User(email=email, email_verified=True, status="active")
-        db.add(user)
-        await db.flush()
-    else:
-        if user.status != "active":
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is blocked")
-        user.email_verified = True
+    user = await _resolve_or_create_user(db=db, email=email)
+    if user.status != "active":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is blocked")
+    user.email_verified = True
 
     return await _upsert_device_and_issue_tokens(
         db=db,
@@ -800,10 +885,23 @@ async def get_me(
         else settings.SUPPORT_TELEGRAM_URL
     )
 
+    slots = (
+        await db.scalars(
+            select(PanelAccount).where(
+                PanelAccount.user_id == auth.user.id, PanelAccount.status != "deleted"
+            )
+        )
+    ).all()
+    slots_ready = bool(slots) and all(bool(acc.encrypted_sub_url) and acc.status == "active" for acc in slots)
+    provisioning_status = await resolve_provisioning_status(db, auth.user.id)
+    if provisioning_status == "none" and slots_ready:
+        provisioning_status = "provisioned"
+
     return MeResponse(
         user_id=auth.user.id,
         email=auth.user.email,
         subscription=sub_payload,
+        provisioning_status=provisioning_status,
         trial_eligible=trial_eligible,
         devices_used=devices_used,
         max_devices=max_devices,
@@ -899,8 +997,11 @@ async def account_delete(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
     panel_client: PanelClient = Depends(get_panel_client),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, bool]:
-    await delete_user_account(db=db, user=auth.user, panel_client=panel_client)
+    await delete_user_account(
+        db=db, user=auth.user, panel_client=panel_client, settings=settings
+    )
     return {"deleted": True}
 
 
@@ -979,13 +1080,23 @@ async def get_servers(
             detail="Device is not bound to an active slot. Call POST /v1/devices/bind first.",
         )
 
-    if not panel_acc.encrypted_sub_url:
+    if panel_acc.status != "active" or not panel_acc.encrypted_sub_url:
+        # The slot exists but the panel side has not finished provisioning it. This is a
+        # retry-later condition, not "no servers for your plan": say so, and give the
+        # client a concrete interval instead of an unlabelled empty list.
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Server configuration is not provisioned for this device yet. Please retry shortly.",
+            detail={
+                "code": "PROVISIONING_PENDING",
+                "message": "Server configuration for this device is still being provisioned. Please retry shortly.",
+                "provisioning_status": "pending",
+                "retry_after_seconds": PANEL_BACKOFF_BASE_SECONDS,
+            },
+            headers={"Retry-After": str(PANEL_BACKOFF_BASE_SECONDS)},
         )
 
     raw_user_servers: list[RawProbeServer] = []
+    unmapped_groups = 0
     encryptor = FieldEncryptor(settings.FIELD_ENCRYPTION_KEY)
     try:
         sub_url = encryptor.decrypt(panel_acc.encrypted_sub_url)
@@ -995,18 +1106,42 @@ async def get_servers(
         )
         for section, entry in extract_proxy_entries(user_singbox):
             raw_tag = str(entry.get("tag", ""))
-            group_resolver = getattr(panel_client, "group_id_for_tag", None)
-            mapped_group = (
-                int(group_resolver(raw_tag))
-                if callable(group_resolver)
-                else tag_to_group.get(raw_tag, 1)
+            # Fail closed: an outbound whose group cannot be proven from panel metadata is
+            # dropped (and counted), never defaulted to the base group. The previous
+            # `tag_to_group.get(raw_tag, 1)` labelled unknown nodes — gaming included —
+            # as group 1, which trial accounts are also allowed to use.
+            mapped_group = resolve_group_id(
+                raw_tag,
+                entry,
+                tag_to_group=tag_to_group,
+                panel_client=panel_client,
             )
+            if mapped_group is None:
+                unmapped_groups += 1
+                continue
+            # The entitlement filter is applied after attribution, inside
+            # normalize_server_catalog(allowed_group_ids=...), so a node whose group the
+            # plan does not include is dropped there — which is also what keeps the
+            # NO_SERVERS_AVAILABLE vs NO_SERVERS_FOR_PLAN distinction meaningful.
             raw_user_servers.append(RawProbeServer(group_id=mapped_group, section=section, raw_entry=entry))
     except Exception:
         # Fail closed: NEVER fall back to internal probe_servers credentials!
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Server configuration is temporarily unavailable. Please retry shortly.",
+        )
+
+    if unmapped_groups and not raw_user_servers and not tag_to_group:
+        # The probe catalog is empty (first run, or the panel never answered) and the
+        # subscription carries no group metadata: we cannot label anything, which is an
+        # upstream problem, not "this plan has no servers".
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "CATALOG_METADATA_UNAVAILABLE",
+                "message": "Server groups are not known yet. Please retry shortly.",
+            },
+            headers={"Retry-After": "30"},
         )
 
     catalog = normalize_server_catalog(
@@ -1016,8 +1151,12 @@ async def get_servers(
         stale=stale,
         updated_at=updated_at or now.isoformat(),
     )
+    if unmapped_groups:
+        catalog["dropped_unmapped"] = unmapped_groups
     if not raw_user_servers:
-        catalog["reason"] = "NO_SERVERS_AVAILABLE"
+        catalog["reason"] = (
+            "CATALOG_METADATA_UNAVAILABLE" if unmapped_groups and not tag_to_group else "NO_SERVERS_AVAILABLE"
+        )
     elif not catalog.get("servers"):
         catalog["reason"] = "NO_SERVERS_FOR_PLAN"
 

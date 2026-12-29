@@ -10,7 +10,13 @@ from urllib.parse import quote
 import httpx
 
 from app.core.config import Settings
-from app.services.normalizer import RawProbeServer, parse_share_subscription
+from app.services.normalizer import (
+    BASE_GROUP_ID,
+    VALID_GROUP_IDS,
+    RawProbeServer,
+    group_id_from_metadata,
+    parse_share_subscription,
+)
 from app.services.panel_client import PanelClientError
 
 logger = logging.getLogger(__name__)
@@ -159,14 +165,99 @@ class GuardPanelClient:
                 parsed = parse_share_subscription(item["link"])
             except ValueError:
                 continue
+            # Guard reports which service produced each link. That id is the only
+            # provenance we trust for group attribution — never the display label.
+            raw_service = item.get("service_id", item.get("service"))
+            service_id: Optional[int] = None
+            if isinstance(raw_service, bool):
+                raw_service = None
+            if isinstance(raw_service, int):
+                service_id = raw_service
+            elif isinstance(raw_service, str) and raw_service.isdigit():
+                service_id = int(raw_service)
+            elif isinstance(raw_service, dict):
+                inner = raw_service.get("id")
+                if isinstance(inner, int) and not isinstance(inner, bool):
+                    service_id = inner
             for outbound in parsed.get("outbounds", []):
                 label = str(item.get("label") or item.get("link_name") or "").strip()
                 if label:
                     outbound["tag"] = label
+                if service_id is not None:
+                    outbound["pp_service_id"] = service_id
+                else:
+                    # Guard builds on an older response shape that omits per-link service
+                    # ids. Recorded explicitly so attribution can fall back to the base
+                    # group *and report that it did*, instead of inventing a group.
+                    outbound["pp_service_provenance"] = "unknown"
                 parsed_outbounds.append(outbound)
         if not parsed_outbounds:
             raise PanelClientError("Guard returned no supported VLESS/VMess links for the subscription")
         return {"outbounds": parsed_outbounds}
+
+    @property
+    def _managed_service_ids(self) -> set[int]:
+        """Service ids Persia Ping itself assigns, so their group is known by configuration."""
+        ids: set[int] = set()
+        for raw in (
+            getattr(self._settings, "GUARD_TRIAL_SERVICE_ID", 0),
+            getattr(self._settings, "GUARD_PAID_SERVICE_ID", 0),
+        ):
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                ids.add(value)
+        return ids
+
+    @property
+    def _service_group_map(self) -> dict[int, int]:
+        """Parse ``GUARD_SERVICE_GROUPS`` ("9:7,12:6") into a service -> group table."""
+        cached = getattr(self, "_service_group_map_cache", None)
+        if cached is not None:
+            return cached
+        mapping: dict[int, int] = {}
+        for chunk in str(getattr(self._settings, "GUARD_SERVICE_GROUPS", "") or "").split(","):
+            pair = chunk.strip()
+            if not pair or ":" not in pair:
+                continue
+            left, _, right = pair.partition(":")
+            try:
+                service_id = int(left.strip())
+                group_id = int(right.strip())
+            except ValueError:
+                continue
+            if service_id > 0 and group_id in VALID_GROUP_IDS:
+                mapping[service_id] = group_id
+        self._service_group_map_cache = mapping
+        return mapping
+
+    def group_id_for_entry(self, entry: dict[str, Any]) -> Optional[int]:
+        """Attribute a Guard link to a group using service metadata only.
+
+        Returns None (never a guess) when the link's service is not one Persia Ping
+        manages and is not explicitly mapped, so the caller drops it as UNMAPPED_GROUP.
+        """
+        explicit = group_id_from_metadata(entry)
+        if explicit is not None:
+            return explicit
+        service_id = entry.get("pp_service_id")
+        if service_id is None:
+            # No provenance at all (older Guard response shape). These links still came
+            # from this user's own Persia Ping subscription, so the least-privilege label
+            # is the base group — and it is never group 6/7, which require an explicit
+            # GUARD_SERVICE_GROUPS entry.
+            return BASE_GROUP_ID if entry.get("pp_service_provenance") == "unknown" else None
+        if not isinstance(service_id, int) or isinstance(service_id, bool):
+            return None
+        mapped = self._service_group_map.get(service_id)
+        if mapped is not None:
+            return mapped
+        # A Persia Ping-managed service carries the base group; paid-only groups are
+        # reachable only through an explicit GUARD_SERVICE_GROUPS entry.
+        return BASE_GROUP_ID if service_id in self._managed_service_ids else None
+
 
     async def get_user(self, username: str, *, use_cache: bool = True) -> Optional[dict[str, Any]]:
         ttl = max(10, self._settings.PANEL_SUB_CACHE_SECONDS)
@@ -311,6 +402,13 @@ class GuardPanelClient:
     async def refresh_probe_catalog(self) -> tuple[list[RawProbeServer], bool, Optional[str]]:
         return [], False, datetime.now(timezone.utc).isoformat()
 
-    def group_id_for_tag(self, tag: str) -> int:
-        text = tag.casefold()
-        return 7 if any(word in text for word in ("gaming", "game", "گیم")) else 1
+    def group_id_for_tag(self, tag: str) -> Optional[int]:
+        """Deprecated name-based hook, kept only to fail closed.
+
+        Group attribution must come from panel metadata (see ``group_id_for_entry``).
+        Substring matching on a display label used to label any node containing
+        "game" as Gaming group 7 — and everything else as group 1 — which leaked
+        paid-only capacity to trial accounts and mislabelled unknown nodes.
+        """
+        _ = tag
+        return None

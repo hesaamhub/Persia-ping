@@ -163,4 +163,16 @@ async def get_current_admin(
     if not admin or not admin.is_active or not admin.totp_enabled:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access denied")
 
+    # A token minted before a credential/2FA reset must not keep working. Tokens minted
+    # before this column existed are rejected too: the operator signs in once more, and
+    # "reset the password" finally means "the old sessions are gone".
+    if int(payload.get("sv", 0) or 0) != int(admin.session_version or 1):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "ADMIN_SESSION_REVOKED",
+                "message": "This admin session is no longer valid. Please sign in again.",
+            },
+        )
+
     return admin

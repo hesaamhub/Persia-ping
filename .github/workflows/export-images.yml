@@ -3,6 +3,18 @@ name: Export Docker images
 on:
   workflow_dispatch:
 
+# This job only pulls public upstream images and uploads a build artifact: it never needs
+# to write to the repository. Without an explicit block, GITHUB_TOKEN inherits the
+# workflow-level default (write-all on many repos), so a compromised action or script step
+# in this file could push commits or read other workflows' artifacts.
+permissions:
+  contents: read
+  # Only actions/upload-artifact writes anything, and it writes to the Actions artifact
+  # store rather than to the repository, so this is the single scope above read-only that
+  # the job needs. If a future run starts failing on the upload step, widen this line —
+  # do not widen `contents`.
+  actions: write
+
 jobs:
   export:
     runs-on: ubuntu-latest

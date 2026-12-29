@@ -140,7 +140,10 @@ class PanelAccount(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "slot_index", name="uq_panel_accounts_user_slot"),
         Index("ix_panel_accounts_revoke_retry", "needs_revoke_retry", "revoke_retry_after"),
-        CheckConstraint("status IN ('active', 'disabled', 'deleted')", name="ck_panel_accounts_status"),
+        CheckConstraint(
+            "status IN ('active', 'pending', 'disabled', 'deleted')",
+            name="ck_panel_accounts_status",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -154,7 +157,12 @@ class PanelAccount(Base):
     data_limit_bytes: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     last_rebound_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
-    status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)  # active | disabled | deleted
+    # Monotonic intent counter for this slot. Every entitlement change (block, unblock,
+    # plan update, device removal) bumps it so an in-flight or stale panel operation from
+    # a previous generation can never be applied on top of the newer one, and so a retry
+    # job can be marked "superseded" instead of merely having its flag cleared.
+    generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False, server_default="1")
+    status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)  # active | pending | disabled | deleted
     needs_revoke_retry: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     revoke_retry_operation: Mapped[Optional[str]] = mapped_column(String(24), nullable=True)
     revoke_retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -163,6 +171,56 @@ class PanelAccount(Base):
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
 
     user: Mapped["User"] = relationship(back_populates="panel_accounts")
+
+
+class PanelSyncJob(Base):
+    """Durable outbox row describing one intended panel-side operation.
+
+    Every entitlement change is recorded here *inside the same database transaction*
+    as the local mutation, before any upstream panel call is attempted. That makes an
+    "unknown" upstream outcome (timeout, 5xx, circuit breaker open) recoverable instead
+    of silently reporting success, and gives retries a stable identity:
+
+    ``dedup_key = subscription_id:slot_index:operation:generation``
+
+    A newer generation supersedes older pending jobs for the same slot, so an in-flight
+    provision can never resurrect a slot that has since been blocked or removed.
+    """
+
+    __tablename__ = "panel_sync_jobs"
+    __table_args__ = (
+        UniqueConstraint("dedup_key", name="uq_panel_sync_jobs_dedup_key"),
+        Index("ix_panel_sync_jobs_due", "status", "next_attempt_at"),
+        Index("ix_panel_sync_jobs_slot", "user_id", "slot_index"),
+        CheckConstraint(
+            "operation IN ('provision', 'revoke', 'delete', 'reset_usage')",
+            name="ck_panel_sync_jobs_operation",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'succeeded', 'failed', 'superseded')",
+            name="ck_panel_sync_jobs_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    subscription_id: Mapped[Optional[str]] = mapped_column(ForeignKey("subscriptions.id", ondelete="SET NULL"), nullable=True)
+    panel_account_id: Mapped[Optional[str]] = mapped_column(ForeignKey("panel_accounts.id", ondelete="SET NULL"), nullable=True)
+    slot_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    panel_username: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    operation: Mapped[str] = mapped_column(String(16), nullable=False)
+    generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False, server_default="1")
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    # JSON payload of intent (group_ids, data_limit_bytes, expires_at, reset_daily, ...).
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    dedup_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=12, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
 
 
 class Order(Base):
@@ -236,7 +294,10 @@ class EmailCode(Base):
     __tablename__ = "email_codes"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    email: Mapped[str] = mapped_column(String(254), index=True, nullable=False)
+    # Identity is looked up by keyed hash, never by the address itself, so a verification
+    # code row cannot be used to confirm whether an address ever registered here.
+    email: Mapped[Optional[str]] = mapped_column(String(254), index=True, nullable=True)
+    email_hash: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
     code_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     device_id_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     ip_hash: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -298,6 +359,9 @@ class AdminUser(Base):
     totp_last_step: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     backup_codes_hashes: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Bumped whenever credentials or 2FA state change, so a password/2FA reset invalidates
+    # every access token that was minted before it. Checked on each authenticated admin call.
+    session_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False, server_default="1")
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, nullable=False)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(TZDateTime(), nullable=True)
 

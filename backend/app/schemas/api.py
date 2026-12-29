@@ -1,9 +1,25 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+# Persia Ping only has three panel groups today: 1 = Global+, 6 = Iran Gateway,
+# 7 = Gaming (paid-only). A literal — not a bare int — is what stops an arbitrary
+# id such as 99 from being stored and then silently degrading to group 1 at request
+# time, which changes what a paying customer can actually reach.
+PlanGroupId = Literal[1, 6, 7]
+SERVER_GROUP_IDS: tuple[int, ...] = (1, 6, 7)
+
+
+def normalize_group_ids(values: list[int]) -> list[int]:
+    """Reject empty/duplicated group lists and return them in ascending order."""
+    if not values:
+        raise ValueError("group_ids must contain at least one of 1, 6, 7")
+    if len(set(values)) != len(values):
+        raise ValueError("group_ids must not contain duplicates")
+    return sorted(int(v) for v in values)
 
 
 class RiskSignalsPayload(BaseModel):
@@ -141,6 +157,9 @@ class MeResponse(BaseModel):
     user_id: str
     email: str
     subscription: Optional[dict[str, Any]]
+    # 'none' | 'pending' | 'provisioned' | 'degraded' — whether the panel side actually
+    # finished the entitlement the subscription row describes.
+    provisioning_status: str = "none"
     trial_eligible: bool
     devices_used: int
     max_devices: int
@@ -207,7 +226,15 @@ class AdminPlanUpdateRequest(BaseModel):
     price_toman: Optional[int] = Field(default=None, ge=1000, le=50_000_000)
     duration_days: Optional[int] = Field(default=None, ge=1, le=365)
     max_devices: Optional[int] = Field(default=None, ge=1, le=5)
+    # Same contract as create: an operator must be able to fix a wrong group list
+    # without deleting and recreating the plan (which would break existing orders).
+    group_ids: Optional[list[PlanGroupId]] = None
     is_active: Optional[bool] = None
+
+    @field_validator("group_ids")
+    @classmethod
+    def _norm_groups(cls, value: Optional[list[int]]) -> Optional[list[int]]:
+        return None if value is None else normalize_group_ids(value)
 
 
 class AdminTrialSettingsUpdate(BaseModel):
@@ -263,8 +290,13 @@ class AdminPlanCreateRequest(BaseModel):
     duration_days: int = Field(default=30, ge=1, le=365)
     max_devices: int = Field(default=1, ge=1, le=5)
     price_toman: int = Field(ge=1000, le=50_000_000)
-    group_ids: list[int] = Field(default_factory=lambda: [1, 6, 7])
+    # Literal instead of bare int: an unknown group id used to be accepted here and then
+    # silently collapse to group 1 at request time, so a typo like [99] quietly changed
+    # what a paying customer could reach. Validation now happens at the boundary (422).
+    group_ids: list[PlanGroupId] = Field(default_factory=lambda: [1, 6, 7])
     is_active: bool = True
+
+    _norm_groups = field_validator("group_ids")(normalize_group_ids)
 
 
 class AdminServerNodeCreateRequest(BaseModel):

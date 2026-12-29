@@ -351,14 +351,11 @@ jobs:
         if: steps.release_secrets.outputs.ok == 'true'
         run: flutter pub get
 
-      - name: Run Flutter static analysis (--no-fatal-infos)
-        if: steps.release_secrets.outputs.ok == 'true'
-        run: flutter analyze --no-fatal-infos
-
-      - name: Run Flutter unit & widget tests
-        if: steps.release_secrets.outputs.ok == 'true'
-        run: flutter test -r expanded
-
+      # Deliberately no `flutter analyze` / `flutter test` here. This job declares
+      # `needs: [flutter-check, build-libbox]`, and flutter-check runs the same analysis and
+      # the same test suite unconditionally, so a second copy would only double the runtime
+      # and could mask a skipped dependency. Signed artefacts therefore never build on top of
+      # a red test suite, and the checks run exactly once per push.
       - name: Build signed APK(s)
         if: steps.release_secrets.outputs.ok == 'true'
         shell: bash

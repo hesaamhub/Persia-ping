@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,8 +15,10 @@ from app.models import (
     AppSetting,
     AuditLog,
     Device,
+    EmailCode,
     Order,
     PanelAccount,
+    PanelSyncJob,
     Payment,
     Plan,
     PromoCode,
@@ -28,6 +30,16 @@ from app.models import (
 )
 from app.services.auth_service import FieldEncryptor
 from app.services.panel_client import PanelClient
+from app.services.panel_sync import (
+    DELETE,
+    PANEL_BACKOFF_BASE_SECONDS,
+    PROVISION,
+    REVOKE,
+    dedup_key,
+    enqueue_panel_job,
+    mark_slot_pending,
+    process_panel_sync_jobs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -612,15 +624,22 @@ async def _ensure_panel_slots(
             )
         ).all()
     )
-    # Persist preceding entitlement/order state and release the DB connection
-    # before any slow upstream panel requests.
-    await db.commit()
     by_slot = {acc.slot_index: acc for acc in existing_accounts}
     effective_max_devices = max(1, int(sub.max_devices))
     reset_daily = sub.kind in ("trial", "free")
     now = datetime.now(timezone.utc)
     result: list[PanelAccount] = []
+    intent_payload = {
+        "group_ids": [int(g) for g in (sub.group_ids or [])],
+        "data_limit_bytes": sub.data_limit_bytes,
+        "expires_at": sub.expires_at.isoformat(),
+        "reset_daily": reset_daily,
+    }
 
+    # Phase 1 — durable intent, BEFORE any upstream call. A slot that we plan to
+    # provision is recorded as 'pending' plus an outbox job and committed, so a
+    # crashed/timed-out panel request leaves retryable work behind instead of an
+    # optimistic "this user is live" row (or nothing at all).
     for slot_idx in range(1, effective_max_devices + 1):
         acc = by_slot.get(slot_idx)
         if acc is None:
@@ -631,48 +650,108 @@ async def _ensure_panel_slots(
                 f"pp_{hashlib.sha256(f'{seed}:{slot_idx}'.encode()).hexdigest()[:10]}"
                 if seed else generate_panel_username()
             )
-            panel_resp = await panel_client.create_user(
-                username=panel_username,
-                data_limit_bytes=sub.data_limit_bytes,
-                expire=sub.expires_at,
-                group_ids=list(sub.group_ids),
-                reset_daily=reset_daily,
-            )
-            sub_url = str(panel_resp.get("subscription_url", ""))
             acc = PanelAccount(
                 user_id=user.id,
                 subscription_id=sub.id,
                 device_id=None,
                 slot_index=slot_idx,
                 panel_username=panel_username,
-                encrypted_sub_url=encryptor.encrypt(sub_url) if sub_url else None,
+                encrypted_sub_url=None,
                 group_ids=list(sub.group_ids),
                 data_limit_bytes=sub.data_limit_bytes,
                 expires_at=sub.expires_at,
-                status="active",
+                status="pending",
+                generation=1,
             )
             db.add(acc)
+            await db.flush()
         else:
-            panel_resp = await panel_client.modify_user(
-                username=acc.panel_username,
-                data_limit_bytes=sub.data_limit_bytes,
-                expire=sub.expires_at,
-                group_ids=list(sub.group_ids),
-                status="active",
-                reset_daily=reset_daily,
+            entitlement_changed = (
+                acc.subscription_id != sub.id
+                or [int(g) for g in (acc.group_ids or [])] != [int(g) for g in (sub.group_ids or [])]
+                or int(acc.data_limit_bytes or 0) != int(sub.data_limit_bytes or 0)
+                or acc.expires_at != sub.expires_at
             )
-            sub_url = str(panel_resp.get("subscription_url", ""))
-            if sub_url:
-                acc.encrypted_sub_url = encryptor.encrypt(sub_url)
             acc.subscription_id = sub.id
             acc.group_ids = list(sub.group_ids)
             acc.data_limit_bytes = sub.data_limit_bytes
             acc.expires_at = sub.expires_at
-            acc.status = "active"
-            acc.needs_revoke_retry = False
-            acc.revoke_retry_operation = None
-            acc.revoke_retry_after = None
+            if entitlement_changed:
+                # A new intent on an existing slot is a NEW generation: the queued
+                # work for the previous payload is superseded rather than reused.
+                acc.generation = int(acc.generation or 1) + 1
+            if acc.encrypted_sub_url is None or acc.status == "disabled":
+                acc.status = "pending"
+        await enqueue_panel_job(
+            db=db,
+            user_id=user.id,
+            operation=PROVISION,
+            generation=int(acc.generation or 1),
+            subscription_id=sub.id,
+            panel_account_id=acc.id,
+            slot_index=acc.slot_index,
+            panel_username=acc.panel_username,
+            payload=intent_payload,
+            # The inline attempt below usually succeeds; the job only survives as
+            # the retry path in that case.
+            next_attempt_at=now + timedelta(seconds=PANEL_BACKOFF_BASE_SECONDS),
+            supersede_lower=False,
+        )
         result.append(acc)
+
+    # Persist entitlement state + outbox rows and release the DB connection before
+    # any slow upstream panel requests.
+    await db.commit()
+
+    # Phase 2 — optimistic inline attempt. Success closes the job immediately;
+    # failure leaves it pending for the worker (never silently swallowed).
+    for acc in result:
+        job = await db.scalar(
+            select(PanelSyncJob).where(
+                PanelSyncJob.dedup_key == dedup_key(sub.id, acc.slot_index, PROVISION, int(acc.generation or 1))
+            )
+        )
+        try:
+            # Both adapters already reconcile "user exists" inside create_user (marzban
+            # re-reads and PUTs, Guard falls back to modify_user), so a plain create is
+            # idempotent here and costs one upstream call instead of two.
+            panel_resp = await panel_client.create_user(
+                username=acc.panel_username,
+                data_limit_bytes=sub.data_limit_bytes,
+                expire=sub.expires_at,
+                group_ids=list(sub.group_ids),
+                reset_daily=reset_daily,
+            )
+        except Exception as exc:  # noqa: BLE001 - upstream is allowed to be down
+            logger.warning(
+                "panel provisioning deferred for slot %s of user %s: %s",
+                acc.slot_index, user.id, exc,
+            )
+            if job is not None:
+                job.last_error = str(exc)[:512]
+                # Retry as soon as the worker runs instead of waiting out the backoff:
+                # the failure here is the very first attempt.
+                job.next_attempt_at = datetime.now(timezone.utc)
+            # A slot with no usable subscription URL is genuinely not connected yet;
+            # one that already has a URL keeps working under its previous entitlement
+            # while the outbox job syncs the new one.
+            if not acc.encrypted_sub_url:
+                acc.status = "pending"
+            await db.commit()
+            continue
+
+        sub_url = str(panel_resp.get("subscription_url", ""))
+        if sub_url:
+            acc.encrypted_sub_url = encryptor.encrypt(sub_url)
+        acc.status = "active"
+        acc.needs_revoke_retry = False
+        acc.revoke_retry_operation = None
+        acc.revoke_retry_after = None
+        if job is not None:
+            job.status = "succeeded"
+            job.completed_at = datetime.now(timezone.utc)
+            job.last_error = None
+        await db.commit()
 
     # Bind current device to an available slot if not already bound
     if bind_device is not None:
@@ -999,11 +1078,29 @@ async def remove_device_slot(
         bound_account.last_rebound_at = now
         # Always clear cached subscription URL immediately on slot unbind so the revoked token is never reused
         bound_account.encrypted_sub_url = None
+        bound_account.generation = int(bound_account.generation or 1) + 1
+        # Durable intent, committed with the device revocation above: the upstream revoke
+        # below is only an optimisation, never the record of what still has to happen.
+        revoke_job = await enqueue_panel_job(
+            db=db,
+            user_id=user.id,
+            operation=REVOKE,
+            generation=bound_account.generation,
+            subscription_id=bound_account.subscription_id,
+            panel_account_id=bound_account.id,
+            slot_index=bound_account.slot_index,
+            panel_username=bound_account.panel_username,
+            next_attempt_at=now,
+        )
+        await db.commit()
         try:
             await panel_client.revoke_user_subscription(bound_account.panel_username)
             bound_account.needs_revoke_retry = False
             bound_account.revoke_retry_operation = None
             bound_account.revoke_retry_after = None
+            revoke_job.status = "succeeded"
+            revoke_job.completed_at = datetime.now(timezone.utc)
+            await db.commit()
         except Exception as exc:
             # Fail closed locally and record on PanelAccount for indexed background/admin retry (never log URLs)
             bound_account.status = "disabled"
@@ -1049,14 +1146,56 @@ async def delete_user_account(
     db: AsyncSession,
     user: User,
     panel_client: PanelClient,
+    settings: Optional[Settings] = None,
 ) -> None:
     """
     Purge user PII, revoke all sessions/devices, and delete all upstream panel users.
-    Preserves only hashed entries in trial_claims to prevent trial abuse after deletion.
-    If upstream deletion fails for any panel account, marks it `disabled` with
-    `needs_revoke_retry=True` for indexed retry instead of silently swallowing the failure.
+
+    What this function actually does, in order:
+      1. collects the account's email (and its keyed hash) and deletes every
+         `email_codes` row that carries it — the OTP table is the only place the raw
+         address outlives the account otherwise;
+      2. queues a durable `delete` outbox job per panel slot, then attempts the
+         upstream deletion; a failure leaves the job pending for the worker instead
+         of only a `needs_revoke_retry` flag;
+      3. revokes refresh tokens, marks devices revoked, revokes subscriptions;
+      4. anonymises the user row (email -> deleted_<id>@deleted.invalid, google_sub
+         cleared, status 'deleted', deleted_at stamped).
+
+    Still retained by design: `trial_claims` holds only keyed hashes (device/ip/email
+    hashes) so a deleted account cannot re-claim the free trial, and `audit_log`
+    rows, whose retention/anonymisation policy is documented in
+    docs/DATA-RETENTION.md rather than being silently deleted here.
     """
     now = datetime.now(timezone.utc)
+    cfg = settings or get_settings()
+
+    # Captured BEFORE anonymisation: once user.email is replaced there is no way left
+    # to find the verification codes that still carry the real address.
+    real_email = str(user.email or "").strip()
+    targets: set[str] = set()
+    if real_email:
+        targets.add(real_email)
+        targets.add(hash_identifier(real_email, cfg.HASH_PEPPER))
+    stale_codes: list[EmailCode] = []
+    if targets:
+        stale_codes = list((await db.scalars(
+            select(EmailCode).where(
+                or_(EmailCode.email.in_(targets), EmailCode.email_hash.in_(targets))
+            )
+        )).all())
+        for code in stale_codes:
+            if code.email:
+                # Codes issued for an alias this account also used (different casing is
+                # already normalised away, but a legacy row can predate that).
+                targets.add(hash_identifier(code.email, cfg.HASH_PEPPER))
+        extra = list((await db.scalars(
+            select(EmailCode).where(EmailCode.email_hash.in_(targets))
+        )).all())
+        seen = {code.id for code in stale_codes}
+        stale_codes.extend(item for item in extra if item.id not in seen)
+    for code in stale_codes:
+        await db.delete(code)
 
     accounts = (
         await db.scalars(
@@ -1069,20 +1208,48 @@ async def delete_user_account(
     for acc in accounts:
         acc.encrypted_sub_url = None
         acc.device_id = None
+        acc.status = "disabled"
+        acc.generation = int(acc.generation or 1) + 1
+        acc.needs_revoke_retry = True
+        acc.revoke_retry_operation = DELETE
+        acc.revoke_retry_count = 0
+        acc.revoke_retry_after = now
+        # Durable intent first: an upstream failure must leave queued work, not a
+        # `disabled` row that only the exception path knew about.
+        await enqueue_panel_job(
+            db=db,
+            user_id=user.id,
+            operation=DELETE,
+            generation=acc.generation,
+            subscription_id=acc.subscription_id,
+            panel_account_id=acc.id,
+            slot_index=acc.slot_index,
+            panel_username=acc.panel_username,
+            payload={"email_codes_purged": len(stale_codes)},
+            next_attempt_at=now,
+        )
+    await db.flush()
+
+    for acc in accounts:
         try:
             await panel_client.delete_user(acc.panel_username)
             acc.status = "deleted"
             acc.needs_revoke_retry = False
             acc.revoke_retry_operation = None
             acc.revoke_retry_after = None
+            job = await db.scalar(
+                select(PanelSyncJob).where(
+                    PanelSyncJob.dedup_key == dedup_key(
+                        acc.subscription_id, acc.slot_index, DELETE, int(acc.generation or 1)
+                    )
+                )
+            )
+            if job is not None:
+                job.status = "succeeded"
+                job.completed_at = datetime.now(timezone.utc)
         except Exception as exc:
-            acc.status = "disabled"
-            acc.needs_revoke_retry = True
-            acc.revoke_retry_operation = "delete_user"
-            acc.revoke_retry_count = 0
-            acc.revoke_retry_after = now
             logger.warning(
-                "Panel user delete failed for panel_username=%s (%s); marked disabled for retry",
+                "Panel user delete failed for panel_username=%s (%s); queued for retry",
                 acc.panel_username,
                 type(exc).__name__,
             )
@@ -1095,7 +1262,7 @@ async def delete_user_account(
                     target_id=acc.id,
                     metadata_json={
                         "panel_username": acc.panel_username,
-                        "operation": "delete_user",
+                        "operation": DELETE,
                         "error_type": type(exc).__name__,
                     },
                 )
@@ -1138,17 +1305,62 @@ async def delete_user_account(
     await db.commit()
 
 
+async def purge_expired_email_codes(
+    *,
+    db: AsyncSession,
+    settings: Optional[Settings] = None,
+    retention_minutes: int = 30,
+) -> int:
+    """Retention sweeper for `email_codes`.
+
+    An OTP row is only ever useful inside its validity window (10 minutes) plus a short
+    grace period for clock skew and a late verify click. Keeping dead rows forever meant
+    the table held email addresses indefinitely — the exact PII that `delete_user_account`
+    tries to remove. Consumed and expired rows are deleted; live rows are untouched.
+    """
+    ts = datetime.now(timezone.utc)
+    cutoff = ts - timedelta(minutes=max(5, int(retention_minutes)))
+    result = await db.execute(
+        delete(EmailCode).where(
+            or_(
+                and_(EmailCode.consumed_at.is_not(None), EmailCode.consumed_at < cutoff),
+                EmailCode.expires_at < cutoff,
+            )
+        )
+    )
+    await db.commit()
+    return int(result.rowcount or 0)
+
+
+_LEGACY_OPERATION_MAP = {
+    "revoke_sub": REVOKE,
+    "revoke_user": REVOKE,
+    "disable_user": REVOKE,
+    "delete_user": DELETE,
+    REVOKE: REVOKE,
+    DELETE: DELETE,
+}
+
+
 async def retry_failed_panel_revocations(
     *,
     db: AsyncSession,
     panel_client: PanelClient,
     force_due: bool = False,
+    settings: Optional[Settings] = None,
 ) -> dict[str, int]:
     """
-    Idempotently retry upstream panel revocations/deletions using the indexed
-    `PanelAccount.needs_revoke_retry` state columns with bounded exponential backoff.
-    Never scans `audit_log`.
+    Drive the durable panel outbox, converting legacy `needs_revoke_retry` flags into jobs.
+
+    Single execution path: every revocation/deletion intent becomes a `panel_sync_jobs`
+    row (idempotent on its dedup key) and `process_panel_sync_jobs` runs it with bounded
+    exponential backoff. Rows flagged by an older release — which recorded intent in
+    `PanelAccount` columns only — are migrated on sight, so a deployed database recovers
+    without operator action. Never scans `audit_log`.
+
+    `force_due=True` (the admin "retry now" button) ignores the backoff window.
     """
+    cfg = settings or get_settings()
     now = datetime.now(timezone.utc)
     stmt = select(PanelAccount).where(PanelAccount.needs_revoke_retry.is_(True))
     if not force_due:
@@ -1159,80 +1371,49 @@ async def retry_failed_panel_revocations(
             )
         )
     stmt = stmt.order_by(PanelAccount.revoke_retry_after.asc())
-    pending_accounts = list((await db.scalars(stmt)).all())
-    # The database already contains durable retry intent; release its read
-    # transaction before making panel network requests.
+    flagged = list((await db.scalars(stmt)).all())
+
+    migrated = 0
+    for acc in flagged:
+        operation = _LEGACY_OPERATION_MAP.get(str(acc.revoke_retry_operation or "revoke_sub"), REVOKE)
+        existing = await db.scalar(
+            select(PanelSyncJob).where(
+                PanelSyncJob.dedup_key == dedup_key(
+                    acc.subscription_id, acc.slot_index, operation, int(acc.generation or 1)
+                )
+            )
+        )
+        if existing is not None:
+            continue
+        await enqueue_panel_job(
+            db=db,
+            user_id=acc.user_id,
+            operation=operation,
+            generation=int(acc.generation or 1),
+            subscription_id=acc.subscription_id,
+            panel_account_id=acc.id,
+            slot_index=acc.slot_index,
+            panel_username=acc.panel_username,
+            next_attempt_at=now,
+        )
+        migrated += 1
+    # Commit the intent before touching the network.
     await db.commit()
 
-    attempted = 0
-    succeeded = 0
-    still_failing = 0
-
-    for acc in pending_accounts:
-        if acc.status == "deleted":
-            acc.needs_revoke_retry = False
-            acc.revoke_retry_operation = None
-            acc.revoke_retry_after = None
-            continue
-
-        operation = str(acc.revoke_retry_operation or "revoke_sub")
-        attempted += 1
-        try:
-            if operation == "delete_user":
-                await panel_client.delete_user(acc.panel_username)
-                acc.status = "deleted"
-            elif operation == "disable_user":
-                await panel_client.modify_user(
-                    username=acc.panel_username,
-                    data_limit_bytes=acc.data_limit_bytes,
-                    expire=acc.expires_at,
-                    group_ids=list(acc.group_ids),
-                    status="disabled",
-                    reset_daily=False,
-                )
-            else:
-                await panel_client.revoke_user_subscription(acc.panel_username)
-            if operation != "disable_user":
-                acc.encrypted_sub_url = None
-            acc.needs_revoke_retry = False
-            acc.revoke_retry_operation = None
-            acc.revoke_retry_after = None
-            succeeded += 1
-            db.add(
-                AuditLog(
-                    actor_type="system",
-                    actor_id="provisioning",
-                    action="panel.revoke_retried_ok",
-                    target_type="panel_account",
-                    target_id=acc.id,
-                    metadata_json={
-                        "panel_username": acc.panel_username,
-                        "operation": operation,
-                        "attempts": int(acc.revoke_retry_count or 0) + 1,
-                    },
-                )
-            )
-        except Exception as exc:
-            still_failing += 1
-            next_count = int(acc.revoke_retry_count or 0) + 1
-            acc.revoke_retry_count = next_count
-            backoff_seconds = min(
-                REVOKE_RETRY_MAX_SECONDS,
-                REVOKE_RETRY_BASE_SECONDS * (2 ** (next_count - 1)),
-            )
-            acc.revoke_retry_after = now + timedelta(seconds=backoff_seconds)
-            logger.warning(
-                "Retry #%d of panel %s failed for panel_username=%s (%s); next retry in %ds",
-                next_count,
-                operation,
-                acc.panel_username,
-                type(exc).__name__,
-                backoff_seconds,
-            )
-
-    if pending_accounts:
-        await db.commit()
-    return {"attempted": attempted, "succeeded": succeeded, "failed": still_failing}
+    stats = await process_panel_sync_jobs(
+        db=db,
+        panel_client=panel_client,
+        settings=cfg,
+        now=now,
+        force_due=force_due,
+    )
+    logger.debug("Panel revoke retry sweep: migrated=%d stats=%s", migrated, stats)
+    return {
+        "attempted": int(stats.get("total", 0)),
+        "succeeded": int(stats.get("succeeded", 0)),
+        "failed": int(stats.get("failed", 0)),
+        "exhausted": int(stats.get("exhausted", 0)),
+    }
 
 
 async def retry_unprovisioned_trial_slots(

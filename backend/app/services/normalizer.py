@@ -705,6 +705,90 @@ class RawProbeServer:
     raw_entry: dict[str, Any]
 
 
+# Persia Ping group ids that exist today: 1 = Global+, 6 = Iran Gateway, 7 = Gaming (paid-only).
+VALID_GROUP_IDS: frozenset[int] = frozenset({1, 6, 7})
+# Group every plan includes, so attributing a node here can never widen an entitlement.
+BASE_GROUP_ID: int = 1
+
+
+def group_id_from_metadata(entry: dict[str, Any]) -> Optional[int]:
+    """Read an *explicit* group id carried by the panel payload itself.
+
+    Only machine-readable metadata is trusted — never the display name. Returns None
+    when the entry does not state its group.
+    """
+    for holder in (
+        entry,
+        entry.get("settings") if isinstance(entry.get("settings"), dict) else None,
+        entry.get("metadata") if isinstance(entry.get("metadata"), dict) else None,
+    ):
+        if not isinstance(holder, dict):
+            continue
+        for key in ("group_id", "pp_group_id", "group"):
+            raw = holder.get(key)
+            if raw is None:
+                continue
+            if isinstance(raw, bool):
+                continue
+            try:
+                candidate = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if candidate in VALID_GROUP_IDS:
+                return candidate
+    return None
+
+
+def resolve_group_id(
+    raw_tag: str,
+    entry: dict[str, Any],
+    *,
+    tag_to_group: Optional[dict[str, int]] = None,
+    panel_client: Any = None,
+) -> Optional[int]:
+    """Attribute one outbound to a Persia Ping group, or refuse to guess.
+
+    Order of authority (all of it panel-side metadata, no name analysis):
+      1. an explicit group id inside the subscription entry,
+      2. the provider adapter's own entry-aware resolver (e.g. Guard maps the link's
+         service id — panel metadata — to a group),
+      3. the probe catalog's tag -> group map, which is built from the panel's own
+         per-group users,
+      4. None -> the caller MUST drop the node (``UNMAPPED_GROUP``).
+
+    Returning None instead of a default is the whole point: the previous ``.get(tag, 1)``
+    silently labelled unknown nodes — gaming nodes included — as the base group, which
+    leaked paid-only capacity to trial accounts.
+    """
+    explicit = group_id_from_metadata(entry)
+    if explicit is not None:
+        return explicit
+
+    resolver = getattr(panel_client, "group_id_for_entry", None)
+    if callable(resolver):
+        try:
+            mapped = resolver(entry)
+        except Exception:  # noqa: BLE001 - a broken adapter must not invent a group
+            mapped = None
+        if mapped is not None:
+            try:
+                mapped_int = int(mapped)
+            except (TypeError, ValueError):
+                return None
+            return mapped_int if mapped_int in VALID_GROUP_IDS else None
+
+    if tag_to_group:
+        mapped = tag_to_group.get(raw_tag)
+        if mapped is not None:
+            try:
+                mapped_int = int(mapped)
+            except (TypeError, ValueError):
+                return None
+            return mapped_int if mapped_int in VALID_GROUP_IDS else None
+
+    return None
+
+
 @dataclass
 class NormalizedServer:
     id: str

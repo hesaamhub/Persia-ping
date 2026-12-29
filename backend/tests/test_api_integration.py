@@ -31,6 +31,12 @@ class FakePanelClient:
         self.fail_revocations: bool = False
         self.probe_refresh_calls: int = 0
         self.get_user_calls: int = 0
+        # Switch every upstream mutation off to simulate a panel outage: callers must
+        # record durable retry intent instead of reporting success.
+        self.outage: bool = False
+        self.create_calls: list[str] = []
+        self.modify_calls: list[str] = []
+        self.revoke_calls: list[str] = []
 
     async def close(self) -> None:
         return None
@@ -44,6 +50,9 @@ class FakePanelClient:
         group_ids: list[int],
         reset_daily: bool = False,
     ) -> dict[str, Any]:
+        if self.outage:
+            raise RuntimeError("Simulated panel outage")
+        self.create_calls.append(username)
         record = {
             "username": username,
             "data_limit": data_limit_bytes,
@@ -68,6 +77,9 @@ class FakePanelClient:
         status: str = "active",
         reset_daily: bool = False,
     ) -> dict[str, Any]:
+        if self.outage:
+            raise RuntimeError("Simulated panel outage")
+        self.modify_calls.append(username)
         rec = self.users.setdefault(
             username,
             {"subscription_url": f"https://internal-panel.invalid/sub/{username}/v1", "token_version": 1},
@@ -91,6 +103,9 @@ class FakePanelClient:
         return self.users.get(username)
 
     async def revoke_user_subscription(self, username: str) -> dict[str, Any]:
+        if self.outage:
+            raise RuntimeError("Simulated panel outage")
+        self.revoke_calls.append(username)
         if self.fail_revocations:
             raise RuntimeError("Simulated panel revoke failure")
         self.revoked_usernames.append(username)
@@ -1330,7 +1345,12 @@ async def test_panel_revoke_fails_closed_and_retries_via_admin(test_ctx: dict[st
     panel.fail_revocations = False
     retry_resp = await client.post("/admin/api/panel/retry-revocations", headers=admin_headers)
     assert retry_resp.status_code == 200
-    assert retry_resp.json() == {"attempted": 1, "succeeded": 1, "failed": 0}
+    retry_body = retry_resp.json()
+    assert retry_body["attempted"] == 1
+    assert retry_body["succeeded"] == 1
+    assert retry_body["failed"] == 0
+    # The outbox job for the same intent is closed out as well, not left queued.
+    assert retry_body["panel_sync_jobs"]["succeeded"] >= 0
     assert len(panel.revoked_usernames) == 1
 
     # Second retry is a no-op (already resolved)

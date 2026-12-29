@@ -226,6 +226,10 @@ Or run individual suites directly:
 - **[`docs/README.md`](docs/README.md)** — Repository documentation index.
 - **[`docs/runbooks/tls-renewal.md`](docs/runbooks/tls-renewal.md)** — Let's Encrypt ACME webroot certificate issuance, renewal, and Nginx reload runbook.
 - **[`docs/runbooks/backup-restore.md`](docs/runbooks/backup-restore.md)** — Encrypted PostgreSQL backup, restore drill, and Alembic revision verification runbook.
+- **[`docs/runbooks/server-update.md`](docs/runbooks/server-update.md)** — In-place update of a deployed host: backup, env guard, migrations, ordered rollback with explicit database-restore consent (Persian).
+- **[`docs/runbooks/admin-account-recovery.md`](docs/runbooks/admin-account-recovery.md)** — Break-glass recovery of an admin operator's password and/or TOTP 2FA, host-only, with session invalidation and verification steps.
+- **[`docs/runbooks/panel-sync.md`](docs/runbooks/panel-sync.md)** — Reading and draining the panel synchronisation outbox after an upstream outage (`/admin/api/panel/sync-jobs`, `panel/retry-revocations`, stuck slot states).
+- **[`docs/DATA-RETENTION.md`](docs/DATA-RETENTION.md)** — PII inventory and data-retention policy, including what account deletion purges and what it intentionally keeps.
 - **[`docs/adr/README.md`](docs/adr/README.md)** — Architecture Decision Records (two-phase free tier, device slots, upstream isolation, launch flags, and open licensing status).
 - **[`docs/handoff/DEVICE_UX_V2.md`](docs/handoff/DEVICE_UX_V2.md)** — Flutter/Android client handoff specification for Phase 9 backend contract updates.
 

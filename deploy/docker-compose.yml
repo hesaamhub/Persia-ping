@@ -36,6 +36,13 @@ services:
     # NOTE: keep every comment OUTSIDE this folded block scalar — YAML treats '#'
     # lines inside '>' as literal arguments, which made redis-server exit with
     # "FATAL CONFIG FILE ERROR ... wrong number of arguments".
+    # Residual exposure, stated honestly: `--requirepass` still puts the password in the
+    # redis-server argv, so anyone who can run `docker inspect` / read /proc on this host
+    # (i.e. the docker group and root) can see it. Compose-level `secrets:` (or a mounted
+    # redis.conf holding `requirepass`) would remove even that; it is not wired up here
+    # because a single-host deployment already treats root as trusted, and the file-based
+    # variant changes the startup path that the deploy smoke tests assert. Revisit this if
+    # the trust boundary changes (multi-tenant or outsourced host).
     command: >
       redis-server
       --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
@@ -47,8 +54,14 @@ services:
     network_mode: host
     volumes:
       - redis_data:/data
+    # redis-cli reads the password from REDISCLI_AUTH instead of -a: an argv of a running
+    # container is world-readable inside the daemon (`docker inspect`, `ps -ef`), so passing
+    # the secret as an argument would leak it to anything that can list processes on the host.
+    # --no-auth-warning keeps the "using a password on the command line" notice out of logs.
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      test: ["CMD", "redis-cli", "--no-auth-warning", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5

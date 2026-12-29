@@ -30,8 +30,10 @@ from app.services.guard_panel_client import GuardPanelClient
 from app.services.payment_provider import PaymentProvider, Tetra98PaymentProvider
 from app.services.provisioning import fulfill_paid_order_idempotently
 from app.services.tetra98_crypto import validate_tetra98_settlement
+from app.services.panel_sync import process_panel_sync_jobs
 from app.services.provisioning import (
     expire_stale_subscriptions,
+    purge_expired_email_codes,
     retry_failed_panel_revocations,
     retry_paid_order_provisioning,
     retry_unprovisioned_trial_slots,
@@ -214,12 +216,27 @@ async def _lifecycle_sweep_loop(
                 trial_slots = await retry_unprovisioned_trial_slots(
                     db=session, panel_client=panel_client, settings=settings
                 )
-                if expired or retried.get("attempted") or trial_slots:
+                # The outbox is the durable path: any panel intent whose upstream call
+                # failed (or never ran) is replayed here with exponential backoff.
+                sync_jobs = await process_panel_sync_jobs(
+                    db=session, panel_client=panel_client, settings=settings
+                )
+                purged_codes = await purge_expired_email_codes(db=session, settings=settings)
+                if (
+                    expired
+                    or retried.get("attempted")
+                    or trial_slots
+                    or sync_jobs.get("total")
+                    or purged_codes
+                ):
                     logger.info(
-                        "Lifecycle sweep finished: expired=%d revoke_retries=%s trial_slots_recovered=%d",
+                        "Lifecycle sweep finished: expired=%d revoke_retries=%s trial_slots_recovered=%d "
+                        "panel_sync_jobs=%s otp_rows_purged=%d",
                         expired,
                         retried,
                         trial_slots,
+                        sync_jobs,
+                        purged_codes,
                     )
         except asyncio.CancelledError:
             raise

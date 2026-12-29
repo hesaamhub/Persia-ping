@@ -126,6 +126,7 @@ def create_access_token(
     settings: Settings,
     role: str = "user",
     ttl_minutes: Optional[int] = None,
+    session_version: Optional[int] = None,
 ) -> str:
     now = datetime.now(timezone.utc)
     effective_ttl = ttl_minutes if ttl_minutes is not None else settings.JWT_ACCESS_TTL_MINUTES
@@ -139,6 +140,11 @@ def create_access_token(
         "exp": int(exp.timestamp()),
         "iss": settings.API_DOMAIN,
     }
+    if session_version is not None:
+        # Admin tokens carry the session version current at mint time. Bumping
+        # AdminUser.session_version (password reset, 2FA reset/disable) therefore
+        # invalidates every previously issued admin token, not just future ones.
+        payload["sv"] = int(session_version)
     return jwt.encode(payload, secret, algorithm="HS256")
 
 

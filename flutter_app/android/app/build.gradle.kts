@@ -1,5 +1,10 @@
 import com.android.build.api.dsl.ApplicationExtension
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+# NOTE: the java.time classes are imported explicitly instead of being written as
+# qualified expressions. In a Gradle Kotlin DSL script the name `java` resolves to the
+# generated JavaPluginExtension accessor, so `java.time.*` fails to compile (Gradle 9.5
+# reports "Unresolved reference 'time'") and the release build dies before an APK exists.
+import java.time.LocalDate
 import java.io.FileInputStream
 import java.net.URI
 import java.util.Properties
@@ -50,8 +55,8 @@ abstract class GenerateNetworkSecurityConfigTask : DefaultTask() {
         // An expiring pin-set is a silent outage: after `expiration` Android stops
         // enforcing the pins, and if the CA rotated earlier the clients just fail.
         // Release builds must ship with enough runway to rotate, not to race it.
-        val expiry = java.time.LocalDate.parse(expiration)
-        val minHorizon = java.time.LocalDate.now().plusDays(180)
+        val expiry = LocalDate.parse(expiration)
+        val minHorizon = LocalDate.now().plusDays(180)
         if (expiry.isBefore(minHorizon)) {
             throw GradleException(
                 "SPKI_PIN_EXPIRATION=$expiration is less than 180 days away (minimum $minHorizon). " +
@@ -136,7 +141,7 @@ val resolvedSpkiPins: List<String> = run {
 }
 
 val resolvedPinExpiration: String = resolveBuildParam("SPKI_PIN_EXPIRATION").ifEmpty { "2028-06-01" }
-require(runCatching { java.time.LocalDate.parse(resolvedPinExpiration) }.isSuccess) {
+require(runCatching { LocalDate.parse(resolvedPinExpiration) }.isSuccess) {
     "SPKI_PIN_EXPIRATION must be a valid ISO date (YYYY-MM-DD)"
 }
 
@@ -277,6 +282,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.android.play:integrity:1.4.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Explicit, not transitive: PersiaVpnService needs NotificationCompat.Builder for
+    // setSilent() on the foreground notification.
+    implementation("androidx.core:core:1.17.0")
 
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.core:core:1.6.1")

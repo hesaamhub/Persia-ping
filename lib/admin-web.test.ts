@@ -163,11 +163,18 @@ test('renderLiveStrip paints the real panel-queue state into a DOM strip (jsdom)
   // Behavioural coverage, not a source grep: load the console inside a real DOM and assert
   // what an operator actually sees for each queue state returned by GET /admin/api/overview.
   const { JSDOM } = await import('jsdom');
+  // An explicit origin is required, not cosmetic: jsdom gives a document loaded without a
+  // `url` an opaque origin, and `window.localStorage` is then unavailable (undefined on
+  // jsdom 26, a thrown "localStorage is not available for opaque origins" on others). The
+  // console reads localStorage for its theme preference, so without a real origin this test
+  // passes on Node 22 and fails on Node 20 (package.json declares node >=20).
   const dom = new JSDOM(
     '<div id="liveStatusStrip" class="live-strip"></div>' +
     '<span id="pendingOrdersBadge" class="nav-badge hidden">0</span>',
-    { runScripts: 'outside-only' }
+    { runScripts: 'outside-only', url: 'https://admin.example.test/' }
   );
+  // Fail loudly instead of silently degrading if the origin ever stops working.
+  assert.ok(dom.window.localStorage, 'jsdom must expose localStorage for a real origin');
   const g = globalThis as Record<string, unknown>;
   const previous = { window: g.window, document: g.document, localStorage: g.localStorage };
   g.window = dom.window;

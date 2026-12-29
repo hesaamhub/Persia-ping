@@ -113,3 +113,92 @@ def test_security_md_documents_the_fail_closed_redis_behaviour() -> None:
         f"redis healthcheck still embeds the password in argv: {health.group(1)}"
     )
     assert "REDISCLI_AUTH" in compose
+
+
+# ---------------------------------------------------------------------------------------
+# The same doc/code drift guard for the release evidence gate. The gate and the R8 rule are
+# the thing the Android release process claims to prove, and the review found both claiming
+# more than they actually verified. These assertions keep the runbook honest.
+# ---------------------------------------------------------------------------------------
+
+RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "android-release-qa.md"
+PROGUARD = REPO_ROOT / "flutter_app" / "android" / "app" / "proguard-rules.pro"
+GATE_SCRIPT = REPO_ROOT / "flutter_app" / "scripts" / "verify-release-apk.sh"
+GRADLE_SCRIPT = REPO_ROOT / "flutter_app" / "android" / "app" / "build.gradle.kts"
+VPN_SERVICE = (
+    REPO_ROOT / "flutter_app" / "android" / "app" / "src" / "main" / "kotlin"
+    / "com" / "persiaping" / "app" / "PersiaVpnService.kt"
+)
+
+LOG_EMISSION_METHODS = ("v", "d", "i", "w", "e", "wtf", "println")
+
+
+def test_r8_log_rule_lists_emission_method_signatures() -> None:
+    rule = PROGUARD.read_text()
+    block = re.search(r"-assumenosideeffects class android\.util\.Log\s*\{([^}]*)\}", rule)
+    assert block, "proguard-rules.pro must scope -assumenosideeffects to explicit Log members"
+    body = block.group(1)
+    for method in LOG_EMISSION_METHODS:
+        assert re.search(rf"public static int {method}\(\.\.\.\);", body), f"{method} missing from the R8 rule"
+    # A bare class-level rule would also strip non-emitting helpers; assert it is gone.
+    assert not re.search(r"-assumenosideeffects class android\.util\.Log\s*$", rule, re.M)
+
+
+def test_release_gate_counts_only_log_emission_call_sites() -> None:
+    gate = GATE_SCRIPT.read_text()
+    assert '"${DEXDUMP}" -d' in gate, "the log gate must disassemble each dex instead of grepping raw bytes"
+    assert re.search(r"EMISSION='Landroid/util/Log;", gate), "the emission pattern must be explicit"
+    for method in LOG_EMISSION_METHODS:
+        assert re.search(rf"\(\{'|'.join(LOG_EMISSION_METHODS)}\)", gate), "emission alternation incomplete"
+    # The pattern must anchor on a call boundary so isLoggable/getStackTraceString stay out.
+    assert re.search(r"EMISSION='[^']*\[:\?\(\]'", gate) or re.search(r"EMISSION='[^']*\[::\(\]'", gate) \
+        or "[:?(]" in gate, "emission match must require a ':' or '(' boundary after the method name"
+    assert "getStackTraceString" in gate and "isLoggable" in gate
+
+
+def test_release_gate_resolves_the_renamed_security_config_resource() -> None:
+    gate = GATE_SCRIPT.read_text()
+    assert "dump resources" in gate, (
+        "the gate must read the resource table (AGP renames res/xml/* in release builds)"
+    )
+    # The literal path may only survive as the fallback, never as the single source.
+    fixed_use = re.findall(r'dump xmltree --file res/xml/network_security_config\.xml', gate)
+    assert not fixed_use, "the hardcoded resource path is the false negative this gate used to have"
+    assert 'RESOURCE_PATH="res/xml/network_security_config.xml"' in gate, (
+        "a conventional-path fallback is still required for unshrunken builds"
+    )
+
+
+def test_vpn_notification_uses_notificationcompat_and_declares_androidx_core() -> None:
+    service = VPN_SERVICE.read_text()
+    assert "import androidx.core.app.NotificationCompat" in service
+    assert "NotificationCompat.Builder(this, CHANNEL_ID)" in service
+    assert "setSilent(notificationsPaused)" in service
+    # The platform builder has no setSilent(); it must not be what the call targets.
+    assert "Notification.Builder(this, CHANNEL_ID)" not in service
+    gradle = GRADLE_SCRIPT.read_text()
+    assert re.search(r'implementation\("androidx\.core:core:[0-9.]+"\)', gradle), \
+        "androidx.core must be declared explicitly for NotificationCompat"
+
+
+def test_gradle_kts_does_not_qualify_java_time_inline() -> None:
+    gradle = GRADLE_SCRIPT.read_text()
+    assert "import java.time.LocalDate" in gradle
+    code = "\n".join(
+        line for line in gradle.splitlines()
+        if not line.lstrip().startswith("#") and not line.startswith("import java.time")
+    )
+    assert "java.time." not in code, (
+        "qualified `java.time.*` expressions resolve against the Gradle `java` extension "
+        "accessor and fail to compile in the Kotlin DSL"
+    )
+
+
+def test_android_runbook_describes_the_gate_it_ships() -> None:
+    doc = RUNBOOK.read_text()
+    assert "dexdump" in doc and "getStackTraceString" in doc, (
+        "row 3 of the release runbook must describe the emission-only log check"
+    )
+    assert "aapt2 dump resources" in doc, (
+        "row 2 of the release runbook must describe resource-table lookup, not a fixed path"
+    )

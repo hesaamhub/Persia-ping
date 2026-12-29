@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.system.OsConstants
+import androidx.core.app.NotificationCompat
 import io.nekohasekai.libbox.BoxService
 import io.nekohasekai.libbox.InterfaceUpdateListener
 import io.nekohasekai.libbox.Libbox
@@ -833,11 +834,16 @@ class PersiaVpnService : VpnService(), PlatformInterface {
         val pendingFlags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val contentIntent = PendingIntent.getActivity(this, 0, openIntent, pendingFlags)
 
+        // androidx.core's NotificationCompat.Builder, not the platform Notification.Builder:
+        // setSilent() is only defined on the compat builder, and referencing it on the platform
+        // class broke the release compile with "Unresolved reference 'setSilent'". `.build()`
+        // still yields a platform Notification, so the startForeground()/notify() call sites are
+        // unchanged, and the compat builder ignores the channel id below API 26.
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
+            NotificationCompat.Builder(this, CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION")
-            Notification.Builder(this)
+            NotificationCompat.Builder(this)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

@@ -204,7 +204,13 @@
       formatRoleLabel: formatRoleLabel,
       formatDateTime: formatDateTime,
       buildCsvCell: buildCsvCell,
-      containsIranFlag: containsIranFlag
+      containsIranFlag: containsIranFlag,
+      hasRole: hasRole,
+      roleAllows: roleAllows,
+      buildLoginPayload: buildLoginPayload,
+      resolveLoginOutcome: resolveLoginOutcome,
+      panelSyncSummary: panelSyncSummary,
+      renderLiveStrip: renderLiveStrip
     };
     if (typeof document === 'undefined') {
       return;
@@ -327,13 +333,66 @@
     theme: 'light'
   };
 
-  function hasRole() {
-    var role = state.admin && state.admin.role ? state.admin.role : '';
-    if (role === 'super_admin') return true;
-    for (var i = 0; i < arguments.length; i++) {
-      if (role === arguments[i]) return true;
+  // Pure RBAC predicate: super_admin implies everything else, an empty role implies nothing.
+  function roleAllows(role) {
+    var current = String(role === undefined || role === null ? '' : role);
+    if (current === 'super_admin') return true;
+    for (var i = 1; i < arguments.length; i++) {
+      if (current === arguments[i]) return true;
     }
     return false;
+  }
+
+  function hasRole() {
+    var args = Array.prototype.slice.call(arguments);
+    var current = state && state.admin && state.admin.role ? state.admin.role : '';
+    return roleAllows.apply(null, [current].concat(args));
+  }
+
+  /* -------------------- Login / Panel-Queue Pure Helpers (unit-testable) -------------------- */
+
+  function buildLoginPayload(username, password, rawCode) {
+    var u = String(username === undefined || username === null ? '' : username).trim();
+    var p = String(password === undefined || password === null ? '' : password);
+    var code = String(rawCode === undefined || rawCode === null ? '' : rawCode).trim();
+    if (!u || !p) return null;
+    var payload = { username: u, password: p };
+    if (code) {
+      // Six digits are a TOTP step; anything else is treated as a hashed backup code.
+      if (/^\d{6}$/.test(code)) payload.totp_code = code;
+      else payload.backup_code = code;
+    }
+    return payload;
+  }
+
+  function resolveLoginOutcome(res) {
+    if (!res || typeof res !== 'object') return { step: 'error', message: 'Unexpected login response' };
+    if (res.totp_setup_required) return { step: 'totp_setup' };
+    if (res.access_token) return { step: 'authenticated', token: res.access_token, admin: res.admin || null };
+    return { step: 'error', message: 'Unexpected login response' };
+  }
+
+  // Maps the backend's panel-sync outbox counters onto operator-visible urgency.
+  function panelSyncSummary(metrics) {
+    var m = metrics || {};
+    var pending = Number(m.panel_sync_pending_jobs || 0);
+    var failed = Number(m.panel_sync_failed_jobs || 0);
+    var level = 'ok';
+    var text = 'Panel queue clear';
+    if (failed > 0) {
+      level = 'err';
+      text = failed + ' panel sync job' + (failed === 1 ? '' : 's') + ' failed — needs recovery';
+    } else if (pending > 0) {
+      level = 'warn';
+      text = pending + ' panel change' + (pending === 1 ? '' : 's') + ' queued for retry';
+    }
+    return {
+      pending: pending,
+      failed: failed,
+      level: level,
+      text: text,
+      hidden: pending <= 0 && failed <= 0
+    };
   }
 
   /* -------------------- Toast & Error Handling -------------------- */
@@ -508,35 +567,32 @@
   async function handleLoginSubmit(ev) {
     ev.preventDefault();
     showLoginError('');
-    var u = document.getElementById('u').value.trim();
-    var p = document.getElementById('p').value;
-    var rawCode = document.getElementById('totp').value.trim();
-    if (!u || !p) {
+    var payload = buildLoginPayload(
+      document.getElementById('u').value,
+      document.getElementById('p').value,
+      document.getElementById('totp').value
+    );
+    if (!payload) {
       showLoginError('Enter both username and password.');
       return;
-    }
-    var payload = { username: u, password: p };
-    if (rawCode) {
-      if (/^\d{6}$/.test(rawCode)) {
-        payload.totp_code = rawCode;
-      } else {
-        payload.backup_code = rawCode;
-      }
     }
     var btn = document.getElementById('loginSubmitBtn');
     btn.disabled = true;
     try {
       var res = await api('/auth/login', { method: 'POST', body: payload });
-      if (res && res.totp_setup_required) {
+      var outcome = resolveLoginOutcome(res);
+      if (outcome.step === 'totp_setup') {
         renderTotpSetup(res);
         showToast('Scan the QR code with your authenticator, then confirm with a 6-digit code.', 'ok');
         return;
       }
-      if (res && res.access_token) {
-        state.token = res.access_token;
-        var me = res.admin || (await api('/me'));
+      if (outcome.step === 'authenticated') {
+        state.token = outcome.token;
+        var me = outcome.admin || (await api('/me'));
         enterConsole(me);
+        return;
       }
+      showLoginError(outcome.message);
     } catch (err) {
       showLoginError(err.message);
     } finally {
@@ -666,9 +722,9 @@
 
   function updateLiveStrip(overview) {
     state.overviewCache = overview;
+    if (!overview || !overview.metrics) return;
     var strip = document.getElementById('liveStatusStrip');
     var pendingBadge = document.getElementById('pendingOrdersBadge');
-    if (!overview || !overview.metrics) return;
     var m = overview.metrics;
 
     if (pendingBadge) {
@@ -677,7 +733,15 @@
       pendingBadge.classList.toggle('hidden', pend <= 0);
     }
 
-    if (!strip) return;
+    if (strip) renderLiveStrip(overview, strip);
+  }
+
+  // Builds the header status strip into `strip`. Split out from updateLiveStrip so the
+  // rendering contract can be exercised against a real DOM (lib/admin-web.test.ts).
+  function renderLiveStrip(overview, strip) {
+    if (!overview || !overview.metrics || !strip) return strip;
+    var m = overview.metrics;
+    var sync = panelSyncSummary(m);
     clearNode(strip);
 
     var panelLabel = 'Not probed';
@@ -693,20 +757,26 @@
       panelCls = 'strip-err';
     }
 
+    if (!sync.hidden) {
+      strip.appendChild(el('span', { className: 'strip-' + sync.level, text: sync.text }));
+      strip.appendChild(el('span', { text: '\u00b7' }));
+    }
+
     strip.appendChild(el('span', null, [
       'Today: ',
       el('strong', { text: formatToman(m.today_revenue_toman || 0) })
     ]));
-    strip.appendChild(el('span', { text: '·' }));
+    strip.appendChild(el('span', { text: '\u00b7' }));
     strip.appendChild(el('span', null, [
       'Panel API: ',
       el('span', { className: panelCls, text: panelLabel })
     ]));
-    strip.appendChild(el('span', { text: '·' }));
+    strip.appendChild(el('span', { text: '\u00b7' }));
     strip.appendChild(el('span', null, [
       'Catalog: ',
       el('strong', { text: String(m.probed_servers_total || 0) + ' servers' })
     ]));
+    return strip;
   }
 
   /* -------------------- Navigation & Tab Loader -------------------- */

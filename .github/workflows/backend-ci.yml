@@ -69,6 +69,10 @@ jobs:
           alembic upgrade head
           alembic downgrade -1
           alembic upgrade head
+      - name: Concurrency constraints on real PostgreSQL
+        env:
+          DATABASE_URL: postgresql+asyncpg://pp_ci:pp_ci_password@localhost:5432/pp_ci
+        run: python -m pytest tests/test_postgres_constraints.py -q
 
   backend-test:
     name: Python 3.12 Backend Verification

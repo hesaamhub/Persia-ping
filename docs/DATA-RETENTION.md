@@ -1,8 +1,18 @@
 # PII & Data Retention
 
 What personal data Persia Ping stores, how long it lives, and what account deletion
-actually removes. Every claim below is enforced by a test in
-`backend/tests/test_panel_sync_remediation.py` (findings F4 group) — not by intent.
+actually removes. Every claim below is machine-enforced, not aspirational:
+
+| Claim | Test |
+| --- | --- |
+| OTP rows are hash-only, and deletion purges them | `backend/tests/test_panel_sync_remediation.py::test_f4_otp_rows_are_hash_only_and_purged_on_delete` |
+| Expired/consumed OTP rows are swept | `::test_f4_expired_otp_rows_are_swept` |
+| Concurrent verification issues exactly one session | `::test_f12_concurrent_first_email_logins_converge` (SQLite) and `backend/tests/test_postgres_constraints.py::test_otp_single_use_claim_wins_exactly_once_under_real_concurrency` (real PostgreSQL, CI) |
+| Panel deletion is queued durably, not lost | `::test_f1_block_with_panel_outage_still_revokes_locally` |
+| Migration `0008` adds/removes these columns cleanly | `::test_f1_f2_f4_f5_migration_0008_roundtrip` |
+| Log redaction patterns | `backend/tests/test_unit_core.py` (`redact_sensitive_text`) |
+
+Run them with: `cd backend && LOG_LEVEL=WARNING pytest tests/test_panel_sync_remediation.py tests/test_unit_core.py -q`.
 
 ## Stored identifiers
 

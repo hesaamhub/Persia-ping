@@ -128,3 +128,32 @@ This file records the non-negotiable product, security, and platform decisions g
   - `backend/tests/test_api_integration.py` → `test_trial_two_phase_settings_migration_and_group7_invariant`
     (a stored `trial_group_ids: [1, 6, 7]` is migrated and re-read as `[1, 6]`).
   - Run: `cd backend && LOG_LEVEL=WARNING pytest tests/test_panel_sync_remediation.py tests/test_api_integration.py -q`.
+
+---
+
+## ADR-008: Failure-Path Tests, Not Source Grep
+- **Status:** Accepted
+- **Decision:**
+  - Green tests that only assert happy paths are treated as missing coverage. Every entitlement
+    path that can fail upstream must have a test where the panel double is *down*: admin
+    create/update/extend, block/unbind/delete, and the recovery worker that drains the queue.
+  - Guard/catalog attribution is tested with ambiguous and stale metadata (a node merely *called*
+    "Gaming", an empty probe map), asserting the node is dropped rather than guessed.
+  - Concurrency is tested on both engines: the app suite runs the races on SQLite
+    (`test_panel_sync_remediation.py::test_f12_*`) and the constraints that make them safe are
+    re-asserted against a real PostgreSQL 16 in CI
+    (`backend/tests/test_postgres_constraints.py`, job `postgres-smoke`). The SQLite run cannot
+    prove the PostgreSQL behaviour, and the file says so in its docstring.
+  - The admin console (`backend/admin_web`) is exercised as behaviour, not as text: the login
+    payload builder, the login-outcome resolver, the RBAC predicate and the panel-queue summary
+    are exported pure functions, and `renderLiveStrip` is run against a real jsdom document so
+    the operator-visible chip for queued/failed/exhausted jobs is asserted from the DOM.
+  - Tests are never made optional to keep CI green. `build-android-apk` depends on
+    `flutter-check` (`needs: [flutter-check, build-libbox]`) and no longer re-runs
+    `flutter analyze` / `flutter test` a second time inside the release job, so a red suite
+    cannot produce a signed artefact while the suite still runs exactly once.
+- **Verified by:** `cd backend && LOG_LEVEL=WARNING pytest -q` (99 passed, 3 Postgres-only
+  skipped) and `npm test` at the repository root (58 passed).
+  Both constraint files were checked by mutation: dropping `uq_panel_sync_jobs_dedup_key` in a
+  live PostgreSQL makes `test_postgres_constraints.py` fail, and editing the nginx comment to
+  the old `30r/m` value makes `tests/test_rate_limit_docs.py` fail.

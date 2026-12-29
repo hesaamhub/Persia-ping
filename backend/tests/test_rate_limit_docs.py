@@ -326,3 +326,101 @@ def test_androidtest_listener_type_matches_the_production_signature() -> None:
     assert re.search(r"val listener:.*?=\s*\{\s*\w+\s*->", test, re.S), (
         "the lambda must consume the payload parameter, otherwise the arity error is only latent"
     )
+
+
+# ---------------------------------------------------------------------------------------
+# Release provenance. The independent review of 794f1e9 confirmed the APK and the gate are
+# sound, and found the one thing they could not be wrong about anyway: the release *tag*.
+# android-v1.0.0-b139 resolves to 3cbc707 while its own notes name b848fa2, because
+# `gh release create <tag>` without --target tags the default branch, not the built commit.
+# ---------------------------------------------------------------------------------------
+
+
+def _publish_step_body() -> str:
+    """Only the `run:` script body of the publish step - the step's own `env:` block legitimately
+    contains GitHub expressions, and the doc comment quotes `gh release create` as prose."""
+    wf = ANDROID_WORKFLOW.read_text()
+    start = wf.index("Publish direct-download APK to GitHub Release")
+    body = wf.index("run: |", start) + len("run: |")
+    end = wf.index("- name: Clean up sensitive keystore files", start)
+    return wf[body:end]
+
+
+def _publish_code() -> list[str]:
+    return [ln for ln in _publish_step_body().splitlines() if not ln.strip().startswith("#")]
+
+
+def test_release_creation_pins_the_tag_to_the_built_commit() -> None:
+    lines = _publish_code()
+    starts = [i for i, ln in enumerate(lines) if ln.strip().startswith("gh release create")]
+    assert len(starts) == 1, f"expected exactly one release-creation call, found {len(starts)}"
+    # Walk the shell line continuations instead of regexing them: `[^\n]*` happily eats the
+    # trailing backslash, which makes a continuation pattern silently match nothing.
+    call_lines = []
+    for ln in lines[starts[0]:]:
+        call_lines.append(ln)
+        if not ln.rstrip().endswith("\\"):
+            break
+    call = "\n".join(call_lines)
+    assert "--target" in call, f"gh release create without --target tags the default branch: {call}"
+    # `$GITHUB_SHA` and `${GITHUB_SHA}` are the same expansion.
+    assert re.search(r"--target\s+\"\$\{?GITHUB_SHA\}?\"", call), (
+        f"--target must be the commit the job actually checked out: {call}"
+    )
+
+
+def test_release_provenance_is_verified_after_creation() -> None:
+    body = _publish_step_body()
+    assert "git/ref/tags/" in body, "the workflow must resolve the tag it just created"
+    assert "git/tags/" in body, "annotated tags must be dereferenced to their commit"
+    assert "targetCommitish" in body, "the release object's own target must be compared too"
+    assert body.count("::error title=Release provenance mismatch::") == 2, (
+        "both the tag ref and the release target must fail the build when they drift"
+    )
+
+
+def test_publish_channel_can_stay_unpromoted() -> None:
+    """Publishing a corrected build must not silently move `Latest`: the review's own decision is
+    HOLD until physical-device QA, and `--latest` on a main push/dispatch would skip that gate."""
+    wf = ANDROID_WORKFLOW.read_text()
+    assert re.search(r"publish_channel:\s*\n(?:.*\n)*?\s+default: 'auto'", wf), (
+        "a publish_channel input must exist and default to the historical behaviour"
+    )
+    for opt in ("auto", "prerelease", "latest"):
+        assert re.search(rf"^\s+- {opt}$", wf, re.M), f"publish_channel must offer {opt}"
+    code = "\n".join(_publish_code())
+    assert re.search(r'case "\$\{PUBLISH_CHANNEL:-auto\}"', code), "channel must be selectable"
+    assert re.search(r"CHANNEL=latest", code) and re.search(r"CHANNEL=prerelease", code)
+    assert '"--${CHANNEL}"' in code, "the chosen channel must reach gh release create"
+    assert "Unknown publish_channel" in code, "an invalid channel must fail instead of defaulting"
+
+
+def test_publish_step_is_locally_executable() -> None:
+    """A `run:` block stitched together from GitHub expressions cannot be executed outside Actions
+    (and expressions are substituted even inside comments). Environment variables can."""
+    body = _publish_step_body()
+    assert "${{" not in body, (
+        f"placeholders make the step untestable: {[l.strip() for l in body.splitlines() if '${{' in l]}"
+    )
+    assert "${GITHUB_REF}" in body and "${GITHUB_RUN_NUMBER}" in body
+
+
+def test_title_ref_branch_test_uses_the_full_ref() -> None:
+    body = _publish_step_body()
+    assert "=~ ^refs/tags/" not in body, (
+        "GITHUB_REF_NAME is the bare ref: a tag push reports the tag name, so matching "
+        "^refs/tags/ on it can never be true"
+    )
+    assert '"${GITHUB_REF}" == refs/tags/*' in body
+
+
+def test_runbook_records_the_provenance_gate_and_hold_policy() -> None:
+    doc = RUNBOOK.read_text()
+    assert "--target" in doc and "targetCommitish" in doc, (
+        "row 8 of the release runbook must describe the tag-to-commit pinning and its self-check"
+    )
+    assert "android-v1.0.0-b139" in doc, "the mis-tagged pre-release must stay on the audit record"
+    assert "7fc21d2651d2c60e20261ab60febf0c6653a4367e0032bc4748185bee2a96789" in doc, (
+        "the published APK's SHA-256 is the thing that ties the audit to the binary"
+    )
+    assert "publish_channel" in doc, "the HOLD policy needs the unpromoted-publish path documented"

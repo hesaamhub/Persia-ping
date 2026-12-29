@@ -23,6 +23,7 @@ been walked for the release's changes.
 | 5 | Tunnel survives backgrounding | compiled `AndroidManifest.xml` contains `FOREGROUND_SERVICE`, an Android 14+ type permission (`FOREGROUND_SERVICE_SPECIAL_USE` or `_SYSTEM_EXEMPTED`), `BIND_VPN_SERVICE`, `android.net.VpnService`, `PersiaVpnService`, `android:foregroundServiceType`, `ACCESS_NETWORK_STATE`, and a referenced `android:networkSecurityConfig` |
 | 6 | Core ships for the device | `lib/<abi>/libbox.so` (or `libgo*.so`) exists for every ABI the APK declares, `arm64-v8a` mandatory |
 | 7 | keystore is not a placeholder | `packageRelease`/`bundleRelease` abort unless `android/key.properties` resolves to a real keystore (enforced in `android/app/build.gradle.kts`) |
+| 8 | The release tag names the commit that was built | `gh release create` is always given `--target "$GITHUB_SHA"`; afterwards the workflow resolves the new tag through the Git API (dereferencing annotated tags) and compares **both** the tag object and the release `targetCommitish` against `$GITHUB_SHA`, failing the job on any drift |
 
 Run the gate locally against a built APK:
 
@@ -43,6 +44,39 @@ keytool -list -v -keystore <release>.jks -alias <alias> | grep -A1 'SHA256:'
 ```
 
 ---
+
+### 1.1 Provenance of the published pre-release `android-v1.0.0-b139` (audit record)
+
+The independent review of `794f1e9` confirmed the APK itself passes every check in §1 — pin expiry
+`2028-06-01`, config packaged at `res/8G.xml`, 2 SPKI pins, cleartext denied, emission self-test
+clean with 45 non-emission `android/util/Log` references remaining (e.g. `getStackTraceString`,
+`isLoggable`), v2 signature by a non-debug certificate, typed foreground VPN service, and
+`libbox.so` for `arm64-v8a` / `armeabi-v7a` / `x86_64`.
+
+Its **tag does not identify that binary**, though:
+
+| Fact | Value |
+|------|-------|
+| APK SHA-256 | `7fc21d2651d2c60e20261ab60febf0c6653a4367e0032bc4748185bee2a96789` |
+| Signing certificate SHA-256 | `2164f0a37314d5a6ce96c08af5bcd0ab28884693a74f7ffd14e995187782c044` |
+| Release notes commit | `b848fa2` (the commit the job built) |
+| `git rev-list -n 1 android-v1.0.0-b139` | `3cbc707` (default-branch head — **wrong**) |
+
+Cause: `gh release create <tag>` without `--target` tags the repository default branch. Gate row 8
+is the fix; the tag is left in place, as a pre-release, until a correctly-tagged build replaces it
+(§1.2). Do not repoint an existing release tag by force-push.
+
+### 1.2 Promotion policy (why `Latest` has not moved)
+
+Green CI is **not** sufficient to promote. `Latest` moves only after the §2 device matrix passes on
+real hardware. A dispatched build from `main` therefore has to be published with
+`publish_channel: prerelease` to stay unpromoted; the default `auto` keeps the historical rule
+(a `v*` tag push, or a dispatch on `main`, publishes as `--latest`), so this is an explicit opt-in
+for HOLD-period builds. For the landing page use
+`https://github.com/hesaamhub/Persia-ping/releases/latest/download/persia-ping-release.apk` only
+after promotion. Note that **no such CTA exists yet**: `app/page.tsx` and `components/*.tsx` contain
+no APK or GitHub link at all (the only external URLs in the UI are `https://t.me/…` support links),
+so publishing means *adding* a download button, not repointing an existing one.
 
 ## 2. Device matrix (manual, required before publishing a release tag)
 

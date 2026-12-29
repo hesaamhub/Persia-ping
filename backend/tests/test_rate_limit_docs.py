@@ -274,3 +274,31 @@ def test_android_failure_reporter_surfaces_the_gradle_cause_block() -> None:
     assert "grep -hA 6" in wf, "the reporter must print the lines after 'What went wrong', not the header"
     assert "Could not (resolve|find|download)" in wf, "resolution failures must be matched"
     assert "grep -vE '^--$'" in wf, "grep's group separator must not be emitted as an annotation"
+
+
+ANDROID_TEST = (
+    REPO_ROOT / "flutter_app" / "android" / "app" / "src" / "androidTest" / "kotlin"
+    / "com" / "persiaping" / "app" / "PersiaVpnServiceContractTest.kt"
+)
+
+
+def test_androidtest_listener_type_matches_the_production_signature() -> None:
+    """The instrumented test is only ever *compiled* in CI, never run, and its lambda was written
+    as `() -> Int` against a `(Map<String, Any?>) -> Unit` API - which broke
+    `assembleDebugAndroidTest`. Function-type arity and return type are part of the contract the
+    Dart side receives, so the two files are asserted to agree."""
+    service = VPN_SERVICE.read_text()
+    declared = re.search(r"fun addStateListener\(listener:(.*?)\)\s*\{", service, re.S)
+    assert declared, "addStateListener must declare an explicit listener type"
+    signature = re.sub(r"\s+", "", declared.group(1))
+    assert signature == "(Map<String,Any?>)->Unit", f"unexpected listener signature: {signature}"
+
+    test = ANDROID_TEST.read_text()
+    used = re.search(r"val listener:(.*?)=\s*\{", test, re.S)
+    assert used, "the test must annotate the listener with its declared function type"
+    assert re.sub(r"\s+", "", used.group(1)) == signature, (
+        "PersiaVpnServiceContractTest passes a listener whose type does not match addStateListener"
+    )
+    assert re.search(r"val listener:.*?=\s*\{\s*\w+\s*->", test, re.S), (
+        "the lambda must consume the payload parameter, otherwise the arity error is only latent"
+    )

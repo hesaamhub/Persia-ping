@@ -113,3 +113,216 @@ def test_security_md_documents_the_fail_closed_redis_behaviour() -> None:
         f"redis healthcheck still embeds the password in argv: {health.group(1)}"
     )
     assert "REDISCLI_AUTH" in compose
+
+
+# ---------------------------------------------------------------------------------------
+# The same doc/code drift guard for the release evidence gate. The gate and the R8 rule are
+# the thing the Android release process claims to prove, and the review found both claiming
+# more than they actually verified. These assertions keep the runbook honest.
+# ---------------------------------------------------------------------------------------
+
+RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "android-release-qa.md"
+PROGUARD = REPO_ROOT / "flutter_app" / "android" / "app" / "proguard-rules.pro"
+GATE_SCRIPT = REPO_ROOT / "flutter_app" / "scripts" / "verify-release-apk.sh"
+GRADLE_SCRIPT = REPO_ROOT / "flutter_app" / "android" / "app" / "build.gradle.kts"
+VPN_SERVICE = (
+    REPO_ROOT / "flutter_app" / "android" / "app" / "src" / "main" / "kotlin"
+    / "com" / "persiaping" / "app" / "PersiaVpnService.kt"
+)
+
+LOG_EMISSION_METHODS = ("v", "d", "i", "w", "e", "wtf", "println")
+
+
+def test_r8_log_rule_lists_emission_method_signatures() -> None:
+    rule = PROGUARD.read_text()
+    block = re.search(r"-assumenosideeffects class android\.util\.Log\s*\{([^}]*)\}", rule)
+    assert block, "proguard-rules.pro must scope -assumenosideeffects to explicit Log members"
+    body = block.group(1)
+    for method in LOG_EMISSION_METHODS:
+        assert re.search(rf"public static int {method}\(\.\.\.\);", body), f"{method} missing from the R8 rule"
+    # A bare class-level rule would also strip non-emitting helpers; assert it is gone.
+    assert not re.search(r"-assumenosideeffects class android\.util\.Log\s*$", rule, re.M)
+
+
+def test_release_gate_counts_only_log_emission_call_sites() -> None:
+    gate = GATE_SCRIPT.read_text()
+    assert '"${DEXDUMP}" -d' in gate, "the log gate must disassemble each dex instead of grepping raw bytes"
+    emission_line = re.search(r"EMISSION='([^']*)'", gate)
+    assert emission_line, "the emission pattern must be assigned to EMISSION"
+    # Order-independent: the alternation must list every emission method, in any order.
+    alternation = re.search(r"\(([^)]*)\)", emission_line.group(1))
+    assert alternation, f"no method alternation in {emission_line.group(1)}"
+    listed = sorted(m for m in alternation.group(1).split("|") if m)
+    assert listed == sorted(LOG_EMISSION_METHODS), (
+        f"emission alternation {listed} does not match the documented methods "
+        f"{sorted(LOG_EMISSION_METHODS)}"
+    )
+    # The match must end at a method descriptor, not at any ':' - otherwise a field read such as
+    # `Landroid/util/Log;.v:Ljava/lang/Integer;` counts as an emission and valid APKs are rejected.
+    assert ":?[(]" in emission_line.group(1), (
+        "emission match must require '(' (optionally through ':') after the method name, so "
+        "isLoggable, getStackTraceString and field reads are never counted"
+    )
+    assert "[.>-]" in emission_line.group(1), (
+        "emission match must accept both dexdump member separators: `Log;.e:(` and `Log;->e:(`"
+    )
+    assert "getStackTraceString" in gate and "isLoggable" in gate
+
+
+def test_release_gate_proves_its_emission_pattern_actually_matches() -> None:
+    """Section 3 asserts a count of zero, so a regex that matches nothing is indistinguishable from
+    a correctly stripped build. The gate therefore has to prove its own pattern fires, using probes
+    that are independent of the APK under test."""
+    gate = GATE_SCRIPT.read_text()
+    assert "matches no known call site" in gate, "a non-matching pattern must fail the gate"
+    assert "over-matches a reference that writes nothing" in gate, "the decoys must be asserted too"
+    assert "getStackTraceString:(Ljava/lang/Throwable" in gate
+    assert ".v:Ljava/lang/Integer" in gate, "field reads must be part of the negative control"
+
+
+def test_release_gate_resolves_the_renamed_security_config_resource() -> None:
+    gate = GATE_SCRIPT.read_text()
+    assert "dump resources" in gate, (
+        "the gate must read the resource table (AGP renames res/xml/* in release builds)"
+    )
+    # The literal path may only survive as the fallback, never as the single source.
+    fixed_use = re.findall(r'dump xmltree --file res/xml/network_security_config\.xml', gate)
+    assert not fixed_use, "the hardcoded resource path is the false negative this gate used to have"
+    assert 'RESOURCE_PATH="res/xml/network_security_config.xml"' in gate, (
+        "a conventional-path fallback is still required for unshrunken builds"
+    )
+
+
+def test_vpn_notification_uses_notificationcompat_and_declares_androidx_core() -> None:
+    service = VPN_SERVICE.read_text()
+    assert "import androidx.core.app.NotificationCompat" in service
+    assert "NotificationCompat.Builder(this, CHANNEL_ID)" in service
+    assert "setSilent(notificationsPaused)" in service
+    # The platform builder has no setSilent(); it must not be what the call targets.
+    assert "Notification.Builder(this, CHANNEL_ID)" not in service
+    gradle = GRADLE_SCRIPT.read_text()
+    assert re.search(r'implementation\("androidx\.core:core:[0-9.]+"\)', gradle), \
+        "androidx.core must be declared explicitly for NotificationCompat"
+
+
+def test_gradle_kts_does_not_qualify_java_time_inline() -> None:
+    gradle = GRADLE_SCRIPT.read_text()
+    assert "import java.time.LocalDate" in gradle
+    # Strip comment lines and the import itself: the notes explain the rule and necessarily
+    # quote `java.time.*`. Kotlin comments are '//' or '/* */', never '#'.
+    code = "\n".join(
+        line for line in gradle.splitlines()
+        if not line.lstrip().startswith(("//", "/*", "*", "#"))
+        and not line.startswith("import java.time")
+    )
+    assert "java.time." not in code, (
+        "qualified `java.time.*` expressions resolve against the Gradle `java` extension "
+        "accessor and fail to compile in the Kotlin DSL"
+    )
+
+
+def test_android_runbook_describes_the_gate_it_ships() -> None:
+    doc = RUNBOOK.read_text()
+    assert "dexdump" in doc and "getStackTraceString" in doc, (
+        "row 3 of the release runbook must describe the emission-only log check"
+    )
+    assert "aapt2 dump resources" in doc, (
+        "row 2 of the release runbook must describe resource-table lookup, not a fixed path"
+    )
+
+
+ANDROID_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build-android-apk.yml"
+
+
+def test_android_debug_build_publishes_the_failure_reason() -> None:
+    """The signed job is event-gated to pushes on main, so on a pull request the debug job is
+    the only Android compile that runs — and it has to say why it failed. Runner logs are only
+    reachable through a signed blob URL that API clients often cannot fetch, so the decisive
+    lines must be published as workflow annotations."""
+    wf = ANDROID_WORKFLOW.read_text()
+    assert "name: Report Android build failure" in wf
+    assert re.search(r"if:\s*failure\(\)", wf), "the reporter must run only on failure"
+    assert 'RUNNER_TEMP}/debug-assemble.log' in wf, "the assemble step must capture its output"
+    assert "set -o pipefail" in wf, "tee must not mask the flutter/gradle exit status"
+    # GitHub workflow-command messages escape '%' and newlines, never ':'.
+    assert "msg=\"${msg//\\%/%25}\"" in wf, "annotation text must escape % for the command syntax"
+    assert "title=Android build error::" in wf
+
+
+def test_android_debug_build_still_runs_on_pull_requests() -> None:
+    wf = ANDROID_WORKFLOW.read_text()
+    # If the debug leg ever gets event-gated like the release leg, no PR would compile Kotlin at
+    # all — which is how two compile errors reached main in the first place.
+    assert re.search(r"if:\s*github\.event_name\s*==\s*'pull_request'", wf), (
+        "android-debug-build must keep running on pull requests"
+    )
+    assert re.search(r"if:\s*github\.event_name\s*!=\s*'pull_request'", wf), (
+        "the signing job must stay gated off pull requests so secrets are never exposed"
+    )
+
+
+def test_android_test_coordinates_are_real_artifacts() -> None:
+    """AndroidX publishes the Test core library as the `core` artifact of the `androidx.test`
+    group; `androidx.test.core:core` is a group id that does not exist, and Gradle only trips on
+    it while resolving the androidTest classpath - which is how the PR-only debug leg stayed red
+    across releases. (Note `androidx.core:core` *is* a real coordinate, so a generic
+    "group must not end with the artifact name" heuristic would be wrong here.)"""
+    gradle = GRADLE_SCRIPT.read_text()
+    # The explanatory comment in the build script quotes the broken coordinate, so only
+    # executable lines may be scanned (the same trap as the java.time guard above).
+    code = "\n".join(
+        line for line in gradle.splitlines() if not line.lstrip().startswith(("//", "/*", "*"))
+    )
+    assert "androidx.test.core:" not in code, (
+        "'androidx.test.core' is not a published AndroidX group id"
+    )
+    coords = set(
+        m.groups()
+        for m in re.finditer(
+            r'(?:implementation|testImplementation|androidTestImplementation)\("([^"]+):([^"]+):([^"]+)"\)',
+            gradle,
+        )
+    )
+    assert ("androidx.test", "core", "1.6.1") in coords, f"androidTest core dependency missing: {sorted(coords)}"
+    assert ("androidx.test.ext", "junit", "1.2.1") in coords, f"androidTest JUnit extension missing: {sorted(coords)}"
+    assert ("androidx.core", "core", "1.17.0") in coords, (
+        "NotificationCompat lives in androidx.core; it must stay declared explicitly"
+    )
+
+
+def test_android_failure_reporter_surfaces_the_gradle_cause_block() -> None:
+    """`What went wrong:` is the only place Gradle prints the actionable reason, and a keyword grep
+    for compiler lines alone misses dependency-resolution failures entirely (the androidTest break
+    produced no `e:` line at all). The reporter must expand that block."""
+    wf = ANDROID_WORKFLOW.read_text()
+    assert "grep -hA 6" in wf, "the reporter must print the lines after 'What went wrong', not the header"
+    assert "Could not (resolve|find|download)" in wf, "resolution failures must be matched"
+    assert "grep -vE '^--$'" in wf, "grep's group separator must not be emitted as an annotation"
+
+
+ANDROID_TEST = (
+    REPO_ROOT / "flutter_app" / "android" / "app" / "src" / "androidTest" / "kotlin"
+    / "com" / "persiaping" / "app" / "PersiaVpnServiceContractTest.kt"
+)
+
+
+def test_androidtest_listener_type_matches_the_production_signature() -> None:
+    """The instrumented test is only ever *compiled* in CI, never run, and its lambda was written
+    as `() -> Int` against a `(Map<String, Any?>) -> Unit` API - which broke
+    `assembleDebugAndroidTest`. Function-type arity and return type are part of the contract the
+    Dart side receives, so the two files are asserted to agree."""
+    service = VPN_SERVICE.read_text()
+    declared = re.search(r"fun addStateListener\(listener:(.*?)\)\s*\{", service, re.S)
+    assert declared, "addStateListener must declare an explicit listener type"
+    signature = re.sub(r"\s+", "", declared.group(1))
+    assert signature == "(Map<String,Any?>)->Unit", f"unexpected listener signature: {signature}"
+
+    test = ANDROID_TEST.read_text()
+    used = re.search(r"val listener:(.*?)=\s*\{", test, re.S)
+    assert used, "the test must annotate the listener with its declared function type"
+    assert re.sub(r"\s+", "", used.group(1)) == signature, (
+        "PersiaVpnServiceContractTest passes a listener whose type does not match addStateListener"
+    )
+    assert re.search(r"val listener:.*?=\s*\{\s*\w+\s*->", test, re.S), (
+        "the lambda must consume the payload parameter, otherwise the arity error is only latent"
+    )

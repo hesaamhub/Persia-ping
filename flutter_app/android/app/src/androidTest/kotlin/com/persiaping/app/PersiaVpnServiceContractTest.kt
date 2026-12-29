@@ -60,10 +60,22 @@ class PersiaVpnServiceContractTest {
     @Test
     fun listenersCanBeAddedAndRemoved() {
         var calls = 0
-        val listener = { calls++ }
-        // Registration must be non-throwing and the listener must be removable.
+        // The listener type must match the production signature exactly: state listeners are
+        // invoked with the same payload map the snapshot returns, so a () -> Int lambda is not a
+        // subtype of (Map<String, Any?>) -> Unit and `assembleDebugAndroidTest` refused to compile.
+        // The explicit annotation also pins the contract the Dart side depends on.
+        var lastKeys: Set<String> = emptySet()
+        val listener: (Map<String, Any?>) -> Unit = { payload ->
+            lastKeys = payload.keys
+            calls++
+        }
+        // Registration must be non-throwing and the listener must be removable. Because the same
+        // lambda instance is passed to remove, identity-based removal is actually exercised.
         PersiaVpnService.addStateListener(listener)
         PersiaVpnService.removeStateListener(listener)
         assertEquals(0, calls)
+        assertTrue("removing the listener must leave the snapshot payload contract intact",
+            PersiaVpnService.currentSnapshot().containsKey("state"))
+        assertTrue("an unused listener must not have observed any payload", lastKeys.isEmpty())
     }
 }

@@ -32,7 +32,7 @@ Persia Ping is a full-stack Android VPN platform with an RTL-first Persian/Engli
   ├── scripts/build_libbox.sh        # Compiles official SagerNet/sing-box v1.11.15 libbox.aar
   ├── android/app/
   │   ├── build.gradle.kts           # AGP 9 new DSL, keystore signing, build-time API_DOMAIN & SPKI_PINS injection
-  │   ├── proguard-rules.pro         # R8 keep rules + release log stripping (-assumenosideeffects on android.util.Log)
+  │   ├── proguard-rules.pro         # R8 keep rules + release log stripping (-assumenosideeffects on the Log emission methods)
   │   └── src/main/kotlin/com/persiaping/app/
   │       ├── MainActivity.kt        # Pinned OkHttp bridge (httpRequest/downloadBytes), Play Integrity, risk signals
   │       └── PersiaVpnService.kt    # Fail-closed sing-box libbox VpnService
@@ -149,7 +149,7 @@ In GitHub Actions (`.github/workflows/build-android-apk.yml`):
 - On manual `workflow_dispatch` or `v*` version tags, missing or malformed release secrets fail the workflow closed.
 - GitHub Releases are published **only** on manual `workflow_dispatch` or `v*` version tags (never automatically on push to `main`).
 - `build-android-apk.yml` is the **single** Android release workflow. A dispatched run may name the release tag with the `release_tag` input (the duplicated `build-apk-release.yml` was removed; it skipped `flutter analyze`/`flutter test`, the libbox cache-key convention, and the signing-fingerprint gate).
-- Before any artifact is uploaded or published, `flutter_app/scripts/verify-release-apk.sh` proves the release claims against the built APK: R8 stripped `android.util.Log` from every dex, the packaged `network_security_config.xml` really contains ≥2 SPKI pins for `API_DOMAIN` with an expiration ≥180 days out, the APK is v2-signed by the expected release certificate (debug-signed artifacts are rejected), the manifest declares a typed foreground VPN service with `BIND_VPN_SERVICE`/`ACCESS_NETWORK_STATE`, and the sing-box core ships for `arm64-v8a`. Device-level behaviour (network switch, process kill, payment cold start, Android 8–15 TUN) is a required manual pass documented in [`docs/runbooks/android-release-qa.md`](docs/runbooks/android-release-qa.md).
+- Before any artifact is uploaded or published, `flutter_app/scripts/verify-release-apk.sh` proves the release claims against the built APK: R8 stripped every `android.util.Log` **emission** call (`v/d/i/w/e/wtf/println`) from all dex files — while ignoring non-emitting references such as `getStackTraceString`/`isLoggable` — and the packaged network-security resource (located through `aapt2 dump resources`, because AGP renames it) really contains ≥2 SPKI pins for `API_DOMAIN` with an expiration ≥180 days out, the APK is v2-signed by the expected release certificate (debug-signed artifacts are rejected), the manifest declares a typed foreground VPN service with `BIND_VPN_SERVICE`/`ACCESS_NETWORK_STATE`, and the sing-box core ships for `arm64-v8a`. Device-level behaviour (network switch, process kill, payment cold start, Android 8–15 TUN) is a required manual pass documented in [`docs/runbooks/android-release-qa.md`](docs/runbooks/android-release-qa.md).
 
 ### GitHub Repository Release Secrets
 

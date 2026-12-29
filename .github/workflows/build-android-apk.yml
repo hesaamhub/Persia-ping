@@ -142,11 +142,56 @@ jobs:
         run: flutter pub get
 
       - name: Assemble debug APK
-        run: flutter build apk --debug
+        shell: bash
+        run: |
+          # tee so the failure reporter below has the output to quote; pipefail keeps the
+          # real flutter/gradle status instead of tee's.
+          set -o pipefail
+          flutter build apk --debug 2>&1 | tee "${RUNNER_TEMP}/debug-assemble.log"
 
       - name: Compile instrumentation tests (androidTest)
         shell: bash
-        run: cd android && ./gradlew assembleDebugAndroidTest --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          cd android
+          ./gradlew assembleDebugAndroidTest --no-daemon --stacktrace 2>&1 | tee "${RUNNER_TEMP}/debug-androidtest.log"
+
+      - name: Report Android build failure
+        if: failure()
+        shell: bash
+        run: |
+          # The debug job is the only Android compile that runs on a pull request (the signed
+          # job is event-gated to main), and runner logs are only reachable through a signed
+          # blob URL that many API clients cannot fetch. Publish the decisive lines as
+          # annotations so a Kotlin/Gradle break reads as "what broke" instead of
+          # "Process completed with exit code 1".
+          set -uo pipefail
+          logs=( "${RUNNER_TEMP}/debug-assemble.log" "${RUNNER_TEMP}/debug-androidtest.log" )
+          present=()
+          for f in "${logs[@]}"; do [[ -s "$f" ]] && present+=("$f"); done
+          if (( ${#present[@]} == 0 )); then
+            echo "::error title=Android build failed::no captured build log (the failure happened in a setup step)"
+            exit 0
+          fi
+          echo "--- Android build failure excerpt ---"
+          grep -E 'FAILURE:|What went wrong|^e: |^w: |Caused by:|Unresolved reference|error:|ScriptCompilationError|BUILD FAILED|Execution failed' \
+            "${present[@]}" 2>/dev/null | sed 's/^[^:]*:[0-9]*://' | head -n 40 || echo "(no gradle error line matched; see the raw log)"
+          # Only the workflow-command escapes are needed in the message field: '%' plus the
+          # line separators. ':' is legal inside a message and must not be backslash-escaped.
+          emit() {
+            local msg="$1"
+            msg="${msg//\%/%25}"
+            msg="${msg//$'\r'/%0D}"
+            msg="${msg//$'\n'/%0A}"
+            echo "::error title=Android build error::${msg:0:400}"
+          }
+          while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            emit "$line"
+          # grep -A over the Gradle cause block: "What went wrong:" is followed by the
+          # actual reason (unresolvable dependency, task failure), which no keyword pattern
+          # on the header line alone would show.
+          done < <(grep -hA 6 -E 'What went wrong|^e: |Unresolved reference|ScriptCompilationError|error: cannot|Could not (resolve|find|download)|Compilation failed' "${present[@]}" 2>/dev/null | grep -vE '^--$' | head -n 24 || true)
 
   build-libbox:
     name: Build official sing-box libbox.aar (v1.11.15)
@@ -370,19 +415,50 @@ jobs:
           # Maven Central occasionally rate-limits GitHub-hosted runners (HTTP 429).
           # Flutter's single immediate retry is often too soon, so retry the whole
           # Gradle build with backoff; dependency downloads are cached between attempts.
+          # Only transient infrastructure failures may be retried. A deterministic compile
+          # error (unresolved reference, Kotlin/Gradle script failure) is identical on every
+          # attempt, so the old unconditional five-time retry burned ~10 minutes of CI before
+          # reporting the same line, and buried the actual error in repeat output.
           flutter_build_with_retry() {
             local attempt=1
             local max_attempts=5
+            local log="${RUNNER_TEMP:-/tmp}/flutter-build-attempt.log"
+            local status=0
             while true; do
-              if flutter build apk "$@"; then
+              : > "$log"
+              set +e
+              flutter build apk "$@" 2>&1 | tee "$log"
+              status=${PIPESTATUS[0]}
+              set -e
+              if [ "$status" -eq 0 ]; then
                 return 0
               fi
+
+              # Deterministic: fail now and surface the exact compiler line as an annotation.
+              local deterministic='Unresolved reference|ScriptCompilationError|Script compilation error|Compilation error|error: cannot infer type|e: .*\.kt:[0-9]+:[0-9]+'
+              if grep -qE "$deterministic" "$log"; then
+                first_error="$(grep -m1 -E "$deterministic" "$log" | tr -d '\r' | cut -c1-400 | sed -e 's/%/%25/g' -e 's/:/%3A/g')"
+                echo "::error title=Flutter/Gradle compile error::${first_error}"
+                echo "Compiler output (verbatim):"
+                grep -m8 -E "$deterministic" "$log" || true
+                echo "Deterministic compile failure — not retrying (retrying cannot change the result)."
+                return "$status"
+              fi
+
+              # Transient: artifact repository throttling / flaky networking.
+              local transient='429|Too Many Requests|Connection reset|Connection refused|timed out|Timeout|Read timed out|Could not (GET|resolve|download|resolve dependency)|SocketException|Broken pipe|Failed to transform|Temporary failure in name resolution'
+              if ! grep -qE "$transient" "$log"; then
+                echo "::error title=Unclassified build failure::Build failed without a known-transient signature; not retrying. See the job log."
+                tail -n 40 "$log"
+                return "$status"
+              fi
+
               if [ "$attempt" -ge "$max_attempts" ]; then
-                echo "Flutter/Gradle build failed after ${max_attempts} attempts."
-                return 1
+                echo "Flutter/Gradle build still failing after ${max_attempts} transient retries."
+                return "$status"
               fi
               local delay=$((15 * (2 ** (attempt - 1))))
-              echo "Build attempt ${attempt}/${max_attempts} failed; retrying in ${delay}s (often a transient artifact-repository 429)."
+              echo "Build attempt ${attempt}/${max_attempts} hit a transient dependency/network error; retrying in ${delay}s."
               sleep "$delay"
               attempt=$((attempt + 1))
             done

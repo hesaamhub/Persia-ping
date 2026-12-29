@@ -70,8 +70,27 @@ min_epoch=$((now_epoch + 15552000))  # 180 days of remaining pin validity
 pass "pin expiry ${SPKI_PIN_EXPIRATION} is more than 180 days out"
 
 echo "== 2. pin-set inside the shipped APK =="
-XML="$("${AAPT2}" dump xmltree --file res/xml/network_security_config.xml "${APK}" 2>/dev/null || true)"
-[[ -n "${XML}" ]] || fail "network_security_config.xml missing from ${APK} — certificate pinning is NOT compiled in"
+# AGP resource shrinking / R8 rename the packaged entry, so the logical path
+# res/xml/network_security_config.xml is NOT guaranteed to exist in the archive (a real
+# release APK shipped it as res/8G.xml). Dumping the fixed path therefore rejected valid
+# APKs. Resolve the actual file name from the resource table first, then dump that.
+RESOURCE_PATH=""
+RES_DUMP="$("${AAPT2}" dump resources "${APK}" 2>/dev/null || true)"
+if [[ -n "${RES_DUMP}" ]]; then
+  RESOURCE_PATH="$(awk '
+    # aapt2 prints e.g. `resource 0x7f100001 xml/network_security_config`
+    # (older builds may prefix the type as `app:xml/...`).
+    /resource[[:space:]]/ && /(^|[[:space:]:.])xml\/network_security_config([^a-zA-Z0-9_]|$)/ { found = 1; next }
+    found && /\(file\)/ { for (i = 1; i <= NF; i++) if ($i ~ /^res\//) { print $i; exit } }
+  ' <<<"${RES_DUMP}")"
+fi
+if [[ -z "${RESOURCE_PATH}" ]]; then
+  # Fall back to the conventional path (debug/unshrunken builds keep it verbatim).
+  RESOURCE_PATH="res/xml/network_security_config.xml"
+fi
+XML="$("${AAPT2}" dump xmltree --file "${RESOURCE_PATH}" "${APK}" 2>/dev/null || true)"
+[[ -n "${XML}" ]] || fail "no xml/network_security_config resource found in ${APK} (tried '${RESOURCE_PATH}') — certificate pinning is NOT compiled in"
+pass "network security config packaged at ${RESOURCE_PATH}"
 grep -qE 'E: pin-set( |$)' <<<"${XML}" || fail "no <pin-set> element in the packaged network security config"
 # aapt2 prints attributes as `A: <ns>:expiration(0x...)="..."`, so match loosely.
 grep -qE 'A: [^=]*expiration' <<<"${XML}" || fail "packaged <pin-set> has no expiration attribute"
@@ -98,20 +117,61 @@ grep -qE 'cleartextTrafficPermitted[^=]*=[[:space:]]*"?false"?' <<<"${XML}" \
 pass "cleartext traffic denied"
 
 echo "== 3. R8 log stripping =="
+# Emission methods only. A raw `grep android/util/Log` over the dex counts *every*
+# reference to the class, including the ones that write nothing to logcat and that we must
+# not strip: Log.getStackTraceString(Throwable) (used by okhttp/okio and the Google
+# integrity SDK to build exception text) and Log.isLoggable(String,int) (a level query).
+# Treating those as leaks was a false negative that rejected a correctly stripped APK, so
+# the gate disassembles and matches call sites of the emission methods enumerated in
+# proguard-rules.pro.
+DEXDUMP="${BUILD_TOOLS}/dexdump"
+if [[ ! -x "${DEXDUMP}" ]]; then DEXDUMP="$(command -v dexdump || true)"; fi
+[[ -n "${DEXDUMP}" ]] || fail "dexdump not found under ${BUILD_TOOLS} — the gate needs it to tell Log emission calls apart from harmless references (set BUILD_TOOLS_DIR)"
 unzip -o -q "${APK}" 'classes*.dex' -d "${WORK}/dex"
-log_refs=0
-for dex in "${WORK}"/dex/classes*.dex; do
-  # The class reference survives only if -assumenosideeffects did not apply:
-  # R8 keeps no android/util/Log descriptor for call sites it removed.
-  if grep -a -c 'android/util/Log' "${dex}" >/dev/null 2>&1; then
-    n="$(grep -a -o 'android/util/Log' "${dex}" | wc -l | tr -d '[:space:]')"
-    log_refs=$((log_refs + n))
+# dexdump renders a call site as `Landroid/util/Log;.e:(...)`; other build-tools render the
+# member separator as `->`. Both are accepted. The method name must be followed by the method
+# descriptor ('(' directly, or ':(...)' through the colon), which is what keeps isLoggable
+# (starts with 'i'), getStackTraceString (starts with 'g') and any field read such as
+# `Landroid/util/Log;.v:Ljava/lang/Integer;` out of the emission count.
+EMISSION='Landroid/util/Log;[[:space:]]*[.>-]*[[:space:]]*(println|wtf|v|d|i|w|e)[[:space:]]*:?[(]'
+
+# Positive/negative control for the pattern itself. This check asserts a COUNT OF ZERO, so a
+# pattern that silently matches nothing would turn the whole section into a permanent PASS -
+# the exact failure mode the fixed resource path had. Fail loudly instead of reporting a
+# clean build we did not actually verify.
+while IFS= read -r probe; do
+  grep -Eq "${EMISSION}" <<<"${probe}" \
+    || fail "internal error: the log-emission pattern matches no known call site, so this gate \
+would report a false PASS. Offending probe: ${probe}"
+done <<'PROBES'
+00118: |(0012) 7120 0e00 0000 | invoke-static {v0, v1}, Landroid/util/Log;.e:(Ljava/lang/String;Ljava/lang/String;)I
+00118: |(0012) 7120 0e00 0000 | invoke-static {v0, v1}, Landroid/util/Log;->d:(Ljava/lang/String;Ljava/lang/String;)I
+PROBES
+while IFS= read -r probe; do
+  if grep -Eq "${EMISSION}" <<<"${probe}"; then
+    fail "internal error: the log-emission pattern over-matches a reference that writes nothing \
+to logcat, so valid APKs would be rejected: ${probe}"
   fi
+done <<'DECOYS'
+000c: |(0006) 7110 3a00 0000 | invoke-static {v0}, Landroid/util/Log;.getStackTraceString:(Ljava/lang/Throwable;)Ljava/lang/String;
+0010: |(0008) 7120 3b00 0000 | invoke-static {v0, v1}, Landroid/util/Log;.isLoggable:(Ljava/lang/String;I)Z
+0014: |(000a) 5401 3c00 | iget-object v1, Landroid/util/Log;.v:Ljava/lang/Integer;
+DECOYS
+pass "emission pattern self-test: matches Log.v/d/i/w/e/wtf/println call sites, ignores getStackTraceString/isLoggable/field reads"
+emissions=0
+kept_refs=0
+for dex in "${WORK}"/dex/classes*.dex; do
+  dis="$("${DEXDUMP}" -d "${dex}" 2>/dev/null || true)"
+  [[ -n "${dis}" ]] || fail "dexdump produced no disassembly for ${dex}"
+  e="$(grep -Ec "${EMISSION}" <<<"${dis}" || true)"
+  emissions=$((emissions + e))
+  # Report (never fail on) the references that legitimately survive.
+  kept_refs=$((kept_refs + $(grep -c 'android/util/Log;' <<<"${dis}" || true)))
 done
-if [[ "${log_refs}" -gt 0 ]]; then
-  fail "android.util.Log still referenced ${log_refs}x in the release dex — -assumenosideeffects did not strip logging"
+if [[ "${emissions}" -gt 0 ]]; then
+  fail "android.util.Log emission calls (v/d/i/w/e/wtf/println) survive in the release dex (${emissions}) — -assumenosideeffects did not strip logging"
 fi
-pass "no android.util.Log references in any classes*.dex (R8 stripped logging)"
+pass "no Log.v/d/i/w/e/wtf/println call sites in any classes*.dex (R8 stripped logging; ${kept_refs} non-emission Log references remain, e.g. getStackTraceString/isLoggable)"
 
 echo "== 4. signature identity =="
 [[ -x "${APKSIGNER}" ]] || APKSIGNER="$(command -v apksigner || true)"

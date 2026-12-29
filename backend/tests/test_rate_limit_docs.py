@@ -202,3 +202,33 @@ def test_android_runbook_describes_the_gate_it_ships() -> None:
     assert "aapt2 dump resources" in doc, (
         "row 2 of the release runbook must describe resource-table lookup, not a fixed path"
     )
+
+
+ANDROID_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "build-android-apk.yml"
+
+
+def test_android_debug_build_publishes_the_failure_reason() -> None:
+    """The signed job is event-gated to pushes on main, so on a pull request the debug job is
+    the only Android compile that runs — and it has to say why it failed. Runner logs are only
+    reachable through a signed blob URL that API clients often cannot fetch, so the decisive
+    lines must be published as workflow annotations."""
+    wf = ANDROID_WORKFLOW.read_text()
+    assert "name: Report Android build failure" in wf
+    assert re.search(r"if:\s*failure\(\)", wf), "the reporter must run only on failure"
+    assert 'RUNNER_TEMP}/debug-assemble.log' in wf, "the assemble step must capture its output"
+    assert "set -o pipefail" in wf, "tee must not mask the flutter/gradle exit status"
+    # GitHub workflow-command messages escape '%' and newlines, never ':'.
+    assert "msg=\"${msg//\\%/%25}\"" in wf, "annotation text must escape % for the command syntax"
+    assert "title=Android build error::" in wf
+
+
+def test_android_debug_build_still_runs_on_pull_requests() -> None:
+    wf = ANDROID_WORKFLOW.read_text()
+    # If the debug leg ever gets event-gated like the release leg, no PR would compile Kotlin at
+    # all — which is how two compile errors reached main in the first place.
+    assert re.search(r"if:\s*github\.event_name\s*==\s*'pull_request'", wf), (
+        "android-debug-build must keep running on pull requests"
+    )
+    assert re.search(r"if:\s*github\.event_name\s*!=\s*'pull_request'", wf), (
+        "the signing job must stay gated off pull requests so secrets are never exposed"
+    )

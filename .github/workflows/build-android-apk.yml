@@ -142,11 +142,53 @@ jobs:
         run: flutter pub get
 
       - name: Assemble debug APK
-        run: flutter build apk --debug
+        shell: bash
+        run: |
+          # tee so the failure reporter below has the output to quote; pipefail keeps the
+          # real flutter/gradle status instead of tee's.
+          set -o pipefail
+          flutter build apk --debug 2>&1 | tee "${RUNNER_TEMP}/debug-assemble.log"
 
       - name: Compile instrumentation tests (androidTest)
         shell: bash
-        run: cd android && ./gradlew assembleDebugAndroidTest --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          cd android
+          ./gradlew assembleDebugAndroidTest --no-daemon --stacktrace 2>&1 | tee "${RUNNER_TEMP}/debug-androidtest.log"
+
+      - name: Report Android build failure
+        if: failure()
+        shell: bash
+        run: |
+          # The debug job is the only Android compile that runs on a pull request (the signed
+          # job is event-gated to main), and runner logs are only reachable through a signed
+          # blob URL that many API clients cannot fetch. Publish the decisive lines as
+          # annotations so a Kotlin/Gradle break reads as "what broke" instead of
+          # "Process completed with exit code 1".
+          set -uo pipefail
+          logs=( "${RUNNER_TEMP}/debug-assemble.log" "${RUNNER_TEMP}/debug-androidtest.log" )
+          present=()
+          for f in "${logs[@]}"; do [[ -s "$f" ]] && present+=("$f"); done
+          if (( ${#present[@]} == 0 )); then
+            echo "::error title=Android build failed::no captured build log (the failure happened in a setup step)"
+            exit 0
+          fi
+          echo "--- Android build failure excerpt ---"
+          grep -E 'FAILURE:|What went wrong|^e: |^w: |Caused by:|Unresolved reference|error:|ScriptCompilationError|BUILD FAILED|Execution failed' \
+            "${present[@]}" 2>/dev/null | sed 's/^[^:]*:[0-9]*://' | head -n 40 || echo "(no gradle error line matched; see the raw log)"
+          # Only the workflow-command escapes are needed in the message field: '%' plus the
+          # line separators. ':' is legal inside a message and must not be backslash-escaped.
+          emit() {
+            local msg="$1"
+            msg="${msg//\%/%25}"
+            msg="${msg//$'\r'/%0D}"
+            msg="${msg//$'\n'/%0A}"
+            echo "::error title=Android build error::${msg:0:400}"
+          }
+          while IFS= read -r line; do
+            [[ -z "$line" ]] && continue
+            emit "$line"
+          done < <(grep -hE '^e: |Unresolved reference|ScriptCompilationError|error: cannot|What went wrong' "${present[@]}" 2>/dev/null | head -n 12 || true)
 
   build-libbox:
     name: Build official sing-box libbox.aar (v1.11.15)

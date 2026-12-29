@@ -1,9 +1,11 @@
 import com.android.build.api.dsl.ApplicationExtension
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-# NOTE: the java.time classes are imported explicitly instead of being written as
-# qualified expressions. In a Gradle Kotlin DSL script the name `java` resolves to the
-# generated JavaPluginExtension accessor, so `java.time.*` fails to compile (Gradle 9.5
-# reports "Unresolved reference 'time'") and the release build dies before an APK exists.
+// NOTE: the java.time classes are imported explicitly instead of being written as qualified
+// expressions. In a Gradle Kotlin DSL script the name `java` resolves to the generated
+// JavaPluginExtension accessor, so `java.time.*` fails to compile ("Unresolved reference:
+// time"), and an earlier revision of this file wrote these notes as `#` comments - `#` is not
+// a comment token in Kotlin, so the script died with "Expecting an element" before any task
+// ran. Kotlin comments are `//` and `/* */`.
 import java.time.LocalDate
 import java.io.FileInputStream
 import java.net.URI

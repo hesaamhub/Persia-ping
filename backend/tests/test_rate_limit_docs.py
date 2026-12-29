@@ -184,9 +184,12 @@ def test_vpn_notification_uses_notificationcompat_and_declares_androidx_core() -
 def test_gradle_kts_does_not_qualify_java_time_inline() -> None:
     gradle = GRADLE_SCRIPT.read_text()
     assert "import java.time.LocalDate" in gradle
+    # Strip comment lines and the import itself: the notes explain the rule and necessarily
+    # quote `java.time.*`. Kotlin comments are '//' or '/* */', never '#'.
     code = "\n".join(
         line for line in gradle.splitlines()
-        if not line.lstrip().startswith("#") and not line.startswith("import java.time")
+        if not line.lstrip().startswith(("//", "/*", "*", "#"))
+        and not line.startswith("import java.time")
     )
     assert "java.time." not in code, (
         "qualified `java.time.*` expressions resolve against the Gradle `java` extension "

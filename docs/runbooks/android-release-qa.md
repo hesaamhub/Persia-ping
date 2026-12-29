@@ -63,8 +63,14 @@ Its **tag does not identify that binary**, though:
 | `git rev-list -n 1 android-v1.0.0-b139` | `3cbc707` (default-branch head — **wrong**) |
 
 Cause: `gh release create <tag>` without `--target` tags the repository default branch. Gate row 8
-is the fix; the tag is left in place, as a pre-release, until a correctly-tagged build replaces it
-(§1.2). Do not repoint an existing release tag by force-push.
+is the fix, and it is proven on the next build: `android-v1.0.0-b144` was dispatched from `main` at
+`30f1518` and **its tag resolves to `30f1518`** (checked both inside the job and with
+`git ls-remote origin refs/tags/android-v1.0.0-b144`), it is marked pre-release so `Latest` stayed on
+`android-v1.0.0-b74`, and the release body names the same commit.
+
+`b139` was **not** force-repointed (that would silently rewrite history for anyone who already
+resolved it) and not deleted: its release notes now carry a provenance warning and point at `b144`.
+Delete it only after nobody needs the asset; the SHA-256 above keeps it auditable either way.
 
 ### 1.2 Promotion policy (why `Latest` has not moved)
 

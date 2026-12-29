@@ -32,7 +32,7 @@ jobs:
           ls -lh persia-images.tar
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: persia-images
           path: persia-images.tar

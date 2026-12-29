@@ -38,6 +38,18 @@ on:
         required: false
         default: ''
         type: string
+      publish_channel:
+        description: 'Release channel for a dispatched build'
+        required: false
+        type: choice
+        default: 'auto'
+        options:
+          # auto preserves the historical rule (v* tag or main -> Latest, anything else ->
+          # Pre-release). `prerelease` lets a build published from main stay unpromoted, so a
+          # correctly-tagged artifact can exist for physical-device QA before Latest moves.
+          - auto
+          - prerelease
+          - latest
 
 permissions:
   contents: write
@@ -557,36 +569,80 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          PUBLISH_CHANNEL: ${{ inputs.publish_channel }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
+          INPUT_BUILD_VARIANT: ${{ inputs.build_variant }}
         run: |
-          # A v* tag push always releases under that tag; a dispatch may name the tag
-          # explicitly via inputs.release_tag (this is what the removed, duplicated
-          # build-apk-release workflow used to do) and otherwise gets a run-scoped tag.
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-          elif [[ -n "${{ inputs.release_tag }}" ]]; then
-            TAG="${{ inputs.release_tag }}"
+          # Every value is read from the environment (the runner always exports GITHUB_*), never
+          # from an inline expression substitution: a step assembled out of GitHub placeholders
+          # cannot be executed locally, and release logic nobody can run is what mis-tagged b139.
+          # A v* tag push releases under that tag; a dispatch may name the tag explicitly via
+          # inputs.release_tag and otherwise gets a run-scoped tag.
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_RELEASE_TAG:-}" ]]; then
+            TAG="${INPUT_RELEASE_TAG}"
           else
-            TAG="android-v1.0.0-b${{ github.run_number }}"
+            TAG="android-v1.0.0-b${GITHUB_RUN_NUMBER}"
           fi
+          BUILD_VARIANT="${INPUT_BUILD_VARIANT:-release}"
           TITLE="Persia Ping Android ${TAG}"
+          # Branch builds are labelled with their ref. GITHUB_REF_NAME is the *bare* ref (a tag
+          # push yields the tag name, not refs/tags/...), so the tag case must test GITHUB_REF.
+          if [[ "${GITHUB_REF}" == refs/tags/* || "${GITHUB_REF_NAME}" == "main" ]]; then
+            TITLE_SUFFIX=""
+          else
+            TITLE_SUFFIX=" (${GITHUB_REF_NAME})"
+          fi
           NOTES="Direct-download signed Android APK (signed with keystore alias \`${ANDROID_KEY_ALIAS}\`).
           sing-box core: \`${SINGBOX_VERSION}\` (official libbox.aar)
-          Variant: \`${{ inputs.build_variant || 'release' }}\`
-          Ref: \`${{ github.ref_name }}\`
-          Commit: \`${{ github.sha }}\`
-          ${{ inputs.release_notes }}"
+          Variant: \`${BUILD_VARIANT}\`
+          Ref: \`${GITHUB_REF_NAME}\`
+          Tag: \`${TAG}\` (created on this exact commit)
+          Commit: \`${GITHUB_SHA}\`
+          ${INPUT_RELEASE_NOTES:-}"
 
-          if [[ "${{ github.ref }}" == refs/tags/v* ]] || [ "${{ github.ref_name }}" = "main" ]; then
-            gh release create "$TAG" dist-apks/*.apk \
-              --title "$TITLE" \
-              --notes "$NOTES" \
-              --latest
-          else
-            gh release create "$TAG" dist-apks/*.apk \
-              --title "$TITLE (${{ github.ref_name }})" \
-              --notes "$NOTES" \
-              --prerelease
+          # `gh release create <tag>` without --target creates the tag on the repository's
+          # *default branch*, not on the commit that was checked out and built. That is how
+          # android-v1.0.0-b139 ended up pointing at 3cbc707 while its own notes named b848fa2:
+          # the binary was fine, the provenance was a lie. Pin the tag to $GITHUB_SHA always.
+          case "${PUBLISH_CHANNEL:-auto}" in
+            auto)
+              if [[ "${GITHUB_REF}" == refs/tags/v* ]] || [[ "${GITHUB_REF_NAME}" == "main" ]]; then
+                CHANNEL=latest
+              else
+                CHANNEL=prerelease
+              fi
+              ;;
+            latest | prerelease) CHANNEL="${PUBLISH_CHANNEL}" ;;
+            *) echo "::error title=Unknown publish_channel::${PUBLISH_CHANNEL:-<empty>}"; exit 1 ;;
+          esac
+
+          gh release create "$TAG" dist-apks/*.apk \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE${TITLE_SUFFIX}" \
+            --notes "$NOTES" \
+            "--${CHANNEL}"
+
+          # Verify the mapping we just created instead of trusting it. `gh release view` reports
+          # the release's target; the git ref reports where the tag actually points, which is the
+          # thing a reviewer resolves with `git rev-list -n 1 <tag>`. Annotated tags need one
+          # dereference to reach the commit.
+          REPO="${GITHUB_REPOSITORY}"
+          released_target="$(gh release view "$TAG" --json targetCommitish -q .targetCommitish)"
+          read -r kind sha < <(gh api "repos/${REPO}/git/ref/tags/${TAG}" -q '.object.type + " " + .object.sha')
+          [[ "$kind" == "tag" ]] && sha="$(gh api "repos/${REPO}/git/tags/${sha}" -q '.object.sha')"
+          echo "release target=${released_target} tag=${kind} -> ${sha} built=${GITHUB_SHA}"
+          if [[ "${sha,,}" != "${GITHUB_SHA,,}" ]]; then
+            echo "::error title=Release provenance mismatch::tag $TAG points at $sha but the APK was built from $GITHUB_SHA"
+            exit 1
           fi
+          if [[ "${released_target,,}" != "${GITHUB_SHA,,}" ]]; then
+            echo "::error title=Release provenance mismatch::release target $released_target != build commit $GITHUB_SHA"
+            exit 1
+          fi
+          echo "provenance verified: $TAG -> $GITHUB_SHA"
 
       - name: Clean up sensitive keystore files
         if: always()

@@ -147,13 +147,37 @@ def test_r8_log_rule_lists_emission_method_signatures() -> None:
 def test_release_gate_counts_only_log_emission_call_sites() -> None:
     gate = GATE_SCRIPT.read_text()
     assert '"${DEXDUMP}" -d' in gate, "the log gate must disassemble each dex instead of grepping raw bytes"
-    assert re.search(r"EMISSION='Landroid/util/Log;", gate), "the emission pattern must be explicit"
-    for method in LOG_EMISSION_METHODS:
-        assert re.search(rf"\(\{'|'.join(LOG_EMISSION_METHODS)}\)", gate), "emission alternation incomplete"
-    # The pattern must anchor on a call boundary so isLoggable/getStackTraceString stay out.
-    assert re.search(r"EMISSION='[^']*\[:\?\(\]'", gate) or re.search(r"EMISSION='[^']*\[::\(\]'", gate) \
-        or "[:?(]" in gate, "emission match must require a ':' or '(' boundary after the method name"
+    emission_line = re.search(r"EMISSION='([^']*)'", gate)
+    assert emission_line, "the emission pattern must be assigned to EMISSION"
+    # Order-independent: the alternation must list every emission method, in any order.
+    alternation = re.search(r"\(([^)]*)\)", emission_line.group(1))
+    assert alternation, f"no method alternation in {emission_line.group(1)}"
+    listed = sorted(m for m in alternation.group(1).split("|") if m)
+    assert listed == sorted(LOG_EMISSION_METHODS), (
+        f"emission alternation {listed} does not match the documented methods "
+        f"{sorted(LOG_EMISSION_METHODS)}"
+    )
+    # The match must end at a method descriptor, not at any ':' - otherwise a field read such as
+    # `Landroid/util/Log;.v:Ljava/lang/Integer;` counts as an emission and valid APKs are rejected.
+    assert ":?[(]" in emission_line.group(1), (
+        "emission match must require '(' (optionally through ':') after the method name, so "
+        "isLoggable, getStackTraceString and field reads are never counted"
+    )
+    assert "[.>-]" in emission_line.group(1), (
+        "emission match must accept both dexdump member separators: `Log;.e:(` and `Log;->e:(`"
+    )
     assert "getStackTraceString" in gate and "isLoggable" in gate
+
+
+def test_release_gate_proves_its_emission_pattern_actually_matches() -> None:
+    """Section 3 asserts a count of zero, so a regex that matches nothing is indistinguishable from
+    a correctly stripped build. The gate therefore has to prove its own pattern fires, using probes
+    that are independent of the APK under test."""
+    gate = GATE_SCRIPT.read_text()
+    assert "matches no known call site" in gate, "a non-matching pattern must fail the gate"
+    assert "over-matches a reference that writes nothing" in gate, "the decoys must be asserted too"
+    assert "getStackTraceString:(Ljava/lang/Throwable" in gate
+    assert ".v:Ljava/lang/Integer" in gate, "field reads must be part of the negative control"
 
 
 def test_release_gate_resolves_the_renamed_security_config_resource() -> None:

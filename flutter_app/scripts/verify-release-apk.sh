@@ -128,10 +128,36 @@ DEXDUMP="${BUILD_TOOLS}/dexdump"
 if [[ ! -x "${DEXDUMP}" ]]; then DEXDUMP="$(command -v dexdump || true)"; fi
 [[ -n "${DEXDUMP}" ]] || fail "dexdump not found under ${BUILD_TOOLS} — the gate needs it to tell Log emission calls apart from harmless references (set BUILD_TOOLS_DIR)"
 unzip -o -q "${APK}" 'classes*.dex' -d "${WORK}/dex"
-# dexdump renders a call site as `Landroid/util/Log;.e:(...)`, so the method name must be
-# followed by ':' (or '(', which some builds print). Requiring that boundary is also what
-# keeps isLoggable (starts with 'i') and getStackTraceString out of the emission count.
-EMISSION='Landroid/util/Log;[[:space:]]*\.(v|d|i|w|e|wtf|println)[[:space:]]*[:?(]'
+# dexdump renders a call site as `Landroid/util/Log;.e:(...)`; other build-tools render the
+# member separator as `->`. Both are accepted. The method name must be followed by the method
+# descriptor ('(' directly, or ':(...)' through the colon), which is what keeps isLoggable
+# (starts with 'i'), getStackTraceString (starts with 'g') and any field read such as
+# `Landroid/util/Log;.v:Ljava/lang/Integer;` out of the emission count.
+EMISSION='Landroid/util/Log;[[:space:]]*[.>-]*[[:space:]]*(println|wtf|v|d|i|w|e)[[:space:]]*:?[(]'
+
+# Positive/negative control for the pattern itself. This check asserts a COUNT OF ZERO, so a
+# pattern that silently matches nothing would turn the whole section into a permanent PASS -
+# the exact failure mode the fixed resource path had. Fail loudly instead of reporting a
+# clean build we did not actually verify.
+while IFS= read -r probe; do
+  grep -Eq "${EMISSION}" <<<"${probe}" \
+    || fail "internal error: the log-emission pattern matches no known call site, so this gate \
+would report a false PASS. Offending probe: ${probe}"
+done <<'PROBES'
+00118: |(0012) 7120 0e00 0000 | invoke-static {v0, v1}, Landroid/util/Log;.e:(Ljava/lang/String;Ljava/lang/String;)I
+00118: |(0012) 7120 0e00 0000 | invoke-static {v0, v1}, Landroid/util/Log;->d:(Ljava/lang/String;Ljava/lang/String;)I
+PROBES
+while IFS= read -r probe; do
+  if grep -Eq "${EMISSION}" <<<"${probe}"; then
+    fail "internal error: the log-emission pattern over-matches a reference that writes nothing \
+to logcat, so valid APKs would be rejected: ${probe}"
+  fi
+done <<'DECOYS'
+000c: |(0006) 7110 3a00 0000 | invoke-static {v0}, Landroid/util/Log;.getStackTraceString:(Ljava/lang/Throwable;)Ljava/lang/String;
+0010: |(0008) 7120 3b00 0000 | invoke-static {v0, v1}, Landroid/util/Log;.isLoggable:(Ljava/lang/String;I)Z
+0014: |(000a) 5401 3c00 | iget-object v1, Landroid/util/Log;.v:Ljava/lang/Integer;
+DECOYS
+pass "emission pattern self-test: matches Log.v/d/i/w/e/wtf/println call sites, ignores getStackTraceString/isLoggable/field reads"
 emissions=0
 kept_refs=0
 for dex in "${WORK}"/dex/classes*.dex; do
